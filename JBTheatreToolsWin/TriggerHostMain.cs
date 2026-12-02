@@ -25,6 +25,7 @@ internal static class TriggerHostMain
             .Select(a => new LauncherActions.App(a.Id, a.Name,
                 a.SlotsFullFirst().Select(s => new LauncherActions.Slot(s.Key, a.VariantSuffix(s.Edition))).ToList()))
             .ToList();
+        bool sharedLockFailed = false;
         var host = new HeadlessActionHost(apps,
             showLock: () => AppSettings.Load().ShowLock || ClaudeSettingsFile.SuiteShowLock() == true,
             turnShowLockOn: () =>
@@ -32,7 +33,8 @@ internal static class TriggerHostMain
                 var s = AppSettings.Load();
                 s.ShowLock = true;
                 s.Save();
-                ClaudeSettingsFile.SetSuiteShowLock(true);
+                sharedLockFailed = !ClaudeSettingsFile.SetSuiteShowLock(true);
+                if (sharedLockFailed) L("show lock on for the launcher only: claude.json couldn't be written");
             },
             tickedApps: () => AppSettings.Load().WebTriggerApps,
             installedVersion: k => InstallManager.Shared.InstalledVersion(k),
@@ -44,7 +46,9 @@ internal static class TriggerHostMain
             },
             launch: Launch,
             version: Version(),
-            log: L);
+            log: L,
+            // Only after its own write failed, and only while the file still doesn't have it (an app may write it since).
+            showLockWarning: () => sharedLockFailed && ClaudeSettingsFile.SuiteShowLock() != true ? SharedShowLock.OnFailed : null);
         // The token is read again on every pass (a change made in the window applies at once).
         string Token() { var t = HeadlessTrigger.Word(TokenStore.LoadTriggerToken); Log.RegisterSecret(t); return t; }
         var trigger = new LauncherTrigger(host,

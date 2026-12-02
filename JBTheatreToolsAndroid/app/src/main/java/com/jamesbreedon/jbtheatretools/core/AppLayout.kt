@@ -86,6 +86,16 @@ object AppLayout {
         return order.toMutableList().apply { this[i] = order[j]; this[j] = id }
     }
 
+    /**
+     * Folds or opens the section [key]: the new folded set, or null while a search or status filter is on — every
+     * section stays open then (so a match is never hidden), and a tap must not change the saved layout unseen.
+     */
+    fun toggleCollapsed(collapsed: Set<String>, key: String, filtering: Boolean): Set<String>? = when {
+        filtering -> null
+        key in collapsed -> collapsed - key
+        else -> collapsed + key
+    }
+
     /** Moves the category section [key] one place [up]/down in [displayed] (the sections on screen, Pinned excluded). */
     fun moveSection(displayed: List<String>, key: String, up: Boolean): List<String>? {
         if (key == PINNED_KEY) return null

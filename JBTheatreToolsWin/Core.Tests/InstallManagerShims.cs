@@ -34,6 +34,12 @@ public sealed class ReleaseInfo
 }
 public sealed class GitHubClient
 {
-    public Task DownloadAssetAsync(string owner, string repo, long id, string path, IProgress<double>? progress)
-        => throw new InvalidOperationException("Network access is forbidden in install integration tests.");
+    /// <summary>A test's in-memory stand-in for a release file download: (asset id, destination, token, byte limit).
+    /// Without one, any download fails — the tests never reach a network.</summary>
+    public Func<long, string, CancellationToken, long, Task>? Fake;
+
+    public Task DownloadAssetAsync(string owner, string repo, long id, string path, IProgress<double>? progress,
+                                   CancellationToken cancellationToken = default, long maxBytes = 0, string? name = null)
+        => Fake?.Invoke(id, path, cancellationToken, maxBytes)
+           ?? throw new InvalidOperationException("Network access is forbidden in install integration tests.");
 }

@@ -2,6 +2,8 @@ package com.jamesbreedon.jbtheatretools.net
 
 import com.jamesbreedon.jbtheatretools.core.AppLog
 import com.jamesbreedon.jbtheatretools.core.DownloadAccess
+import com.jamesbreedon.jbtheatretools.core.DownloadLimits
+import com.jamesbreedon.jbtheatretools.core.DownloadTooLargeException
 import com.jamesbreedon.jbtheatretools.core.Passphrase
 import com.jamesbreedon.jbtheatretools.core.ReleasePaging
 import com.jamesbreedon.jbtheatretools.core.WhatsNewNotes
@@ -264,7 +266,9 @@ class GitHubClient private constructor(
      * Downloads a release asset by id to [dest], reporting fractional progress (0…1). [shouldCancel] is polled
      * between chunks AND by a watcher every quarter second while connecting or waiting on a read — which drops the
      * connection — so Cancel takes effect at once instead of after a timeout. Either way the transfer stops with
-     * [DownloadCancelledException] (the caller removes the partial file).
+     * [DownloadCancelledException] (the caller removes the partial file). A [maxBytes] above zero is the file's
+     * ceiling ([DownloadLimits.maxFor] for [name]): a larger announced size is refused before anything is written, and
+     * the transfer stops the moment it passes it, with [DownloadTooLargeException].
      */
     fun downloadAsset(
         owner: String,
@@ -273,6 +277,8 @@ class GitHubClient private constructor(
         dest: File,
         progress: ((Double) -> Unit)? = null,
         shouldCancel: (() -> Boolean)? = null,
+        maxBytes: Long = 0,
+        name: String? = null,
     ) {
         var target = url("/repos/$owner/$repo/releases/assets/$assetId")
         var carryAuth = true
@@ -310,12 +316,19 @@ class GitHubClient private constructor(
                     else -> throw GitHubException.http(code)
                 }
                 val total = conn.contentLengthLong
+                val label = name ?: dest.name
+                if (maxBytes > 0 && total > maxBytes) {
+                    AppLog.current?.warn("download", "asset $assetId of $owner/$repo announces $total bytes, more than the $maxBytes allowed for $label; refused")
+                }
+                DownloadLimits.check(label, total, maxBytes)
                 dest.parentFile?.mkdirs()
-                conn.inputStream.use { input -> copy(input, dest, total, progress, shouldCancel) }
+                conn.inputStream.use { input -> copy(input, dest, total, progress, shouldCancel, maxBytes, label) }
                 progress?.invoke(1.0)
                 AppLog.current?.debug("download", "saved ${dest.name} (${"%,d".format(Locale.UK, dest.length())} bytes) in ${dest.parentFile?.name}; ${System.currentTimeMillis() - t0} ms")
                 return
             } catch (e: DownloadCancelledException) {
+                throw e
+            } catch (e: DownloadTooLargeException) {
                 throw e
             } catch (e: Exception) {
                 // The watcher dropped the connection mid-connect or mid-read: that's the Cancel, not an error.
@@ -363,6 +376,8 @@ class GitHubClient private constructor(
         total: Long,
         progress: ((Double) -> Unit)?,
         shouldCancel: (() -> Boolean)?,
+        maxBytes: Long,
+        label: String,
     ) {
         dest.outputStream().use { out ->
             val buf = ByteArray(1 shl 16)
@@ -371,6 +386,7 @@ class GitHubClient private constructor(
                 if (shouldCancel?.invoke() == true) throw DownloadCancelledException()
                 val n = input.read(buf)
                 if (n <= 0) break
+                DownloadLimits.check(label, written + n, maxBytes)
                 out.write(buf, 0, n)
                 written += n
                 if (total > 0) progress?.invoke(written.toDouble() / total.toDouble())

@@ -39,6 +39,10 @@ public sealed class MainForm : Form
     private readonly Panel _lockBanner = new();
     private readonly Label _lockBannerText = new();
     private readonly HouseButton _unlockBtn = new(HouseRole.Primary);   // the confirm behind it keeps the lock on by default
+    /// <summary>Retry, shown when claude.json couldn't take the launcher's show lock (the apps don't see it).</summary>
+    private readonly HouseButton _retryLockBtn = new(HouseRole.Secondary);
+    /// <summary>The suite-wide show lock in claude.json, and a write to it that didn't land.</summary>
+    private readonly SharedShowLock _sharedLock = new(on => ClaudeSettingsFile.SetSuiteShowLock(on), () => ClaudeSettingsFile.SuiteShowLock());
     private readonly Panel _whatsNewBanner = new();
     private readonly Label _whatsNewText = new();
     private readonly HouseButton _whatsNewBtn = new(HouseRole.Secondary);
@@ -477,16 +481,29 @@ public sealed class MainForm : Form
         _lockBannerText.AutoSize = true;
         _lockBannerText.UseMnemonic = false;
         _lockBannerText.Text = "Show lock is on — installs, updates and uninstalls are paused. Launching still works.";
-        _lockBanner.Paint += (_, e) => BannerEdge(e, _lockBanner, Theme.Info);
+        _lockBanner.Paint += (_, e) => BannerEdge(e, _lockBanner, LockTint);
         _unlockBtn.Text = "Turn Off";
         _unlockBtn.AutoSize = true;
         _unlockBtn.Click += (_, _) => RequestShowLock(false);
+        _retryLockBtn.Text = "Retry";
+        _retryLockBtn.AutoSize = true;
+        _retryLockBtn.Visible = false;
+        _retryLockBtn.AccessibleName = "Retry show lock for apps";
+        _retryLockBtn.Click += (_, _) => RetrySharedLock();
         _lockBanner.Controls.Add(_lockBannerText);
         _lockBanner.Controls.Add(_unlockBtn);
-        _lockBanner.Resize += (_, _) => LayoutBanner(_lockBanner, _lockBannerText, _unlockBtn);
-        _lockBannerText.TextChanged += (_, _) => LayoutBanner(_lockBanner, _lockBannerText, _unlockBtn);
+        _lockBanner.Controls.Add(_retryLockBtn);
+        _lockBanner.Resize += (_, _) => LayoutLockBanner();
+        _lockBannerText.TextChanged += (_, _) => LayoutLockBanner();
         return _lockBanner;
     }
+
+    /// <summary>The lock banner's buttons, right to left: Turn Off (while locked), then Retry (while the apps don't see it).</summary>
+    private void LayoutLockBanner() =>
+        LayoutBanner(_lockBanner, _lockBannerText, new[] { _unlockBtn, _retryLockBtn }.Where(b => b.Visible).ToArray());
+
+    /// <summary>Info blue for the lock itself; warn orange while the apps don't see it.</summary>
+    private Color LockTint => _sharedLock.Pending != null ? Theme.Warn : Theme.Info;
 
     /// <summary>The one-time "Updated to vX" notice after the launcher itself was updated.</summary>
     private Control BuildWhatsNewBanner()
@@ -678,7 +695,7 @@ public sealed class MainForm : Form
 
         LayoutBanner(_updateBanner, _updateBannerText, _updateBtn);
         LayoutBanner(_tokenBanner, _tokenBannerText, _tokenBtn);
-        LayoutBanner(_lockBanner, _lockBannerText, _unlockBtn);
+        LayoutLockBanner();
         LayoutBanner(_whatsNewBanner, _whatsNewText, _whatsNewDismiss, _whatsNewBtn);
         LayoutFilterBar();
         _noMatches.Margin = new Padding(0, S(6), 0, 0);
@@ -1206,10 +1223,22 @@ public sealed class MainForm : Form
         if (_settings.ShowLock == on) return;
         _settings.ShowLock = on;
         _settings.Save();
-        if (!fromClaudeFile) ClaudeSettingsFile.SetSuiteShowLock(on);
+        // The launcher's own lock holds whatever happens to the shared one; a write that fails is said, with Retry.
+        if (fromClaudeFile) _sharedLock.Adopted();
+        else if (!_sharedLock.Publish(on)) Log.Warn("show-lock", $"claude.json couldn't be written: the apps don't see show lock {(on ? "on" : "off")}");
         ApplyLock();
         Log.Write($"show lock {(on ? "on" : "off")}{(fromClaudeFile ? " (set in Stagehand or an app)" : "")}{(by != null ? $" ({by})" : "")}");
         if (on) StopEverything();
+    }
+
+    /// <summary>The banner's Retry: writes the waiting show lock to claude.json again (the rest of the file is kept).</summary>
+    private void RetrySharedLock()
+    {
+        var waiting = _sharedLock.Pending;
+        if (waiting == null) { ApplyLock(); return; }
+        if (_sharedLock.Retry()) Log.Write($"show lock {(waiting == true ? "on" : "off")} now written for the apps (retry)");
+        else Log.Warn("show-lock", "retry: claude.json still couldn't be written");
+        ApplyLock();
     }
 
     /// <summary>Reads the suite show lock from claude.json. At start: either side locked → both locked (never unlock
@@ -1226,14 +1255,17 @@ public sealed class MainForm : Form
             _lockedApps = apps;
             if (!initial) { ApplyLock(); RefreshDownloadAllButton(); }
         }
-        var shared = ClaudeSettingsFile.SuiteShowLock();
         if (initial)
         {
-            if (shared == true && !_settings.ShowLock) { _settings.ShowLock = true; _settings.Save(); }
-            else if (_settings.ShowLock && shared != true) ClaudeSettingsFile.SetSuiteShowLock(true);
+            if (_sharedLock.Start(_settings.ShowLock)) { _settings.ShowLock = true; _settings.Save(); }
+            if (_sharedLock.Pending != null) Log.Warn("show-lock", "at start: claude.json couldn't be written, so the apps don't see the launcher's show lock");
             return;
         }
-        if (shared is bool s && s != _settings.ShowLock) SetShowLock(s, fromClaudeFile: true);
+        bool? waiting = _sharedLock.Pending;
+        // A lock-on still waiting to be written is tried again; meanwhile nothing in the file may undo it.
+        if (_sharedLock.Activated(_settings.ShowLock) is bool s) SetShowLock(s, fromClaudeFile: true);
+        if (waiting != null && _sharedLock.Pending == null) Log.Write("show lock: the apps see the launcher's show lock again");
+        if (waiting != _sharedLock.Pending) ApplyLock();
     }
 
     /// <summary>Show lock just turned on: stop a batch and cancel every download in flight (a slot that has already
@@ -1251,7 +1283,18 @@ public sealed class MainForm : Form
     /// <summary>Reflects the show-lock setting everywhere: the banner, every row, the Download All button.</summary>
     private void ApplyLock()
     {
-        _lockBanner.Visible = Locked;
+        var warning = _sharedLock.Warning;
+        _lockBanner.Visible = Locked || warning != null;
+        _lockBannerText.Text = warning != null
+            ? warning + (Locked ? " Installs, updates and uninstalls are paused here." : "")
+            : "Show lock is on — installs, updates and uninstalls are paused. Launching still works.";
+        _unlockBtn.Visible = Locked;
+        _retryLockBtn.Visible = warning != null;
+        var dark = Theme.IsDark(_settings.Appearance);
+        _lockBanner.BackColor = Theme.BannerBack(LockTint, dark);
+        _lockBannerText.ForeColor = LockTint;
+        LayoutLockBanner();
+        _lockBanner.Invalidate();
         foreach (var r in _rows) { r.SetLocked(Locked); r.SetAppLocked(AppLocked(r.App.Id)); }
         RefreshDownloadAllButton();
     }
@@ -1346,10 +1389,12 @@ public sealed class MainForm : Form
             bool collapsed = IsCollapsed(key) && !filtering;
             bool pinnedGroup = key == PinnedKey;
             var header = HeaderFor(key);
-            header.Configure(key, title, rows.Count, collapsed, pinnedGroup, Theme.IsDark(_settings.Appearance));
+            header.Configure(key, title, rows.Count, collapsed, pinnedGroup, Theme.IsDark(_settings.Appearance), filtering);
             header.SetMoveEnabled(!filtering && !pinnedGroup && gi > firstCat, !filtering && !pinnedGroup && gi < lastCat);
             header.Width = width;
             header.Visible = true;
+            // Tab follows what's on screen: the placement order, also as TabIndex (not the order controls were created in).
+            header.TabIndex = idx;
             _list.Controls.SetChildIndex(header, idx++);
             used.Add(key);
 
@@ -1357,6 +1402,7 @@ public sealed class MainForm : Form
             foreach (var r in rows)
             {
                 r.Visible = true;
+                r.TabIndex = idx;
                 _list.Controls.SetChildIndex(r, idx++);
                 placed.Add(r);
             }
@@ -1396,7 +1442,8 @@ public sealed class MainForm : Form
 
     private void ToggleCollapsed(string key)
     {
-        if (!_settings.CollapsedCategories.Remove(key)) _settings.CollapsedCategories.Add(key);
+        // Filtered: every section shows open, so there's nothing to fold — and the layout the list returns to stays as it was.
+        if (!SectionFold.Toggle(_settings.CollapsedCategories, key, FilterActive)) return;
         _settings.Save();
         ReindexList();
         Log.Write($"{(IsCollapsed(key) ? "collapsed" : "expanded")} section {key}");
@@ -2137,7 +2184,8 @@ public sealed class MainForm : Form
 
             var cache = Path.Combine(InstallManager.Shared.CacheDir, $"{row.App.Id}-{rel.TagName}-{assetName}");
             var progress = new Progress<double>(p => row.SetProgress(p));
-            await client.DownloadAssetAsync(row.App.Owner, row.App.Repo, asset.Id, cache, progress, cts.Token);
+            await client.DownloadAssetAsync(row.App.Owner, row.App.Repo, asset.Id, cache, progress, cts.Token,
+                                            DownloadLimits.MaxFor(asset.Name, asset.Size), asset.Name);
             return new Downloaded(row, client, rel, asset, cache, assetName, variantId, tag, unattended);
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
@@ -2195,6 +2243,21 @@ public sealed class MainForm : Form
             RefreshDownloadAllButton();
             return null;
         }
+        // Cancel stays on through verification (two more small downloads and a hash of the whole file, which can take a
+        // while on a slow link) and the "close it first?" wait, up to the moment the install itself starts. The row's
+        // Cancel and show lock cancel it; Stop batch doesn't (a slot that has finished downloading still installs).
+        var verifyCts = new CancellationTokenSource();
+        if (!_rowCts.TryGetValue(row, out var verifying)) _rowCts[row] = verifying = new();
+        verifying[slotKey] = verifyCts;
+        void EndCancellable()
+        {
+            if (_rowCts.TryGetValue(row, out var active) && active.TryGetValue(slotKey, out var mine) && mine == verifyCts)
+            {
+                active.Remove(slotKey);
+                if (active.Count == 0) _rowCts.Remove(row);
+            }
+            row.RefreshCancellation();
+        }
         try
         {
             using var client = d.Client;
@@ -2202,12 +2265,14 @@ public sealed class MainForm : Form
             // was only downloading).
             _slotsInstalling.Add(slotKey);
             row.RefreshLaunch();
-            row.SetPhase("Verifying…", indeterminate: true);
+            row.SetPhase("Verifying…", indeterminate: true, cancellable: true);
+            row.RefreshCancellation();
             // The hash the SIGNED manifest lists for the download: checked again right before it's unpacked (the
             // "close it first?" question below can sit open for as long as the person likes).
             string? signedHash = null;
             var verification = await InstallManager.VerifyDownloadAsync(cache, asset, rel, row.App.Owner, row.App.Repo, client,
-                                                                        onVerifiedHash: h => signedHash = h);
+                                                                        onVerifiedHash: h => signedHash = h,
+                                                                        cancellationToken: verifyCts.Token);
             // Strict unless the user hand-picked an older version from the ⋯ list (which may predate the signed
             // manifest): latest, roll back, back to release and setup-file installs MUST verify against the signed
             // SHA256SUMS. A hash MISMATCH always aborts (it throws from VerifyDownloadAsync).
@@ -2241,7 +2306,7 @@ public sealed class MainForm : Form
             if (running.Length > 0)
             {
                 var name = row.App.Name + row.App.VariantSuffix(variantId);
-                row.SetPhase("Waiting…", indeterminate: true);
+                row.SetPhase("Waiting…", indeterminate: true, cancellable: true);
                 var answer = HouseMessage.Show(this,
                     $"{name} is open. Close it to install the update?\n\nIf it has unsaved work it will ask you first.",
                     $"{name} is open", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
@@ -2279,6 +2344,9 @@ public sealed class MainForm : Form
                 _ = Task.Run(() => InstallManager.TryDelete(cache));
                 return null;
             }
+            // The last moment Cancel counts: from here the install runs to its end (it commits as one step, or not at all).
+            verifyCts.Token.ThrowIfCancellationRequested();
+            EndCancellable();
             row.SetPhase("Installing…", indeterminate: true);
             // Everything disk-heavy OFF the UI thread in one Task.Run: the extract/copy (seconds for a Full
             // edition), the unlink of the cache file (the heaviest synchronous call that was left at the row
@@ -2317,6 +2385,14 @@ public sealed class MainForm : Form
                         ActivityHistory.ActionFor(fromVersion, rel.TagName), fromVersion, rel.TagName);
             return null;
         }
+        catch (OperationCanceledException) when (verifyCts.IsCancellationRequested)
+        {
+            // Cancelled before the install started: not a failure. Only this download goes; the installed version stays.
+            row.SetPhase(null);
+            _ = Task.Run(() => InstallManager.TryDelete(cache));
+            Log.Write($"install {row.App.Id} {rel.TagName}: cancelled before installing — {(fromVersion != null ? $"{fromVersion} stays installed" : "nothing was installed")}");
+            return null;
+        }
         catch (Exception ex)
         {
             FailSlot(row, ex, interactive, variantId, rel.TagName);
@@ -2324,6 +2400,8 @@ public sealed class MainForm : Form
         }
         finally
         {
+            EndCancellable();
+            verifyCts.Dispose();
             row.SetBusy(false);
             RefreshDownloadAllButton();
         }
@@ -2753,7 +2831,8 @@ public sealed class MainForm : Form
                 StagehandStatus.NotRunning(TriggerRegistration.StateDir(), DateTimeOffset.Now)),
             WebTriggerApps: TriggerAppChoices,
             WebTriggerHasToken: () => _triggerToken.Length > 0,
-            WebTriggerTokenChanged: ReloadTriggerToken));
+            WebTriggerTokenChanged: ReloadTriggerToken,
+            PublishShowLock: _sharedLock.Publish));
         dlg.ApplyTheme(Theme.IsDark(_settings.Appearance));
         // Settings has no Cancel: every control edits the live settings object as it changes (as the mac sheet does), so
         // closing it with its X is the same as Done. (Only Done used to apply and save them: after the X the window
@@ -2769,7 +2848,8 @@ public sealed class MainForm : Form
         if (launcherRestored) ReloadRestoredSettings();
         if (_settings.ShowLock != prevLock)
         {
-            ClaudeSettingsFile.SetSuiteShowLock(_settings.ShowLock);
+            // Settings wrote it as the box changed (through _sharedLock); once more, and the result is what the banner says.
+            _sharedLock.Publish(_settings.ShowLock);
             Log.Write($"show lock {(_settings.ShowLock ? "on" : "off")} (settings)");
             if (_settings.ShowLock) StopEverything();
         }
@@ -3180,11 +3260,14 @@ public sealed class MainForm : Form
     private sealed class TriggerHost(MainForm f) : ILauncherActionHost
     {
         public bool ShowLock => f._settings.ShowLock;
+        public string? ShowLockWarning => f._sharedLock.Warning;
 
-        /// <summary>Exactly Ctrl+L: the launcher's lock, the suite lock in claude.json, and every download stopped.</summary>
+        /// <summary>Exactly Ctrl+L: the launcher's lock, the suite lock in claude.json, and every download stopped. Already
+        /// on for the launcher only: the write to claude.json is tried again.</summary>
         public int TurnShowLockOn(string source)
         {
             int downloads = f._rowCts.Values.Sum(active => active.Count);
+            if (f._settings.ShowLock) { f.RetrySharedLock(); return 0; }
             f.SetShowLock(true, by: source);
             return downloads;
         }
@@ -3585,8 +3668,8 @@ public sealed class MainForm : Form
         _updateBannerText.ForeColor = Theme.Accent;
         _tokenBanner.BackColor = Theme.BannerBack(Theme.Warn, dark);
         _tokenBannerText.ForeColor = Theme.Warn;
-        _lockBanner.BackColor = Theme.BannerBack(Theme.Info, dark);
-        _lockBannerText.ForeColor = Theme.Info;
+        _lockBanner.BackColor = Theme.BannerBack(LockTint, dark);
+        _lockBannerText.ForeColor = LockTint;
         _whatsNewBanner.BackColor = Theme.BannerBack(Theme.Accent, dark);
         _whatsNewText.ForeColor = Theme.Accent;
         _filterBar.BackColor = Theme.Bg(dark);

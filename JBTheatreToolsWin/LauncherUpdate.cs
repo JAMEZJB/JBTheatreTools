@@ -43,7 +43,8 @@ public static class LauncherUpdate
         ClearStaleStaging();
         // Per process: another launcher on this machine may be downloading into the staging folder too.
         var dest = Path.Combine(StagingDir, $"{Environment.ProcessId}-{asset.Name}");
-        await client.DownloadAssetAsync(self.Owner, self.Repo, asset.Id, dest, progress);
+        await client.DownloadAssetAsync(self.Owner, self.Repo, asset.Id, dest, progress, default,
+                                        DownloadLimits.MaxFor(asset.Name, asset.Size), asset.Name);
         // Strict: the launcher's own release always ships a signed SHA256SUMS. A size/hash mismatch throws inside
         // VerifyDownloadAsync; a missing manifest or an unlisted asset is refused too.
         string? signedHash = null;

@@ -69,6 +69,30 @@ public class RelativeAgeTests
     }
 }
 
+public class SectionFoldTests
+{
+    [Fact]
+    public void FoldsAndUnfoldsWhenNotFiltered()
+    {
+        var collapsed = new List<string>();
+        Assert.True(SectionFold.Toggle(collapsed, "network", filterActive: false));
+        Assert.Equal(new[] { "network" }, collapsed);
+        Assert.True(SectionFold.Toggle(collapsed, "network", filterActive: false));
+        Assert.Empty(collapsed);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AClickWhileFilteredChangesNothing(bool startFolded)
+    {
+        var collapsed = startFolded ? new List<string> { "network" } : new List<string>();
+        Assert.False(SectionFold.Toggle(collapsed, "network", filterActive: AppFilter.IsActive("dmx", StatusFilter.All)));
+        Assert.False(SectionFold.Toggle(collapsed, "network", filterActive: AppFilter.IsActive("", StatusFilter.Updates)));
+        Assert.Equal(startFolded, collapsed.Contains("network"));   // the list returns to the layout it had
+    }
+}
+
 public class AppFilterTests
 {
     [Fact]
@@ -507,5 +531,41 @@ public class LauncherWhatsNewTests
         Assert.True(LauncherWhatsNew.ShouldShow(null, "1.30.0", existingInstall: true));
         Assert.True(LauncherWhatsNew.ShouldShow("", "1.30.0", existingInstall: true));
         Assert.False(LauncherWhatsNew.ShouldShow("1.30.0", "1.30.0", existingInstall: true));
+    }
+}
+
+public class DownloadLimitsTests : IDisposable
+{
+    private readonly string dir = Path.Combine(Environment.GetEnvironmentVariable("JBTT_TEST_ROOT") ?? Path.GetTempPath(),
+        "limits-test-" + Guid.NewGuid().ToString("N"));
+    public DownloadLimitsTests() => Directory.CreateDirectory(dir);
+    public void Dispose() { try { Directory.Delete(dir, true); } catch { } }
+
+    [Theory]
+    [InlineData("SHA256SUMS", 999, DownloadLimits.SumsMax)]
+    [InlineData("SHA256SUMS.minisig", 999, DownloadLimits.SignatureMax)]
+    [InlineData("Demo-Windows-x64.exe", 450_000_000, 450_000_000)]
+    [InlineData("Demo-Windows-x64.exe", 0, DownloadLimits.AssetFallbackMax)]
+    public void EachRoleHasItsCeiling(string name, long listed, long max) => Assert.Equal(max, DownloadLimits.MaxFor(name, listed));
+
+    [Fact]
+    public void ChecksAgainstTheCeiling()
+    {
+        DownloadLimits.Check("SHA256SUMS", DownloadLimits.SumsMax, DownloadLimits.SumsMax);
+        DownloadLimits.Check("SHA256SUMS", -1, DownloadLimits.SumsMax);   // no length announced
+        var e = Assert.Throws<DownloadTooLargeException>(() => DownloadLimits.Check("SHA256SUMS", 5_200_000, DownloadLimits.SumsMax));
+        Assert.Equal("SHA256SUMS is 5.2 MB, more than the 1.0 MB a checksum list can be. Refusing it.", e.Message);
+        e = Assert.Throws<DownloadTooLargeException>(() => DownloadLimits.Check("Demo.exe", 451_000_000, 450_000_000));
+        Assert.Equal("Demo.exe is 451 MB, more than the 450 MB the release lists. Refusing it.", e.Message);
+    }
+
+    [Fact]
+    public void BoundedReadsKeepWhatFitsAndDropAByteOrderMark()
+    {
+        var p = Path.Combine(dir, "sig");
+        File.WriteAllBytes(p, new byte[] { 0xEF, 0xBB, 0xBF }.Concat("untrusted comment: x"u8.ToArray()).ToArray());
+        Assert.Equal("untrusted comment: x", DownloadLimits.ReadAllText(p, "SHA256SUMS.minisig", DownloadLimits.SignatureMax));
+        File.WriteAllBytes(p, new byte[DownloadLimits.SignatureMax + 1]);
+        Assert.Throws<DownloadTooLargeException>(() => DownloadLimits.ReadAllBytes(p, "SHA256SUMS.minisig", DownloadLimits.SignatureMax));
     }
 }

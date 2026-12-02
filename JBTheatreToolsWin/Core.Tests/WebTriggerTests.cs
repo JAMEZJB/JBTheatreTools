@@ -28,7 +28,16 @@ public sealed class WebTriggerTests : IDisposable
         public DateTimeOffset? LastCheck = DateTimeOffset.UtcNow.AddMinutes(-14);
 
         public bool ShowLock => Lock;
-        public int TurnShowLockOn(string source) { Lock = true; Lines.Add($"show lock on ({source})"); var n = Downloads; Downloads = 0; return n; }
+        /// <summary>claude.json refuses writes: the launcher locks, the apps don't.</summary>
+        public bool SharedRefuses;
+        public string? Warning;
+        public string? ShowLockWarning => Warning;
+        public int TurnShowLockOn(string source)
+        {
+            Lock = true; Lines.Add($"show lock on ({source})");
+            Warning = SharedRefuses ? SharedShowLock.OnFailed : null;
+            var n = Downloads; Downloads = 0; return n;
+        }
         public IReadOnlyList<LauncherActions.App> Apps() => new[]
         {
             new LauncherActions.App("dmxtools", "DMX Tools", new[] { new LauncherActions.Slot("dmxtools", "") }),
@@ -241,6 +250,30 @@ public sealed class WebTriggerTests : IDisposable
         Assert.Equal(200, s);
         Assert.Equal("Show lock is already on\n", body);
         Assert.Equal(404, Post("/actions/show-lock-off").Status);   // there is no "off", on purpose
+    }
+
+    [Fact]
+    public void ShowLockOnThatTheAppsDontGetIsNotReportedAsDone()
+    {
+        _host.SharedRefuses = true;
+        var (s, body) = Post("/actions/show-lock-on");
+        Assert.Equal(502, s);
+        var j = J(body);
+        Assert.False(j["ok"]!.GetValue<bool>());
+        Assert.True(j["show_lock"]!.GetValue<bool>());
+        Assert.False(j["apps_show_lock"]!.GetValue<bool>());
+        Assert.Equal(2, j["downloads_stopped"]!.GetValue<int>());
+        Assert.Equal("Launcher locked. Couldn't turn on show lock for apps.", j["error"]!.GetValue<string>());
+        // Status says the same while it waits…
+        Assert.Equal("Show lock on · 11 apps installed · 2 updates waiting (last check 14 min ago) · launcher 1.36.0 · Launcher locked. Couldn't turn on show lock for apps\n",
+                     Post("/actions/status?reply=text").Body);
+        Assert.False(J(Post("/actions/status").Body)["apps_show_lock"]!.GetValue<bool>());
+        // …and pressing again tries again rather than answering "already on".
+        _host.SharedRefuses = false;
+        (s, body) = Post("/actions/show-lock-on?reply=text");
+        Assert.Equal(200, s);
+        Assert.Equal("Show lock is on, now for the apps too\n", body);
+        Assert.True(J(Post("/actions/status").Body)["apps_show_lock"]!.GetValue<bool>());
     }
 
     [Fact]

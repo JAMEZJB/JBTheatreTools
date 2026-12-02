@@ -716,10 +716,14 @@ public sealed class InstallManager
     /// </summary>
     /// <param name="onVerifiedHash">Given the SHA-256 the SIGNED manifest lists for the asset, when the result is
     /// Verified — so a later step can re-check a copy against the signed value, not against a re-read of the file.</param>
+    /// <param name="cancellationToken">Stops both small downloads and the hash (an <see cref="OperationCanceledException"/>);
+    /// the downloaded file itself is left for the caller to remove.</param>
     public static async Task<VerifyResult> VerifyDownloadAsync(string file, ReleaseAsset asset, ReleaseInfo release,
                                                                string owner, string repo, GitHubClient client,
-                                                               Action<string>? onVerifiedHash = null)
+                                                               Action<string>? onVerifiedHash = null,
+                                                               CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var fi = new FileInfo(file);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         if (asset.Size > 0 && fi.Exists && fi.Length != asset.Size)
@@ -737,9 +741,13 @@ public sealed class InstallManager
         }
 
         var sumsPath = file + ".SHA256SUMS";
-        await client.DownloadAssetAsync(owner, repo, sumsAsset.Id, sumsPath, null);
         byte[] sumsBytes;
-        try { sumsBytes = File.ReadAllBytes(sumsPath); }
+        try
+        {
+            await client.DownloadAssetAsync(owner, repo, sumsAsset.Id, sumsPath, null, cancellationToken,
+                                            DownloadLimits.SumsMax, sumsAsset.Name);
+            sumsBytes = DownloadLimits.ReadAllBytes(sumsPath, sumsAsset.Name, DownloadLimits.SumsMax);
+        }
         finally { TryDelete(sumsPath); }
 
         // Authenticity (audit F1): the manifest is trusted only if the controller's OFFLINE minisign
@@ -751,9 +759,13 @@ public sealed class InstallManager
         if (sigAsset != null)
         {
             var sigPath = file + ".SHA256SUMS.minisig";
-            await client.DownloadAssetAsync(owner, repo, sigAsset.Id, sigPath, null);
             string sigText;
-            try { sigText = File.ReadAllText(sigPath); }
+            try
+            {
+                await client.DownloadAssetAsync(owner, repo, sigAsset.Id, sigPath, null, cancellationToken,
+                                                DownloadLimits.SignatureMax, sigAsset.Name);
+                sigText = DownloadLimits.ReadAllText(sigPath, sigAsset.Name, DownloadLimits.SignatureMax);
+            }
             finally { TryDelete(sigPath); }
             try { Minisign.Verify(sumsBytes, sigText, $"{repo} {release.TagName}"); }
             catch (Minisign.VerifyException ex)
@@ -774,7 +786,7 @@ public sealed class InstallManager
             Log.Debug("verify", $"{repo} {release.TagName}: {asset.Name} is not listed in SHA256SUMS");
             return VerifyResult.AssetNotListed;
         }
-        var actual = await Task.Run(() => Sha256Hex(file));   // 450 MB hash — never on the UI thread
+        var actual = await Task.Run(() => Sha256Hex(file, cancellationToken), cancellationToken);   // 450 MB hash — never on the UI thread
         if (!string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
         {
             TryDelete(file);
@@ -798,8 +810,15 @@ public sealed class InstallManager
             throw new InstallVerificationException($"No SHA256SUMS at {sumsPath}. Copy the release's SHA256SUMS and SHA256SUMS.minisig next to the file (or pass --sums).");
         if (!File.Exists(sigPath))
             throw new InstallVerificationException($"No signature at {sigPath}. Copy the release's SHA256SUMS.minisig next to its SHA256SUMS.");
-        var sumsBytes = File.ReadAllBytes(sumsPath);
-        try { Minisign.Verify(sumsBytes, File.ReadAllText(sigPath), $"{repo} {tag}", publicKey); }
+        byte[] sumsBytes;
+        string sigText;
+        try
+        {
+            sumsBytes = DownloadLimits.ReadAllBytes(sumsPath, "SHA256SUMS", DownloadLimits.SumsMax);
+            sigText = DownloadLimits.ReadAllText(sigPath, "SHA256SUMS.minisig", DownloadLimits.SignatureMax);
+        }
+        catch (DownloadTooLargeException ex) { throw new InstallVerificationException(ex.Message); }
+        try { Minisign.Verify(sumsBytes, sigText, $"{repo} {tag}", publicKey); }
         catch (Minisign.VerifyException ex) { throw new InstallVerificationException($"Refusing {assetName}: {ex.Message}"); }
         var expected = ExpectedSha256(assetName, System.Text.Encoding.UTF8.GetString(sumsBytes))
             ?? throw new InstallVerificationException($"{assetName} isn't listed in that SHA256SUMS ({repo} {tag}).");
@@ -822,12 +841,21 @@ public sealed class InstallManager
     /// <summary>The hash listed for an asset in a SHA256SUMS text (parsing lives in Core: <see cref="Sha256Sums"/>).</summary>
     public static string? ExpectedSha256(string assetName, string sumsText) => Sha256Sums.Expected(assetName, sumsText);
 
-    /// <summary>Streams <paramref name="path"/> through SHA-256 and returns the lowercase hex digest.</summary>
-    public static string Sha256Hex(string path)
+    /// <summary>Streams <paramref name="path"/> through SHA-256 and returns the lowercase hex digest. Cancelling
+    /// <paramref name="cancellationToken"/> stops it between 1 MB reads.</summary>
+    public static string Sha256Hex(string path, CancellationToken cancellationToken = default)
     {
-        using var sha = SHA256.Create();
-        using var fs = File.OpenRead(path);
-        return Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.SequentialScan);
+        var buffer = new byte[1 << 20];
+        int n;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if ((n = fs.Read(buffer, 0, buffer.Length)) == 0) break;
+            sha.AppendData(buffer, 0, n);
+        }
+        return Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
     }
 
     public static void TryDelete(string path)

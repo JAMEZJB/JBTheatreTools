@@ -9,9 +9,16 @@ public sealed record InstalledPayload(string Executable, string Directory);
 /// pointer is the commit point; a failed preparation or commit only removes the new generation.</summary>
 public static class InstallTransaction
 {
+    /// <summary>The most a ZIP may unpack to. A Full edition unpacks to well under 2 GB; anything past this isn't a
+    /// suite build, however it was signed.</summary>
+    public const long ExpandedMax = 8_000_000_000;
+    /// <summary>The most entries a ZIP may hold (a Full edition has a few thousand files).</summary>
+    public const int EntriesMax = 200_000;
+
+    /// <param name="expandedMax">The unpacked-size ceiling (tests pass a small one; null = <see cref="ExpandedMax"/>).</param>
     public static InstalledPayload Install(string appDirectory, string slot, string download,
         string assetName, string preferredStem, Action<InstalledPayload> commit,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, long? expandedMax = null)
     {
         ValidateComponent(slot);
         ValidateComponent(assetName);
@@ -34,7 +41,7 @@ public static class InstallTransaction
             string executable;
             if (zip)
             {
-                Extract(download, staging, cancellationToken);
+                Extract(download, staging, expandedMax ?? ExpandedMax, cancellationToken);
                 var exes = System.IO.Directory.EnumerateFiles(staging, "*", SearchOption.AllDirectories)
                     .Where(p => p.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)).ToList();
                 executable = FullApp.PickMainExe(exes, preferredStem)
@@ -104,9 +111,37 @@ public static class InstallTransaction
             throw new InvalidDataException("An install path contains a reserved Windows filename.");
     }
 
-    private static void Extract(string download, string staging, CancellationToken token)
+    /// <summary>Why a ZIP of <paramref name="entryCount"/> entries listing <paramref name="declared"/> bytes in all can't be
+    /// unpacked here (too many entries, too big, or more than the drive has free), or null when it can. A negative
+    /// <paramref name="free"/> means "couldn't tell" and never blocks.</summary>
+    public static string? ExpandedSizeProblem(int entryCount, long declared, long free, long max = ExpandedMax)
+    {
+        if (entryCount > EntriesMax)
+            return $"The ZIP holds {entryCount:N0} files, more than any suite build ({EntriesMax:N0}). Refusing it.";
+        if (declared > max)
+            return $"The ZIP unpacks to {ByteSize.Format(declared)}, more than any suite build ({ByteSize.Format(max)}). Refusing it.";
+        return DiskSpace.Shortfall(declared > long.MaxValue - DiskSpace.Margin ? long.MaxValue : declared + DiskSpace.Margin, free);
+    }
+
+    private static long FreeSpace(string folder)
+    {
+        try
+        {
+            var root = Path.GetPathRoot(Path.GetFullPath(folder));
+            return string.IsNullOrEmpty(root) ? -1 : new DriveInfo(root).AvailableFreeSpace;
+        }
+        catch (Exception) { return -1; }
+    }
+
+    private static void Extract(string download, string staging, long expandedMax, CancellationToken token)
     {
         using var archive = ZipFile.OpenRead(download);
+        // What the archive says it unpacks to, checked before a byte is written…
+        long declared = 0;
+        foreach (var entry in archive.Entries)
+            declared = entry.Length > long.MaxValue - declared ? long.MaxValue : declared + entry.Length;
+        if (ExpandedSizeProblem(archive.Entries.Count, declared, FreeSpace(staging), expandedMax) is { } problem)
+            throw new InvalidDataException(problem);
         var entries = new List<(ZipArchiveEntry Entry, string Destination, bool IsDirectory)>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in archive.Entries)
@@ -128,6 +163,7 @@ public static class InstallTransaction
                 throw new InvalidDataException("A ZIP entry is outside the installation folder.");
             entries.Add((entry, destination, directory));
         }
+        // …and held while unpacking: no entry may give more bytes than it declared.
         foreach (var item in entries)
         {
             token.ThrowIfCancellationRequested();
@@ -135,19 +171,23 @@ public static class InstallTransaction
             System.IO.Directory.CreateDirectory(Path.GetDirectoryName(item.Destination)!);
             using var source = item.Entry.Open();
             using var destination = new FileStream(item.Destination, FileMode.CreateNew, FileAccess.Write);
-            Copy(source, destination, token);
+            Copy(source, destination, token, item.Entry.Length);
         }
     }
 
-    private static void Copy(Stream source, Stream destination, CancellationToken token)
+    private static void Copy(Stream source, Stream destination, CancellationToken token, long limit = -1)
     {
         byte[] buffer = new byte[81920];
         int count;
+        long total = 0;
         while (true)
         {
             token.ThrowIfCancellationRequested();
             count = source.Read(buffer, 0, buffer.Length);
             if (count == 0) break;
+            total += count;
+            if (limit >= 0 && total > limit)
+                throw new InvalidDataException("A file in the ZIP unpacks to more than the ZIP says it holds. Refusing it.");
             destination.Write(buffer, 0, count);
         }
         destination.Flush();

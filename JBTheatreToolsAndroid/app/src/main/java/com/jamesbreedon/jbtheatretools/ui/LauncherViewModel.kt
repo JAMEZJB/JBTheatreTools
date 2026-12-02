@@ -767,10 +767,11 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         AppLog.get(getApplication()).log("moved ${app.id} ${if (up) "up" else "down"}")
     }
 
+    /** Folds or opens a section (paused while a filter is on: every section shows then, and nothing is saved). */
     fun toggleSection(key: String) {
-        val l = _state.value.layout
-        val now = if (key in l.collapsed) l.collapsed - key else l.collapsed + key
-        saveLayout(l.copy(collapsed = now))
+        val s = _state.value
+        val now = AppLayout.toggleCollapsed(s.layout.collapsed, key, s.filtering) ?: return
+        saveLayout(s.layout.copy(collapsed = now))
     }
 
     fun showSectionSheet(key: String?) = _state.update { it.copy(sectionSheet = key) }

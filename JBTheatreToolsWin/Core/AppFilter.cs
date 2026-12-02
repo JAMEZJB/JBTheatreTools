@@ -43,3 +43,17 @@ public static class AppFilter
         _ => "All",
     };
 }
+
+/// <summary>Folding a section of the list (its header's disclosure). While the list is filtered every section is shown
+/// open, so a fold can't be seen and isn't allowed: a click then must not change the layout the list returns to.</summary>
+public static class SectionFold
+{
+    /// <summary>Folds <paramref name="key"/> if open, unfolds it if folded. False (and nothing changed) while
+    /// <paramref name="filterActive"/>; true when <paramref name="collapsed"/> changed (the caller saves it).</summary>
+    public static bool Toggle(ICollection<string> collapsed, string key, bool filterActive)
+    {
+        if (filterActive) return false;
+        if (!collapsed.Remove(key)) collapsed.Add(key);
+        return true;
+    }
+}

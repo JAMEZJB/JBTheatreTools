@@ -283,12 +283,7 @@ public sealed class AppRowControl : UserControl
         _lockPill.AutoSize = true;
 
         _install.AutoSize = true;
-        _install.Click += async (_, _) =>
-        {
-            // "Back to release" installs that exact stable tag (a downgrade from a dev build); else the latest.
-            if (BackToReleaseTag is { } tag) { if (InstallVersionRequested != null) await InstallVersionRequested(this, tag); }
-            else if (InstallRequested != null) await InstallRequested(this);
-        };
+        _install.Click += async (_, _) => await InstallButtonAsync();
 
         _launch.Text = "Launch";
         _launch.AutoSize = true;
@@ -533,6 +528,49 @@ public sealed class AppRowControl : UserControl
         if (wasDragging) { Capture = false; ReorderEnd?.Invoke(); }
     }
 
+    /// <summary>What Install / Update / Retry / Back to release does — the list row's button, and the grid tile's ⋯ menu item.</summary>
+    private async Task InstallButtonAsync()
+    {
+        if (IsBusy || _locked) return;   // the same guards as the button's own state
+        // "Back to release" installs that exact stable tag (a downgrade from a dev build); else the latest.
+        if (BackToReleaseTag is { } tag) { if (InstallVersionRequested != null) await InstallVersionRequested(this, tag); }
+        else if (InstallRequested != null) await InstallRequested(this);
+    }
+
+    /// <summary>The grid tile has no Install / Launch buttons of its own: its ⋯ menu leads with them, enabled exactly when
+    /// the list row's buttons would be.</summary>
+    private void AddPrimaryItems(ContextMenuStrip menu)
+    {
+        int before = menu.Items.Count;
+        if (Installed != null)
+        {
+            var open = new ToolStripMenuItem($"Launch {DisplayName}") { Enabled = CanLaunch };
+            open.Click += (_, _) => { if (CanLaunch) LaunchRequested?.Invoke(this); };
+            menu.Items.Add(open);
+        }
+        if (_installOffered)
+        {
+            var install = new ToolStripMenuItem(_install.Text) { Enabled = _install.Enabled && !IsBusy && !_locked };
+            install.Click += async (_, _) => await InstallButtonAsync();
+            menu.Items.Add(install);
+        }
+        if (menu.Items.Count > before) menu.Items.Add(new ToolStripSeparator());
+    }
+
+    /// <summary>Opens <paramref name="menu"/> from the ⋯ button when that's how it was asked for (a click, or Space / Enter
+    /// on it), else at the pointer (a right-click). A list row's ⋯ is at its right edge, so the menu drops to the left;
+    /// a grid tile's is at its top-left corner, so the menu drops to the right — either way over the row it belongs to.</summary>
+    private void ShowMenu(ContextMenuStrip menu, bool fromButton)
+    {
+        HouseMenu.Apply(menu, DeviceDpi);
+        if (fromButton && _more.Visible)
+        {
+            if (_compact) menu.Show(_more, new Point(0, _more.Height + S(2)), ToolStripDropDownDirection.BelowRight);
+            else menu.Show(_more, new Point(_more.Width, _more.Height + S(2)), ToolStripDropDownDirection.BelowLeft);
+        }
+        else menu.Show(Cursor.Position);
+    }
+
     /// <summary>Double-click / grid-tile click: install the selected variant when it differs from the
     /// installed one; else launch when installed; else install (when the status allows it).</summary>
     private void PrimaryAction()
@@ -573,29 +611,35 @@ public sealed class AppRowControl : UserControl
         _openMenu?.Close();
         _openMenu = menu;
         _openMenuBusy = IsBusy;
+        _openMenuCancel = false;
         menu.Closed += (_, _) => { if (_openMenu == menu) _openMenu = null; };
         // The pointer left for the menu while the menu held it, so the row never heard it go: re-check the hover wash.
         menu.Closed += (_, _) => RecomputeHover();
-        // While busy (reached by right-click; the ⋯ button is off) the only actions are opening the app while it's
-        // still just downloading, and stopping the download — the grid tile has no Launch or Cancel button of its own.
+        // While busy (a right-click, or the grid tile's ⋯ — the list row's ⋯ is off then) the only actions are opening the
+        // app while it's still just downloading, stopping the download or its check before the install starts, and
+        // Details — the grid tile has no Launch or Cancel button of its own.
         if (IsBusy)
         {
             if (Installed != null && CanLaunch)
             {
                 var open = new ToolStripMenuItem($"Launch {DisplayName}");
-                open.Click += (_, _) => LaunchRequested?.Invoke(this);
+                open.Click += (_, _) => { if (CanLaunch) LaunchRequested?.Invoke(this); };
                 menu.Items.Add(open);
             }
             if (CanCancel)
             {
-                var stop = new ToolStripMenuItem("Cancel download") { ToolTipText = "Stop this download" };
-                stop.Click += (_, _) => CancelRequested?.Invoke(this);
+                var stop = new ToolStripMenuItem("Cancel download") { ToolTipText = "Stop this download before it installs" };
+                stop.Click += (_, _) => { if (CanCancel) CancelRequested?.Invoke(this); };
                 menu.Items.Add(stop);
+                _openMenuCancel = true;
             }
-            if (menu.Items.Count > 0) { HouseMenu.Apply(menu, DeviceDpi); menu.Show(Cursor.Position); }
-            else menu.Dispose();   // never shown, so never closed
+            var busyDetails = new ToolStripMenuItem("Details…");
+            busyDetails.Click += (_, _) => DetailsRequested?.Invoke(this);
+            menu.Items.Add(busyDetails);
+            ShowMenu(menu, fromButton);
             return;
         }
+        if (_compact) AddPrimaryItems(menu);
         bool pinned = IsPinnedQuery?.Invoke(this) ?? false;
         var pin = new ToolStripMenuItem(pinned ? "Unpin from top" : "Pin to top");
         pin.Click += (_, _) => PinToggleRequested?.Invoke(this);
@@ -710,11 +754,7 @@ public sealed class AppRowControl : UserControl
             uninstall.Click += (_, _) => UninstallRequested?.Invoke(this);
             menu.Items.Add(uninstall);
         }
-        HouseMenu.Apply(menu, DeviceDpi);
-        if (fromButton && _more.Visible)
-            menu.Show(_more, new Point(_more.Width, _more.Height + S(2)), ToolStripDropDownDirection.BelowLeft);
-        else
-            menu.Show(Cursor.Position);
+        ShowMenu(menu, fromButton);
     }
 
     /// <summary>Show lock on/off for this row (MainForm drives it for every row).</summary>
@@ -796,7 +836,7 @@ public sealed class AppRowControl : UserControl
     }
 
     /// <summary>Grid-tile layout: a large centred icon, the name below it, and a compact status line.
-    /// Per-app actions live in the right-click menu; a double-click launches or installs.</summary>
+    /// Per-app actions live in the ⋯ menu (Tab to it, Space / Enter) or a right-click; a double-click launches or installs.</summary>
     private void LayoutCompact()
     {
         int w = Width;
@@ -812,7 +852,13 @@ public sealed class AppRowControl : UserControl
         _progress.Location = new Point(S(12), Height - S(8));
         _progress.Width = w - S(24);
         _blurb.Visible = _version.Visible = _whatsNew.Visible = false;
-        _install.Visible = _launch.Visible = _more.Visible = _cancel.Visible = false;   // tile: right-click menu
+        _install.Visible = _launch.Visible = _cancel.Visible = false;   // tile: the ⋯ menu (or a right-click) has them
+        // ⋯ in the top-left corner (the pin marker has the top-right): the tile's keyboard route to Launch / Install,
+        // Details and, while a download can be stopped, Cancel.
+        _more.Visible = true;
+        _more.Size = _more.GetPreferredSize(Size.Empty);
+        _more.Location = new Point(S(4), S(4));
+        _more.Enabled = true;
         // The Light/Full picker, as on the list row (it was hidden in grid view, leaving only the ⋯ menu), centred.
         _variant.Visible = App.HasVariants;
         if (App.HasVariants) _variant.Location = new Point((w - _variant.Width) / 2, _badge.Bottom + S(3));
@@ -823,6 +869,10 @@ public sealed class AppRowControl : UserControl
     {
         _compact = compact;
         _tilePressed = false;
+        // A tile's ⋯ stays on while busy (its menu then has Cancel and Details); a list row's goes off (it has buttons).
+        _more.Enabled = !IsBusy || compact;
+        _more.TabIndex = compact ? 0 : 10;   // a tile: ⋯ (top-left) before the edition picker; a row: after the buttons
+        _variant.TabIndex = compact ? 1 : 0;
         if (_nameFont != null && _nameTileFont != null) _name.Font = compact ? _nameTileFont : _nameFont;
         BackColor = RowBack();
         if (compact)
@@ -1059,6 +1109,10 @@ public sealed class AppRowControl : UserControl
     private int _busyCount;
     private ContextMenuStrip? _openMenu;
     private bool _openMenuBusy;
+    /// <summary>The open menu offers "Cancel download" (it closes when that stops being true).</summary>
+    private bool _openMenuCancel;
+    /// <summary>Install / Update / Retry / Back to release is on offer (the list button shows; the tile's ⋯ menu lists it).</summary>
+    private bool _installOffered;
 
     public void SetBusy(bool on)
     {
@@ -1069,7 +1123,7 @@ public sealed class AppRowControl : UserControl
         if (!busy) _cancellable = false;
         _install.Enabled = !busy;
         RefreshLaunch();
-        _more.Enabled = !busy;
+        _more.Enabled = !busy || _compact;   // a tile's ⋯ is its only keyboard route to Cancel
         _progress.Visible = busy;
         if (!busy)
         {
@@ -1125,7 +1179,8 @@ public sealed class AppRowControl : UserControl
         BackToReleaseTag = ComputeBackToRelease();
         // A held app offers no Update / Retry (that would move it off its version); show lock offers nothing.
         bool offerInstall = Status is RowStatus.NotInstalled or RowStatus.UpdateAvailable or RowStatus.Error && !held;
-        _install.Visible = !_locked && (BackToReleaseTag != null || offerInstall);
+        _installOffered = !_locked && (BackToReleaseTag != null || offerInstall);
+        _install.Visible = _installOffered;
         _install.Text = BackToReleaseTag != null ? "Back to release"
             : Status == RowStatus.UpdateAvailable ? "Update" : (installed ? "Retry" : "Install");
         // Never while this row is installing: a Refresh / unlock re-running this used to re-enable Install mid-download,
@@ -1148,8 +1203,15 @@ public sealed class AppRowControl : UserControl
 
     private bool CanCancel => CancellationAvailableQuery?.Invoke(this) ?? _cancellable;
 
-    /// <summary>Refreshes the Cancel control when its active download starts or ends.</summary>
-    public void RefreshCancellation() => LayoutControls();
+    /// <summary>Refreshes the Cancel control when its active download starts or ends. An open menu still offering
+    /// "Cancel download" closes once nothing can be cancelled (the install itself has started) — checked after the
+    /// current step, so the hand-over from download to verification (one ends, the next begins) doesn't close it.</summary>
+    public void RefreshCancellation()
+    {
+        LayoutControls();
+        if (_openMenu != null && _openMenuCancel && IsHandleCreated)
+            BeginInvoke(() => { if (_openMenu != null && _openMenuCancel && !CanCancel) _openMenu.Close(); });
+    }
 
     /// <summary>The control's own background — which its child labels inherit. A list row is a surface
     /// that lifts on hover; a GRID TILE is the panel fill (raised on hover, sunken while pressed), with OnPaint

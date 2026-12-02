@@ -284,8 +284,12 @@ fun LauncherScreen(vm: LauncherViewModel, widthClass: WindowWidthSizeClass) {
                     PrimaryButton("Open", Modifier.fillMaxWidth()) { vm.openApp(app) }
                     VSpace(10.dp)
                 }
-                if (progress?.phase == InstallProgress.Phase.DOWNLOADING) {
-                    SecondaryButton("Cancel download", Modifier.fillMaxWidth()) { vm.cancelInstall(app) }
+                if (progress?.cancellable == true) {
+                    // Until the build goes to the system installer: downloading, verifying, waiting its turn.
+                    SecondaryButton(
+                        if (progress.phase == InstallProgress.Phase.DOWNLOADING) "Cancel download" else "Cancel install",
+                        Modifier.fillMaxWidth(),
+                    ) { vm.cancelInstall(app) }
                     VSpace(10.dp)
                 } else if (!state.showLock && status?.backToRelease == true) {
                     SecondaryButton("Back to release v${status.latestVersion}", Modifier.fillMaxWidth()) {
@@ -359,8 +363,17 @@ fun LauncherScreen(vm: LauncherViewModel, widthClass: WindowWidthSizeClass) {
             Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
                 TitleText(title)
                 VSpace(12.dp)
-                SecondaryButton(if (key in state.layout.collapsed) "Expand section" else "Collapse section", Modifier.fillMaxWidth()) {
+                SecondaryButton(
+                    if (key in state.layout.collapsed) "Expand section" else "Collapse section",
+                    Modifier.fillMaxWidth(),
+                    enabled = !state.filtering,
+                ) {
                     vm.toggleSection(key)
+                }
+                if (state.filtering) {
+                    VSpace(6.dp)
+                    SmallText("Sections stay open while filtering. Clear the search and filter to fold or move them.",
+                        color = c.text3, weight = FontWeight.Normal, maxLines = 2)
                 }
                 if (key != AppLayout.PINNED_KEY) {
                     VSpace(10.dp)
@@ -792,6 +805,7 @@ private fun TileGrid(
                     group.title, rows.size, collapsed,
                     onToggle = { vm.toggleSection(group.key) },
                     onLongPress = { vm.showSectionSheet(group.key) },
+                    filtering = state.filtering,
                 )
             }
             if (!collapsed) {
@@ -871,6 +885,7 @@ private fun GroupedList(vm: LauncherViewModel, state: LauncherUiState, gutter: a
                     group.title, rows.size, collapsed,
                     onToggle = { vm.toggleSection(group.key) },
                     onLongPress = { vm.showSectionSheet(group.key) },
+                    filtering = state.filtering,
                 )
             }
             if (!collapsed) {
@@ -963,10 +978,16 @@ private fun AppRow(status: AppStatus, progress: InstallProgress?, vm: LauncherVi
             VSpace(8.dp)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 SmallText(progressLine(progress), Modifier.weight(1f), color = c.text2, weight = FontWeight.Normal)
-                if (progress.phase == InstallProgress.Phase.DOWNLOADING) {
+                if (progress.cancellable) {
                     GhostButton(
                         "Cancel",
-                        Modifier.width(88.dp).semantics { contentDescription = "Cancel the download of ${status.app.name}" },
+                        Modifier.width(88.dp).semantics {
+                            contentDescription = if (progress.phase == InstallProgress.Phase.DOWNLOADING) {
+                                "Cancel the download of ${status.app.name}"
+                            } else {
+                                "Cancel installing ${status.app.name}"
+                            }
+                        },
                     ) { vm.cancelInstall(status.app) }
                 }
             }
@@ -1061,7 +1082,7 @@ private fun LauncherUpdateRow(version: String, progress: InstallProgress?, vm: L
 private fun progressLine(p: InstallProgress): String = when (p.phase) {
     InstallProgress.Phase.DOWNLOADING -> "Downloading — ${(p.fraction * 100).toInt()}%"
     InstallProgress.Phase.VERIFYING -> "Verifying signature and checksum…"
-    InstallProgress.Phase.INSTALLING -> "Installing…"
+    InstallProgress.Phase.INSTALLING -> if (p.cancellable) "Waiting to install…" else "Installing…"
     InstallProgress.Phase.DONE -> "Installed"
     InstallProgress.Phase.FAILED -> p.message ?: "Failed"
     InstallProgress.Phase.CANCELLED -> "Cancelled"

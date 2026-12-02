@@ -764,12 +764,15 @@ final class InstallManager: @unchecked Sendable {
         return nil
     }
 
-    /// Streams `url` through SHA-256 and returns the lowercase hex digest.
+    /// Streams `url` through SHA-256 and returns the lowercase hex digest. Called from a Task that is cancelled (the
+    /// row's Cancel during "Verifying…"), it stops between 1 MB reads with a `CancellationError`.
     static func sha256Hex(of url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+        while true {
+            try Task.checkCancellation()
+            guard let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty else { break }
             hasher.update(data: chunk)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()

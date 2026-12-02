@@ -14,7 +14,6 @@ import com.jamesbreedon.jbtheatretools.net.ReleaseInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.Instant
@@ -60,6 +59,11 @@ data class InstallProgress(
     val phase: Phase,
     val fraction: Double = 0.0,
     val message: String? = null,
+    /**
+     * Cancel still applies: while downloading, verifying and waiting for another install to finish — everything
+     * before the build is handed to the system installer. From then on the install can't be taken back.
+     */
+    val cancellable: Boolean = phase == Phase.DOWNLOADING || phase == Phase.VERIFYING,
 ) {
     enum class Phase { DOWNLOADING, VERIFYING, INSTALLING, DONE, FAILED, CANCELLED }
 
@@ -317,7 +321,7 @@ class LauncherRepository(private val context: Context) {
     /** Guards the PackageInstaller session step — see the note in [install]. */
     private val sessionMutex = Mutex()
 
-    /** Catalog ids whose download should stop (the Cancel button, or Stop on Update all). */
+    /** Catalog ids whose install should stop before it's handed to the system (the Cancel button, or Stop on Update all). */
     private val cancelRequests: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     /** Why each app's last install failed (an exception, not a refusal by Android) — a batch's retry looks here. */
@@ -335,6 +339,23 @@ class LauncherRepository(private val context: Context) {
     /** Cancel, a batch's Stop, or show lock: the download of [app] stops (show lock stops EVERY download). */
     private fun cancelled(app: CatalogApp, stop: () -> Boolean): Boolean =
         app.id in cancelRequests || stop() || settings.showLock
+
+    /**
+     * After the download: the row's Cancel or show lock still stop [app] until it's handed to the system installer.
+     * A batch's Stop doesn't — a slot that has finished downloading still installs (the same rule as on Windows).
+     */
+    private fun cancelledAfterDownload(app: CatalogApp): Boolean = app.id in cancelRequests || settings.showLock
+
+    /**
+     * Waits for the one PackageInstaller session at a time, giving up with [DownloadCancelledException] when [app] is
+     * cancelled meanwhile (a queued install can be called off while another's confirm dialog is open).
+     */
+    private suspend fun lockSession(app: CatalogApp) {
+        while (!sessionMutex.tryLock()) {
+            if (cancelledAfterDownload(app)) throw DownloadCancelledException()
+            delay(200)
+        }
+    }
 
     /**
      * Download -> verify -> install one app, reporting progress. The chain:
@@ -496,7 +517,7 @@ class LauncherRepository(private val context: Context) {
             verifier = { plan, target, staged ->
                 val (client, release) = sourceOf(target)
                 onProgress(InstallProgress(app.id, InstallProgress.Phase.VERIFYING, 1.0))
-                verify(client, app, release, staged.assetName, staged.file, plan.lenient)
+                verify(client, app, release, staged.assetName, staged.file, plan.lenient) { cancelledAfterDownload(app) }
                 val pkg = checkPackage(app, staged.file, strict = true)
                 staged.copy(sha256 = Sha256Sums.sha256Hex(staged.file), packageName = pkg)
             },
@@ -586,6 +607,7 @@ class LauncherRepository(private val context: Context) {
         var apk: File? = null
         val before = installedVersionFor(app.id) ?: replacing
         var releaseTag: String? = tag
+        var downloaded = false
         try {
             // A specific version (a setup file's held version), or the channel's latest.
             if (cancelled(app, stop)) throw DownloadCancelledException()
@@ -601,14 +623,18 @@ class LauncherRepository(private val context: Context) {
             onProgress(InstallProgress(app.id, InstallProgress.Phase.DOWNLOADING, 0.0))
             apk = File(cache, assetName)
             downloadChecked(client, app, asset, apk, onProgress, stop)
+            downloaded = true
 
             onProgress(InstallProgress(app.id, InstallProgress.Phase.VERIFYING, 1.0))
-            verify(client, app, release, asset.name, apk, lenient)
+            verify(client, app, release, asset.name, apk, lenient) { cancelledAfterDownload(app) }
+            if (cancelledAfterDownload(app)) throw DownloadCancelledException()
 
-            onProgress(InstallProgress(app.id, InstallProgress.Phase.INSTALLING, 1.0))
+            // Still cancellable while it waits its turn for the system installer (see [lockSession]).
+            onProgress(InstallProgress(app.id, InstallProgress.Phase.INSTALLING, 1.0, cancellable = true))
             val expectedPackage = PackageIds.packageId(app.id)
             val declared = checkPackage(app, apk, strict = false)
-            commitSession(app, release.tagName, assetName, apk, expectedPackage ?: declared, before, unattended, onProgress)
+            commitSession(app, release.tagName, assetName, apk, expectedPackage ?: declared, before, unattended, onProgress,
+                cancellable = true)
         } catch (e: ShowLockedException) {
             apk?.delete()
             log.log("install ${app.id}: not installed — show lock is on")
@@ -617,7 +643,14 @@ class LauncherRepository(private val context: Context) {
         } catch (e: DownloadCancelledException) {
             cancelRequests.remove(app.id)
             apk?.delete()
-            log.log("install ${app.id}: download cancelled" + if (settings.showLock) " (show lock is on)" else "")
+            val why = if (settings.showLock) " (show lock is on)" else ""
+            if (downloaded) {
+                // Only the downloaded copy is removed: whatever was installed stays as it was.
+                log.log("install ${app.id}: cancelled before installing$why — " +
+                    (installedVersionFor(app.id)?.let { "$it stays installed" } ?: "nothing was installed"))
+            } else {
+                log.log("install ${app.id}: download cancelled$why")
+            }
             onProgress(InstallProgress(app.id, InstallProgress.Phase.CANCELLED))
             InstallResult.CANCELLED
         } catch (e: Exception) {
@@ -663,8 +696,9 @@ class LauncherRepository(private val context: Context) {
             app.owner, app.repo, asset.id, dest,
             progress = { f -> onProgress(InstallProgress(app.id, InstallProgress.Phase.DOWNLOADING, f)) },
             shouldCancel = { cancelled(app, stop) },
+            maxBytes = DownloadLimits.maxFor(asset.name, asset.size),
+            name = asset.name,
         )
-        cancelRequests.remove(app.id)   // past the download: a late Cancel no longer applies
         if (asset.size > 0 && dest.length() != asset.size) {
             throw IllegalStateException("download is ${dest.length()} bytes but the release lists ${asset.size}")
         }
@@ -698,6 +732,11 @@ class LauncherRepository(private val context: Context) {
         before: String?,
         unattended: Boolean,
         onProgress: (InstallProgress) -> Unit,
+        /**
+         * True for an ordinary install: the row's Cancel still applies while it waits its turn (see [lockSession]).
+         * False once the installed app has already been removed (a downgrade): then it always goes ahead.
+         */
+        cancellable: Boolean = false,
     ): InstallResult {
         // ONE PackageInstaller session at a time (downloads + hashing above still run in parallel): two
         // overlapping sessions made Android's package verifier reject one of them with
@@ -706,8 +745,13 @@ class LauncherRepository(private val context: Context) {
         // one error once after a pause.
         // Show lock is checked INSIDE the session lock (and again before the retry): an install queued behind
         // another's confirm dialog must not go ahead if the lock was switched on while it waited.
-        val outcome = sessionMutex.withLock {
+        if (cancellable) lockSession(app) else sessionMutex.lock()
+        val outcome = try {
             if (settings.showLock) throw ShowLockedException()
+            if (cancellable && app.id in cancelRequests) throw DownloadCancelledException()
+            // The point of no return: from here the build goes to the system installer, and Cancel is gone.
+            cancelRequests.remove(app.id)
+            onProgress(InstallProgress(app.id, InstallProgress.Phase.INSTALLING, 1.0, cancellable = false))
             log.debug("install", "${app.id} $tag: handing ${apk.name} (${apk.length()} bytes, package $pkg) to the system installer${if (unattended) " (automatic update)" else ""}")
             var result = installer.install(apk, pkg, app.id, unattended)
             log.debug("install", "${app.id} $tag: the system installer answered ${result.javaClass.simpleName}")
@@ -718,6 +762,8 @@ class LauncherRepository(private val context: Context) {
                 result = installer.install(apk, pkg, app.id, unattended)
             }
             result
+        } finally {
+            sessionMutex.unlock()
         }
         return when (outcome) {
             is ApkInstaller.Outcome.Succeeded -> {
@@ -763,6 +809,8 @@ class LauncherRepository(private val context: Context) {
         assetName: String,
         apk: File,
         lenient: Boolean = false,
+        /** The row's Cancel (or show lock): stops the two small downloads and the hash, with [DownloadCancelledException]. */
+        shouldCancel: () -> Boolean = { false },
     ) {
         val cache = File(context.cacheDir, "downloads")
         val sumsAsset = release.assets.firstOrNull { it.name == "SHA256SUMS" }
@@ -791,25 +839,31 @@ class LauncherRepository(private val context: Context) {
         val sums = File(cache, "${app.id}-${PathSafe.component(release.tagName)}-SHA256SUMS")
         val sig = File(cache, "${app.id}-${PathSafe.component(release.tagName)}-SHA256SUMS.minisig")
         try {
-            client.downloadAsset(app.owner, app.repo, sumsAsset.id, sums)
-            client.downloadAsset(app.owner, app.repo, sigAsset.id, sig)
-            val sumsBytes = sums.readBytes()
+            // Each held to its ceiling: a server can't fill the device with a "checksum list".
+            client.downloadAsset(app.owner, app.repo, sumsAsset.id, sums, shouldCancel = shouldCancel,
+                maxBytes = DownloadLimits.SUMS_MAX, name = sumsAsset.name)
+            client.downloadAsset(app.owner, app.repo, sigAsset.id, sig, shouldCancel = shouldCancel,
+                maxBytes = DownloadLimits.SIGNATURE_MAX, name = sigAsset.name)
+            val sumsBytes = DownloadLimits.readBytes(sums, sumsAsset.name, DownloadLimits.SUMS_MAX)
+            val sigText = String(DownloadLimits.readBytes(sig, sigAsset.name, DownloadLimits.SIGNATURE_MAX), Charsets.UTF_8)
+            if (shouldCancel()) throw DownloadCancelledException()
             // 1. authenticity: the suite key signed THIS release's manifest. A DEBUG build pointed at
             //    a local feed may verify against a throwaway key instead (see the README) — a release
             //    build has no such path and only ever trusts the pinned suite key.
             Minisign.verify(
                 manifest = sumsBytes,
-                minisig = sig.readText(),
+                minisig = sigText,
                 expectedTrustedComment = "${app.repo} ${release.tagName}",
                 publicKeyBase64 = verificationKey(),
             )
             log.debug("verify", "${app.id} ${release.tagName}: the SHA256SUMS signature is valid for \"${app.repo} ${release.tagName}\"")
             // 2. integrity: the APK is the file that manifest lists.
-            when (val r = ApkVerifier.checkChecksum(apk, assetName, String(sumsBytes, Charsets.UTF_8))) {
+            when (val r = ApkVerifier.checkChecksum(apk, assetName, String(sumsBytes, Charsets.UTF_8), shouldCancel)) {
                 is ApkVerifier.Result.Failed -> throw IllegalStateException(r.reason)
                 else -> Unit
             }
             log.debug("verify", "${app.id} ${release.tagName}: the SHA-256 of $assetName matches the manifest")
+            if (shouldCancel()) throw DownloadCancelledException()
             // 3. provenance: the APK carries the suite signing certificate.
             when (val r = ApkVerifier.checkSigningCert(context, apk)) {
                 is ApkVerifier.Result.Failed -> throw IllegalStateException(r.reason)
@@ -817,6 +871,8 @@ class LauncherRepository(private val context: Context) {
             }
             log.log("verify ${app.id} ${release.tagName}: $assetName — signed manifest ok, sha256 ok, suite cert ok")
             log.debug("verify", "${app.id} ${release.tagName}: all three checks passed in ${System.currentTimeMillis() - t0} ms")
+        } catch (e: DownloadCancelledException) {
+            throw e
         } catch (e: Exception) {
             log.error("verify", "${app.id} ${release.tagName}: $assetName failed verification and was not installed: ${e.message}", e)
             throw e

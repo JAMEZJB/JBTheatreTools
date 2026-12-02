@@ -1,5 +1,6 @@
 package com.jamesbreedon.jbtheatretools.core
 
+import com.jamesbreedon.jbtheatretools.net.DownloadCancelledException
 import java.io.File
 import java.security.MessageDigest
 
@@ -23,12 +24,16 @@ object Sha256Sums {
         return null
     }
 
-    /** Streams [file] through SHA-256 and returns the lowercase hex digest. */
-    fun sha256Hex(file: File): String {
+    /**
+     * Streams [file] through SHA-256 and returns the lowercase hex digest. [shouldCancel] is asked between chunks: a
+     * Cancel during the hash of a large build stops it with [DownloadCancelledException].
+     */
+    fun sha256Hex(file: File, shouldCancel: (() -> Boolean)? = null): String {
         val md = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input ->
             val buf = ByteArray(1 shl 16)
             while (true) {
+                if (shouldCancel?.invoke() == true) throw DownloadCancelledException()
                 val n = input.read(buf)
                 if (n <= 0) break
                 md.update(buf, 0, n)

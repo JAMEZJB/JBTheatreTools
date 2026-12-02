@@ -269,6 +269,10 @@ final class AppState: ObservableObject {
     private var batchIds: Set<String> = []
     /// In-flight downloads by row id — cancelled by the row's Cancel button or a batch Stop.
     private var downloadTasks: [String: Task<Void, Error>] = [:]
+    /// The check after each download (SHA256SUMS, its signature, the hash), by install slot, with the row it shows on:
+    /// the row's Cancel and show lock stop it, up to the moment the install itself starts. Stop batch doesn't (a slot
+    /// that has finished downloading still installs).
+    private var verifyTasks: [String: (row: String, task: Task<(VerifyResult, String?), Error>)] = [:]
     /// Install slots (app + edition) being downloaded or installed right now: a second request for the same slot
     /// (a row's Update while a batch has it, a double click) is refused instead of racing it for the same zip.
     private var slotsInFlight: Set<String> = []
@@ -862,8 +866,11 @@ final class AppState: ObservableObject {
     /// While filtering, every section shows open so a match can never hide behind a fold.
     func isCollapsed(_ key: String) -> Bool { collapsedGroups.contains(key) && !isFiltering }
 
-    /// Toggles a section's collapsed state (call inside `withAnimation` for the fold to animate) and persists.
+    /// Toggles a section's collapsed state (call inside `withAnimation` for the fold to animate) and persists. Not
+    /// while filtering: every section shows open then, and a fold nobody can see mustn't change the layout the list
+    /// returns to (parity with the Windows and Android launchers).
     func toggleCollapsed(_ key: String) {
+        guard !isFiltering else { return }
         if collapsedGroups.contains(key) { collapsedGroups.remove(key) } else { collapsedGroups.insert(key) }
         UserDefaults.standard.set(Array(collapsedGroups), forKey: Self.collapsedKey)
         AppLog.shared.log("\(collapsedGroups.contains(key) ? "collapsed" : "expanded") section \(key)")
@@ -909,6 +916,16 @@ final class AppState: ObservableObject {
         categoryOrder = order
         UserDefaults.standard.set(order, forKey: Self.categoryOrderKey)
         AppLog.shared.log("reordered category sections")
+    }
+
+    /// The section next to `key` (up or down) that it can swap with — nil at either end, for the Pinned group, or
+    /// while filtering (a section's VoiceOver "Move up / down" actions).
+    func categoryNeighbour(of key: String, up: Bool) -> String? {
+        guard !isFiltering, key != Self.pinnedGroupKey else { return nil }
+        let order = displayGroups.map(\.key).filter { $0 != Self.pinnedGroupKey }
+        guard let i = order.firstIndex(of: key) else { return nil }
+        let j = up ? i - 1 : i + 1
+        return order.indices.contains(j) ? order[j] : nil
     }
 
     // MARK: Pin / hide toggles
@@ -1421,9 +1438,23 @@ final class AppState: ObservableObject {
 
     /// Cancels a row's in-flight download (its Cancel button). Not an error: the row goes back to how it was.
     func cancelDownload(_ id: String) {
-        guard let task = downloadTasks[id] else { return }
+        let checks = verifyTasks.values.filter { $0.row == id }.map(\.task)
+        guard downloadTasks[id] != nil || !checks.isEmpty else { return }
         AppLog.shared.log("install \(id): cancel requested")
-        task.cancel()
+        downloadTasks[id]?.cancel()
+        for task in checks { task.cancel() }
+    }
+
+    /// Cancel shows while the row has a download or a check before installing that can still be stopped.
+    private func refreshCancellable(_ id: String) {
+        let can = downloadTasks[id] != nil || verifyTasks.values.contains { $0.row == id }
+        update(id) { $0.cancellable = can }
+    }
+
+    /// The check for `slot` is over (or the install is about to start): Cancel no longer reaches it.
+    private func endVerify(_ slot: String, row id: String) {
+        guard verifyTasks.removeValue(forKey: slot) != nil else { return }
+        refreshCancellable(id)
     }
 
     /// True if any app has something to fetch — a not-installed or updatable slot (drives the Download All
@@ -1616,9 +1647,12 @@ final class AppState: ObservableObject {
             return .noManifest
         }
         let sumsURL = InstallManager.shared.cacheDir.appendingPathComponent("\(app.id)-\(PathSafe.component(release.tagName))-SHA256SUMS")
-        try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: sumsAsset.id, to: sumsURL)
-        let sumsData = (try? Data(contentsOf: sumsURL)) ?? Data()
-        try? fm.removeItem(at: sumsURL)
+        // Both small files are held to their ceilings (DownloadLimits), and a cancelled check stops here too.
+        defer { try? fm.removeItem(at: sumsURL) }
+        try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: sumsAsset.id, to: sumsURL,
+                                       maxBytes: DownloadLimits.sumsMax, name: sumsAsset.name)
+        try Task.checkCancellation()
+        let sumsData = try DownloadLimits.read(sumsURL, name: sumsAsset.name, max: DownloadLimits.sumsMax)
 
         // Authenticity (audit F1): the manifest is trusted only if the controller's OFFLINE minisign
         // signature over it verifies with the embedded suite key, and its signed trusted comment names
@@ -1627,9 +1661,12 @@ final class AppState: ObservableObject {
         var signed = false
         if let sigAsset = release.assets.first(where: { $0.name == "SHA256SUMS.minisig" }) {
             let sigURL = InstallManager.shared.cacheDir.appendingPathComponent("\(app.id)-\(PathSafe.component(release.tagName))-SHA256SUMS.minisig")
-            try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: sigAsset.id, to: sigURL)
-            let sigText = (try? String(contentsOf: sigURL, encoding: .utf8)) ?? ""
-            try? fm.removeItem(at: sigURL)
+            defer { try? fm.removeItem(at: sigURL) }
+            try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: sigAsset.id, to: sigURL,
+                                           maxBytes: DownloadLimits.signatureMax, name: sigAsset.name)
+            try Task.checkCancellation()
+            let sigText = String(decoding: try DownloadLimits.read(sigURL, name: sigAsset.name, max: DownloadLimits.signatureMax),
+                                 as: UTF8.self)
             do {
                 try Minisign.verify(manifest: sumsData, minisig: sigText,
                                     expectedTrustedComment: "\(app.repo) \(release.tagName)")
@@ -1655,6 +1692,8 @@ final class AppState: ObservableObject {
             }
             AppLog.shared.debug("verify", "\(app.id) \(release.tagName): SHA-256 of \(asset.name) matches the manifest (\(signed ? "signed" : "unsigned")), \(AppLog.ms(since: t0)) ms")
             return signed ? .verified : .unsigned
+        } catch is CancellationError {
+            throw CancellationError()   // stopped mid-hash: the caller removes the download
         } catch {
             try? fm.removeItem(at: file)
             AppLog.shared.error("verify", "\(app.id) \(release.tagName): \(asset.name) could not be checked against SHA256SUMS (a mismatch, or the file could not be read); the download was deleted", error)
@@ -1843,8 +1882,7 @@ final class AppState: ObservableObject {
     /// Forgets a finished download task (unless a newer one for the same row has replaced it).
     private func finishDownload(_ id: String, _ task: Task<Void, Error>) {
         if downloadTasks[id] == task { downloadTasks[id] = nil }
-        let stillDownloading = downloadTasks[id] != nil
-        update(id) { $0.cancellable = stillDownloading }
+        refreshCancellable(id)
     }
 
     /// Phase 2 — verify (size + signed SHA256SUMS + hash), then extract + install OFF the main actor, then
@@ -1862,13 +1900,22 @@ final class AppState: ObservableObject {
             return
         }
         guard let client = activeClient() else { return }
-        do {
+        // Cancel stays on through the check (two more small downloads and a hash of the whole zip, which can take a
+        // while on a slow link) and the "quit it first?" wait, up to the moment the install itself starts.
+        let checkSlot = app.installKey(variantId: variantId)
+        let check = Task { () async throws -> (VerifyResult, String?) in
             // The hash the SIGNED manifest lists for the zip: checked again right before it's unpacked (the "quit it
             // first?" question below can sit open for as long as the person likes).
             var signedHash: String?
-            let verification = try await Self.verifyDownload(zipDest, asset: asset, release: rel, app: app, client: client,
-                                                             onVerifiedHash: { signedHash = $0 })
-            let expectedHash = signedHash
+            let result = try await Self.verifyDownload(zipDest, asset: asset, release: rel, app: app, client: client,
+                                                       onVerifiedHash: { signedHash = $0 })
+            return (result, signedHash)
+        }
+        verifyTasks[checkSlot] = (id, check)
+        refreshCancellable(id)
+        defer { endVerify(checkSlot, row: id) }
+        do {
+            let (verification, expectedHash) = try await check.value
             // Strict unless the user hand-picked an older version from the ⋯ list (`lenient`, which may predate
             // the signed manifest): latest, Roll Back, Back to release and setup-file installs MUST verify against
             // the signed SHA256SUMS — a missing / unsigned / incomplete manifest aborts. A hash MISMATCH always
@@ -1923,6 +1970,9 @@ final class AppState: ObservableObject {
                 AppLog.shared.log("install \(app.id) \(rel.tagName): not installed — show lock is on")
                 return
             }
+            // The last moment Cancel counts: from here the install runs to its end (it commits as one step, or not at all).
+            if check.isCancelled { throw CancellationError() }
+            endVerify(checkSlot, row: id)
             // Everything disk-heavy OFF the main actor, in one detached block: `ditto` (seconds for a Full
             // edition), the unlink of the 300-450 MB zip (12-50 ms on a busy disk — it used to sit on the main
             // actor right at the row flip), the freshly-installed app's icon (NSWorkspace + thumbnail, so the
@@ -1952,6 +2002,11 @@ final class AppState: ObservableObject {
                              action: ActivityHistory.action(from: fromVersion, to: rel.tagName), from: fromVersion, to: rel.tagName)
             bumpRows()   // header counts (Update All (N) / Download All) re-derive once per slot
             LoopWatch.mark("install-main end \(app.id)")
+        } catch where check.isCancelled {
+            // Cancelled before the install started: not a failure. Only this download goes; the installed version stays.
+            Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
+            let kept = InstallManager.shared.installedVersion(app.installKey(variantId: variantId))
+            AppLog.shared.log("install \(app.id) \(rel.tagName): cancelled before installing — \(kept.map { "\($0) stays installed" } ?? "nothing was installed")")
         } catch {
             update(id) { $0.status = .error(error.localizedDescription) }
             AppLog.shared.log("install \(app.id) FAILED: \(error.localizedDescription)")
@@ -2270,6 +2325,7 @@ final class AppState: ObservableObject {
         // has already downloaded is dropped before it installs — see `installPhase`).
         if batchRunning { stopBatch() }
         for task in downloadTasks.values { task.cancel() }
+        for check in verifyTasks.values { check.task.cancel() }
     }
 
     /// Apps whose own Show lock is on in claude.json (a row pill; Update All and automatic updates leave them alone).

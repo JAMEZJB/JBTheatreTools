@@ -17,7 +17,8 @@ public sealed record SettingsExtras(
     Func<IReadOnlyList<(string Id, string Name)>>? WebTriggerApps = null,    // installed apps (and any already ticked)
     Func<bool>? WebTriggerHasToken = null,
     Action? WebTriggerTokenChanged = null,
-    Func<string>? WebTriggerAnswering = null);                                // "Answering presses: …" ('' when off)
+    Func<string>? WebTriggerAnswering = null,                                 // "Answering presses: …" ('' when off)
+    Func<bool, bool>? PublishShowLock = null);                                // writes the suite show lock; false = not saved
 
 /// <summary>Settings, laid out like the macOS Settings sheet (SettingsView.swift): two equal columns of rounded panels,
 /// each under a caps micro-label, with the same grouping — Download access, Updates, Appearance, When I close the window
@@ -336,7 +337,9 @@ public sealed class SettingsDialog : Form
             }
             _settings.ShowLock = _showLock.Checked;
             // Shared with Stagehand and the apps at once (the main window reads claude.json back when it's active again).
-            ClaudeSettingsFile.SetSuiteShowLock(_showLock.Checked);
+            // Through the main window's record of it, so a write that fails is shown there (with Retry) and never undone.
+            if (_extras?.PublishShowLock is { } publish) publish(_showLock.Checked);
+            else ClaudeSettingsFile.SetSuiteShowLock(_showLock.Checked);
             UpdateCacheButton();
         };
 

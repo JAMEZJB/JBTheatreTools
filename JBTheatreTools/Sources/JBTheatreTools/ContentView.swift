@@ -779,26 +779,41 @@ struct SectionCollapseLabel: View {
     private var collapsed: Bool { state.isCollapsed(group.key) }
 
     var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "chevron.right")
-                .font(.system(size: 9, weight: .semibold))
-                .rotationEffect(.degrees(collapsed ? 0 : 90))
-                .foregroundStyle(Color.selectorBlue)
-            Text(group.title.uppercased())
-                .font(JBFont.label).tracking(JBFont.labelTracking)
-                .foregroundStyle(Color.selectorBlue)
-            Text("\(group.rows.count)")
-                .font(JBFont.label)
-                .foregroundStyle(Color.selectorBlue.opacity(0.7))
-                .padding(.horizontal, 5).padding(.vertical, 0.5)
-                .background(Capsule().fill(Color.selectorBlue.opacity(0.12)))
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
+        // A real button (plain, so it looks the same): Full Keyboard Access reaches it with Tab and Space, and VoiceOver
+        // hears "<section>, button, expanded".
+        Button {
             guard !state.isFiltering else { return }   // a filtered list shows every section open
             withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { state.toggleCollapsed(group.key) }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .rotationEffect(.degrees(collapsed ? 0 : 90))
+                    .foregroundStyle(Color.selectorBlue.opacity(state.isFiltering ? 0.45 : 1))   // muted: no fold while filtering
+                Text(group.title.uppercased())
+                    .font(JBFont.label).tracking(JBFont.labelTracking)
+                    .foregroundStyle(Color.selectorBlue)
+                Text("\(group.rows.count)")
+                    .font(JBFont.label)
+                    .foregroundStyle(Color.selectorBlue.opacity(0.7))
+                    .padding(.horizontal, 5).padding(.vertical, 0.5)
+                    .background(Capsule().fill(Color.selectorBlue.opacity(0.12)))
+            }
+            .contentShape(Rectangle())
         }
-        .help(state.isFiltering ? "" : (collapsed ? "Show \(group.title)" : "Hide \(group.title)"))
+        .buttonStyle(.plain)
+        .help(state.isFiltering ? "Sections stay open while filtering" : (collapsed ? "Show \(group.title)" : "Hide \(group.title)"))
+        .accessibilityLabel(group.title)
+        .accessibilityValue(state.isFiltering ? "expanded, sections stay open while filtering" : (collapsed ? "collapsed" : "expanded"))
+        // The REORDER pill is a drag: these are its keyboard / VoiceOver equivalent (none at either end or while filtering).
+        .accessibilityActions {
+            if let above = state.categoryNeighbour(of: group.key, up: true) {
+                Button("Move section up") { state.moveCategory(group.key, onto: above) }
+            }
+            if let below = state.categoryNeighbour(of: group.key, up: false) {
+                Button("Move section down") { state.moveCategory(group.key, onto: below) }
+            }
+        }
     }
 }
 

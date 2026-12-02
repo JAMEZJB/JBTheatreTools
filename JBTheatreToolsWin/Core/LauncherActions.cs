@@ -7,8 +7,12 @@ namespace JBTheatreTools;
 public interface ILauncherActionHost
 {
     bool ShowLock { get; }
-    /// <summary>Turns show lock on exactly as Ctrl+L does; returns how many downloads it stopped.</summary>
+    /// <summary>Turns show lock on exactly as Ctrl+L does (and tries again to write it for the apps when only the
+    /// launcher has it); returns how many downloads it stopped.</summary>
     int TurnShowLockOn(string source);
+    /// <summary>Set when the apps don't see the launcher's show lock (claude.json couldn't be written):
+    /// <see cref="SharedShowLock.Warning"/>. Null when they agree.</summary>
+    string? ShowLockWarning => null;
     /// <summary>The catalog's apps, in catalog order, each with its install slots (the Full edition first).</summary>
     IReadOnlyList<LauncherActions.App> Apps();
     /// <summary>The app ids ticked in Settings → Dashboard web trigger (only these can be opened).</summary>
@@ -61,16 +65,30 @@ public static class LauncherActions
         if (id == StatusId)
         {
             var f = host.Status();
-            return (200, WebTriggerContract.Reply(true, id, "Launcher status", StatusLine(f, now), Secs(),
-                ("show_lock", f.ShowLock), ("apps_installed", f.Installed), ("updates_waiting", f.LastCheck == null ? null : f.Updates),
+            var warning = host.ShowLockWarning;
+            return (200, WebTriggerContract.Reply(true, id, "Launcher status",
+                StatusLine(f, now) + (warning != null ? " · " + warning.TrimEnd('.') : ""), Secs(),
+                ("show_lock", f.ShowLock), ("apps_show_lock", warning == null ? f.ShowLock : !f.ShowLock), ("apps_installed", f.Installed), ("updates_waiting", f.LastCheck == null ? null : f.Updates),
                 ("last_check", f.LastCheck?.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture)),
                 ("launcher_version", VersionCompare.Norm(f.Version))));
         }
         if (id == ShowLockOnId)
         {
-            if (host.ShowLock)
+            if (host.ShowLock && host.ShowLockWarning == null)
                 return (200, WebTriggerContract.Reply(true, id, "Show lock on", "Show lock is already on", Secs(), ("show_lock", true), ("changed", false)));
+            bool changed = !host.ShowLock;
             int stopped = host.TurnShowLockOn(source);
+            // Never a plain "done" when only the launcher has it: the apps still allow what the lock should stop.
+            if (host.ShowLockWarning is { } warning)
+            {
+                var partial = WebTriggerContract.Reply(false, id, "Show lock on", warning.TrimEnd('.'), Secs(),
+                    ("show_lock", host.ShowLock), ("apps_show_lock", false), ("changed", changed), ("downloads_stopped", stopped));
+                partial["error"] = warning;
+                return (502, partial);
+            }
+            if (!changed)
+                return (200, WebTriggerContract.Reply(true, id, "Show lock on", "Show lock is on, now for the apps too", Secs(),
+                    ("show_lock", true), ("changed", true), ("downloads_stopped", stopped)));
             var summary = "Show lock on" + (stopped > 0 ? $" ({stopped} download{(stopped == 1 ? "" : "s")} stopped)" : "");
             return (200, WebTriggerContract.Reply(true, id, "Show lock on", summary, Secs(),
                 ("show_lock", true), ("changed", true), ("downloads_stopped", stopped)));

@@ -180,4 +180,28 @@ public sealed class InstallTransactionTests : IDisposable
     }
 
     public void Dispose() => Directory.Delete(root, recursive: true);
+
+    [Fact]
+    public void AZipBiggerUnpackedThanAnySuiteBuildIsRefusedBeforeWriting()
+    {
+        string download = Zip("Demo/Demo.exe", "Demo/data.bin");   // 2 × 11 bytes unpacked
+        var error = Assert.Throws<InvalidDataException>(() => InstallTransaction.Install(AppDir, "demo", download,
+            "Demo.zip", "Demo", _ => throw new InvalidOperationException("must not commit"), expandedMax: 21));
+        Assert.StartsWith("The ZIP unpacks to 22 bytes, more than any suite build (21 bytes).", error.Message);
+        AssertOldIntact();
+        var fits = InstallTransaction.Install(AppDir, "demo", download, "Demo.zip", "Demo", _ => { }, expandedMax: 22);
+        Assert.True(File.Exists(fits.Executable));   // exactly at the ceiling is fine
+    }
+
+    [Theory]
+    [InlineData(10, 1_000, -1, null)]                                    // free space unknown: never blocks
+    [InlineData(InstallTransaction.EntriesMax + 1, 1_000, -1, "files")]
+    [InlineData(10, InstallTransaction.ExpandedMax + 1, -1, "more than any suite build")]
+    [InlineData(10, 1_000_000_000, 500_000_000, "Not enough disk space")]
+    [InlineData(10, 1_000_000_000, 2_000_000_000, null)]
+    public void ExpandedSizeProblems(int entries, long declared, long free, string? expected)
+    {
+        var problem = InstallTransaction.ExpandedSizeProblem(entries, declared, free);
+        if (expected == null) Assert.Null(problem); else Assert.Contains(expected, problem);
+    }
 }

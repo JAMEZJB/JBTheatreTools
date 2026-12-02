@@ -45,7 +45,7 @@ public static partial class Cli
     private static int CodeFor(Exception ex, bool downloading = false) => ex switch
     {
         SupportLock.BusyException => ExitCode.Busy,
-        InstallVerificationException or InvalidDataException => ExitCode.Rejected,
+        InstallVerificationException or InvalidDataException or DownloadTooLargeException => ExitCode.Rejected,
         GitHubException { Kind: GitHubErrorKind.Unauthorized or GitHubErrorKind.NotAccessible } => ExitCode.NoAccess,
         GitHubException { Kind: GitHubErrorKind.NoRelease or GitHubErrorKind.AssetNotFound } => ExitCode.NotFound,
         GitHubException or HttpRequestException or TaskCanceledException => ExitCode.Download,
@@ -244,7 +244,7 @@ public static partial class Cli
             var result = await ReleaseDownload.RunAsync(folder, asset.Name, asset.Size, app.Repo, rel.TagName, async (name, dest) =>
             {
                 var a = files.First(f => f.Name == name);
-                try { await client.DownloadAssetAsync(app.Owner, app.Repo, a.Id, dest, null); }
+                try { await client.DownloadAssetAsync(app.Owner, app.Repo, a.Id, dest, null, default, DownloadLimits.MaxFor(a.Name, a.Size), a.Name); }
                 catch (IOException ex) { throw new HttpRequestException(ex.Message, ex); }   // a failed write mid-download is a download failure
             });
             Log.Write($"cli: downloaded {app.Id} {rel.TagName} {asset.Name} (sha256 ok)");

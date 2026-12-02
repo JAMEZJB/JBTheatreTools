@@ -26,10 +26,10 @@ object ApkVerifier {
     }
 
     /** Step 2: the APK's SHA-256 against the manifest line for [assetName]. */
-    fun checkChecksum(apk: File, assetName: String, sumsText: String): Result {
+    fun checkChecksum(apk: File, assetName: String, sumsText: String, shouldCancel: (() -> Boolean)? = null): Result {
         val expected = Sha256Sums.expected(assetName, sumsText)
             ?: return Result.Failed("“$assetName” isn’t listed in this release’s SHA256SUMS")
-        val actual = Sha256Sums.sha256Hex(apk)
+        val actual = Sha256Sums.sha256Hex(apk, shouldCancel)
         return if (Sha256Sums.hexEquals(actual, expected)) Result.Ok
         else Result.Failed("checksum mismatch for $assetName — the download does not match the release’s SHA256SUMS")
     }

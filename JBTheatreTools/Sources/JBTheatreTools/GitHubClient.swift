@@ -276,7 +276,9 @@ final class GitHubClient: NSObject, @unchecked Sendable {
 
     /// Downloads a release asset by id to `dest`, reporting fractional progress (0…1). Cancelling the calling Task
     /// cancels the transfer (the caller sees `URLError(.cancelled)` or a `CancellationError`; nothing is written).
-    func downloadAsset(owner: String, repo: String, assetId: Int, to dest: URL,
+    /// `maxBytes` (from `DownloadLimits.maxFor`; 0 = none) stops a file the server announces as bigger as soon as the
+    /// size is known, and one that grows past it as it arrives — a `DownloadLimits.TooLarge` naming `name`.
+    func downloadAsset(owner: String, repo: String, assetId: Int, to dest: URL, maxBytes: Int64 = 0, name: String? = nil,
                        progress: (@Sendable (Double) -> Void)? = nil) async throws {
         guard let url = URL(string: "\(apiBase)/repos/\(owner)/\(repo)/releases/assets/\(assetId)") else { throw GitHubError.badURL }
         let req = apiRequest(url, accept: "application/octet-stream")
@@ -288,7 +290,8 @@ final class GitHubClient: NSObject, @unchecked Sendable {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 // Already cancelled before the transfer started: never start it.
                 if Task.isCancelled { cont.resume(throwing: CancellationError()); return }
-                let ctx = DownloadContext(dest: dest, progress: progress, continuation: cont)
+                let ctx = DownloadContext(dest: dest, progress: progress, continuation: cont,
+                                          maxBytes: maxBytes, name: name ?? dest.lastPathComponent)
                 lock.lock(); contexts[task.taskIdentifier] = ctx; lock.unlock()
                 task.resume()
             }
@@ -301,11 +304,18 @@ final class GitHubClient: NSObject, @unchecked Sendable {
         let dest: URL
         let progress: (@Sendable (Double) -> Void)?
         let continuation: CheckedContinuation<Void, Error>
+        let maxBytes: Int64
+        let name: String
         var moveError: Error?
-        init(dest: URL, progress: (@Sendable (Double) -> Void)?, continuation: CheckedContinuation<Void, Error>) {
+        /// Set when the file passed its ceiling: the transfer is cancelled and this is the error the caller sees.
+        var tooLarge: Error?
+        init(dest: URL, progress: (@Sendable (Double) -> Void)?, continuation: CheckedContinuation<Void, Error>,
+             maxBytes: Int64, name: String) {
             self.dest = dest
             self.progress = progress
             self.continuation = continuation
+            self.maxBytes = maxBytes
+            self.name = name
         }
     }
 
@@ -324,16 +334,30 @@ extension GitHubClient: URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
-        guard totalBytesExpectedToWrite > 0,
-              let ctx = context(for: downloadTask.taskIdentifier) else { return }
+        guard let ctx = context(for: downloadTask.taskIdentifier) else { return }
+        if ctx.maxBytes > 0, ctx.tooLarge == nil {
+            // The announced length on the first chunk, then what has actually arrived (a server can lie about the length).
+            let size = max(totalBytesExpectedToWrite, totalBytesWritten)
+            do { try DownloadLimits.check(ctx.name, size: size, max: ctx.maxBytes) } catch {
+                ctx.tooLarge = error
+                AppLog.shared.warn("download", "\(ctx.name) is bigger than its limit of \(AppLog.bytes(ctx.maxBytes)); stopped")
+                downloadTask.cancel()
+                return
+            }
+        }
+        guard totalBytesExpectedToWrite > 0 else { return }
         ctx.progress?(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
-        guard let ctx = context(for: downloadTask.taskIdentifier) else { return }
+        guard let ctx = context(for: downloadTask.taskIdentifier), ctx.tooLarge == nil else { return }
         // Only move on success — on an error status the body is a JSON error blob we discard.
         if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 { return }
+        if ctx.maxBytes > 0 {
+            let got = ((try? FileManager.default.attributesOfItem(atPath: location.path)[.size]) as? NSNumber)?.int64Value ?? 0
+            do { try DownloadLimits.check(ctx.name, size: got, max: ctx.maxBytes) } catch { ctx.tooLarge = error; return }
+        }
         let fm = FileManager.default
         do {
             try? fm.removeItem(at: ctx.dest)
@@ -350,6 +374,7 @@ extension GitHubClient: URLSessionDownloadDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let ctx = removeContext(for: task.taskIdentifier) else { return }
+        if let tooLarge = ctx.tooLarge { ctx.continuation.resume(throwing: tooLarge); return }
         if let http = task.response as? HTTPURLResponse, http.statusCode != 200 {
             AppLog.shared.warn("download", "\(AppLog.hostPath(task.currentRequest?.url)) answered HTTP \(http.statusCode) instead of the file")
             ctx.continuation.resume(throwing: http.statusCode == 401 ? refusedError : GitHubError.http(http.statusCode)); return

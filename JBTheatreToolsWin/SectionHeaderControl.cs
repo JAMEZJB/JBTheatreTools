@@ -4,9 +4,11 @@ namespace JBTheatreTools;
 
 /// <summary>
 /// A category section heading in the list/grid: a disclosure chevron + title + app count, and (for real
-/// categories, not the Pinned group) small up/down buttons to move the whole section. Click the header to
-/// collapse/expand the section. Mirrors the macOS section header; on Windows the reorder is buttons rather
-/// than a live drag (robust on a platform this build isn't runtime-tested on).
+/// categories, not the Pinned group) small up/down buttons to move the whole section. Click the header — or Tab to it
+/// and press Space or Enter — to collapse/expand the section. While the list is filtered every section shows open and
+/// the header neither folds nor moves (its click does nothing, and says why on hover). Mirrors the macOS section
+/// header; on Windows the reorder is buttons rather than a live drag (robust on a platform this build isn't
+/// runtime-tested on).
 /// </summary>
 public sealed class SectionHeaderControl : UserControl
 {
@@ -19,6 +21,8 @@ public sealed class SectionHeaderControl : UserControl
     private bool _collapsed;
     private bool _pinnedGroup;
     private bool _dark;
+    /// <summary>The list is filtered: sections are shown open and the disclosure is paused.</summary>
+    private bool _filtering;
 
     // House icon buttons (no fill, slate glyph, hover wash only — rule 21), drawn as vector triangles.
     private readonly ToolTip _tip = HouseTip.Create();
@@ -40,10 +44,13 @@ public sealed class SectionHeaderControl : UserControl
                  | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint, true);
         BackColor = Color.Transparent;
         Cursor = Cursors.Hand;
+        // The header itself is the disclosure: a keyboard stop of its own (Space / Enter), with a focus ring.
+        SetStyle(ControlStyles.Selectable, true);
+        TabStop = true;
 
         foreach (var b in new[] { _up, _down })
         {
-            b.TabStop = false;
+            b.TabStop = true;     // an ordinary Tab stop, after the disclosure
             b.AutoSize = false;   // a fixed 26×22 hit target (Rescale)
         }
         _up.Text = "▲";     // ▲
@@ -53,8 +60,49 @@ public sealed class SectionHeaderControl : UserControl
         Controls.Add(_up);
         Controls.Add(_down);
 
-        Click += (_, _) => CollapseToggleRequested?.Invoke(Key);
+        Click += (_, _) => Toggle();
+        GotFocus += (_, _) => Invalidate();
+        LostFocus += (_, _) => Invalidate();
         Rescale();
+    }
+
+    /// <summary>Folds or unfolds the section — unless the list is filtered (sections stay open then, and a click that
+    /// did nothing visible must not change the layout the list returns to).</summary>
+    private void Toggle()
+    {
+        if (_filtering) return;
+        if (CanFocus && !Focused) Focus();
+        CollapseToggleRequested?.Invoke(Key);
+    }
+
+    protected override bool IsInputKey(Keys keyData) =>
+        (keyData & Keys.KeyCode) is Keys.Space or Keys.Enter || base.IsInputKey(keyData);
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.Modifiers == Keys.None && e.KeyCode is Keys.Space or Keys.Enter) { e.Handled = true; e.SuppressKeyPress = true; Toggle(); }
+    }
+
+    protected override AccessibleObject CreateAccessibilityInstance() => new DisclosureAccessible(this);
+
+    /// <summary>What a screen reader hears: "<c>Show control</c>, outline button, expanded" — and the default action folds it.</summary>
+    private sealed class DisclosureAccessible(SectionHeaderControl owner) : ControlAccessibleObject(owner)
+    {
+        public override string? Name => owner._title;
+        public override AccessibleRole Role => AccessibleRole.OutlineButton;
+        public override AccessibleStates State
+        {
+            get
+            {
+                var s = base.State;
+                if (owner._filtering) return s | AccessibleStates.Expanded | AccessibleStates.Unavailable;
+                return s | (owner._collapsed ? AccessibleStates.Collapsed : AccessibleStates.Expanded);
+            }
+        }
+        public override string? Description => owner._filtering ? "Sections stay open while filtering" : $"{owner._count} apps";
+        public override string? DefaultAction => owner._filtering ? null : owner._collapsed ? "Expand" : "Collapse";
+        public override void DoDefaultAction() => owner.Toggle();
     }
 
     /// <summary>Re-derives the height, margin, button size and fonts from the current DPI (constructor,
@@ -81,9 +129,15 @@ public sealed class SectionHeaderControl : UserControl
         Rescale();
     }
 
-    public void Configure(string key, string title, int count, bool collapsed, bool pinnedGroup, bool dark)
+    /// <param name="filtering">The list is filtered: the section is shown open and its disclosure paused.</param>
+    public void Configure(string key, string title, int count, bool collapsed, bool pinnedGroup, bool dark, bool filtering = false)
     {
         Key = key; _title = title; _count = count; _collapsed = collapsed; _pinnedGroup = pinnedGroup; _dark = dark;
+        _filtering = filtering;
+        Cursor = filtering ? Cursors.Default : Cursors.Hand;
+        TabStop = !filtering;   // nothing to do here while filtering; still named for screen readers
+        AccessibleName = title;
+        _tip.SetToolTip(this, filtering ? "Sections stay open while filtering" : null);
         _up.Visible = _down.Visible = !pinnedGroup;
         // Named for the section (screen readers) and explained on hover.
         _up.AccessibleName = $"Move {title} up";
@@ -103,8 +157,18 @@ public sealed class SectionHeaderControl : UserControl
         _down.Invalidate();
     }
 
+    /// <summary>Turns the move buttons on or off. A focused one that goes off (the section reached the top or bottom)
+    /// hands focus to the other move button, or to the section's own disclosure, rather than letting it drop elsewhere.</summary>
     public void SetMoveEnabled(bool canUp, bool canDown)
     {
+        var (losing, other, otherOn) = _up.Focused && !canUp ? (_up, _down, canDown)
+                                     : _down.Focused && !canDown ? (_down, _up, canUp)
+                                     : ((HouseButton?)null, (HouseButton?)null, false);
+        if (losing != null)
+        {
+            if (otherOn && other!.Visible) { other.Enabled = true; other.Focus(); }
+            else if (CanFocus) Focus();
+        }
         _up.Enabled = canUp;
         _down.Enabled = canDown;
     }
@@ -143,14 +207,16 @@ public sealed class SectionHeaderControl : UserControl
         var back = HouseDraw.EffectiveBack(this);
         float k = DeviceDpi / 96f, cy = Height / 2f, cx = S(10);
 
-        // Chevron: the same stroke as the dropdowns' (HouseDraw.Chevron), turned to point right when collapsed.
+        // Chevron: the same stroke as the dropdowns' (HouseDraw.Chevron), turned to point right when collapsed — muted
+        // while filtering, when it can't be used (sections all show open then).
+        var chevron = _filtering ? Theme.Blend(sel, back, 0.45) : sel;
         if (_collapsed)
         {
             float w = 8f * k;
-            using var pen = new Pen(sel, 1.6f * k) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+            using var pen = new Pen(chevron, 1.6f * k) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
             g.DrawLines(pen, new[] { new PointF(cx - w / 4, cy - w / 2), new PointF(cx + w / 4, cy), new PointF(cx - w / 4, cy + w / 2) });
         }
-        else HouseDraw.Chevron(g, cx, cy, 8f * k, sel, 1.6f * k);
+        else HouseDraw.Chevron(g, cx, cy, 8f * k, chevron, 1.6f * k);
 
         var font = TitleFont();
         float ty = cy - font.Height / 2f;
@@ -165,6 +231,13 @@ public sealed class SectionHeaderControl : UserControl
         using (var fill = new SolidBrush(Theme.Blend(sel, back, 0.12)))
             g.FillPath(fill, path);
         HouseDraw.DrawTracked(g, count, font, new PointF(pill.X + 5f * k, ty + k / 2f), Theme.Blend(sel, back, 0.7), 0f);
+
+        // Keyboard focus: the house focus ring around the title and count (the move buttons draw their own).
+        if (Focused && ShowFocusCues)
+        {
+            int ringWidth = Math.Min(Width, (int)Math.Ceiling(pill.Right) + S(6));
+            HouseDraw.FocusRing(g, new Size(ringWidth, Height), DeviceDpi, Theme.Accent);
+        }
     }
 
     protected override void Dispose(bool disposing)

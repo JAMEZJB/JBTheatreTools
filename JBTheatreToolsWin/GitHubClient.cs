@@ -331,10 +331,14 @@ public sealed class GitHubClient : IDisposable
     /// <summary>Downloads a release asset to <paramref name="dest"/>. Cancelling <paramref name="cancellationToken"/>
     /// stops the transfer and removes the partial file (the caller sees an <see cref="OperationCanceledException"/>).
     /// A download that stalls for <see cref="StallTimeout"/> throws an <see cref="IOException"/> — a transient error
-    /// a batch retries once.</summary>
+    /// a batch retries once. <paramref name="maxBytes"/> (from <see cref="DownloadLimits.MaxFor"/>; 0 = none) refuses a
+    /// file the server announces as bigger before anything is written, and stops one that grows past it as it arrives
+    /// (a <see cref="DownloadTooLargeException"/> naming <paramref name="name"/>).</summary>
     public async Task DownloadAssetAsync(string owner, string repo, long assetId, string dest,
-                                         IProgress<double>? progress = null, CancellationToken cancellationToken = default)
+                                         IProgress<double>? progress = null, CancellationToken cancellationToken = default,
+                                         long maxBytes = 0, string? name = null)
     {
+        name ??= Path.GetFileName(dest);
         var url = $"{_apiBase}/repos/{owner}/{repo}/releases/assets/{assetId}";
         var swDownload = System.Diagnostics.Stopwatch.StartNew();
         Log.Debug("download", $"GET {LogFile.HostPath(url)} [{_mode}] asset {assetId} of {owner}/{repo} → {Path.GetFileName(dest)}");
@@ -362,6 +366,11 @@ public sealed class GitHubClient : IDisposable
         }
 
         var total = resp.Content.Headers.ContentLength ?? -1L;
+        if (maxBytes > 0 && total > maxBytes)
+        {
+            Log.Warn("download", $"{LogFile.HostPath(url)} announced {LogFile.Bytes(total)} for {name}; the limit is {LogFile.Bytes(maxBytes)}, so nothing was downloaded");
+            DownloadLimits.Check(name, total, maxBytes);
+        }
         Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
         // Stream into a temporary ".part" file and only move it into place on success, so an interrupted
         // download (network drop, app close) never leaves a truncated file that later looks installable.
@@ -390,6 +399,7 @@ public sealed class GitHubClient : IDisposable
                         throw new IOException($"The download stalled — nothing received for {StallTimeout.TotalSeconds:0} seconds.");
                     }
                     if (n == 0) break;
+                    if (maxBytes > 0) DownloadLimits.Check(name, received + n, maxBytes);   // a server that lied about the length
                     await dst.WriteAsync(buffer.AsMemory(0, n), cancellationToken).ConfigureAwait(false);
                     received += n;
                     if (total > 0)

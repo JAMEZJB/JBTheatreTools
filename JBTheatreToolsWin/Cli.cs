@@ -279,7 +279,8 @@ public static partial class Cli
                 if (pct != last && pct % 10 == 0) { last = pct; Console.WriteLine($"  {pct}%"); }
             });
             downloading = true;
-            await client.DownloadAssetAsync(app.Owner, app.Repo, asset.Id, cache, progress);
+            await client.DownloadAssetAsync(app.Owner, app.Repo, asset.Id, cache, progress, default,
+                                            DownloadLimits.MaxFor(asset.Name, asset.Size), asset.Name);
             downloading = false;
             string? signedHash = null;
             var verification = await InstallManager.VerifyDownloadAsync(cache, asset, rel, app.Owner, app.Repo, client,

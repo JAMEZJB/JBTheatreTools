@@ -424,7 +424,9 @@ fun SectionHeader(text: String, modifier: Modifier = Modifier) {
 
 /**
  * A list section's header that folds: tap toggles it (the chevron points down when open), long-press offers the
- * section's actions. The count shows how many apps the section holds — useful when it's folded.
+ * section's actions. The count shows how many apps the section holds — useful when it's folded. While [filtering],
+ * every section stays open: a tap does nothing, the chevron is muted, and TalkBack says why (long-press still opens
+ * the section's actions, which say the same).
  */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
@@ -435,19 +437,31 @@ fun CollapsibleSectionHeader(
     onToggle: () -> Unit,
     onLongPress: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    filtering: Boolean = false,
 ) {
     val c = House.colors
     Row(
         modifier.fillMaxWidth().padding(top = 8.dp)
             .heightIn(min = Metrics.touchTarget)
             .clip(RoundedCornerShape(Radii.control))
-            .combinedClickable(onClick = onToggle, onLongClick = onLongPress)
+            .combinedClickable(
+                onClick = { if (!filtering) onToggle() },
+                onClickLabel = if (filtering) null else if (collapsed) "Expand" else "Collapse",
+                role = Role.Button,
+                onLongClick = onLongPress,
+                onLongClickLabel = if (onLongPress != null) "Section actions" else null,
+            )
             .semantics {
-                contentDescription = "$text, $count app${if (count == 1) "" else "s"}, " + if (collapsed) "folded" else "open"
+                contentDescription = "$text, $count app${if (count == 1) "" else "s"}, " + when {
+                    filtering -> "open — sections stay open while filtering"
+                    collapsed -> "folded"
+                    else -> "open"
+                }
             },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Glyph(if (collapsed) HouseIcons.ChevronRight else HouseIcons.ChevronDown, 16.dp, c.text3)
+        Glyph(if (collapsed) HouseIcons.ChevronRight else HouseIcons.ChevronDown, 16.dp,
+            if (filtering) c.text3.copy(alpha = 0.45f) else c.text3)
         HSpace(6.dp)
         LabelText(text, Modifier.weight(1f))
         if (collapsed) MonoText("$count", color = c.text3)

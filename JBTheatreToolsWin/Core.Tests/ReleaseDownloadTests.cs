@@ -55,16 +55,85 @@ public sealed class ReleaseDownloadTests : IDisposable
         return new() { [Asset] = served ?? payload, ["SHA256SUMS"] = manifest, ["SHA256SUMS.minisig"] = Encoding.UTF8.GetBytes(Minisig(manifest, comment)) };
     }
 
-    private Task<ReleaseDownload.Result> Run(Dictionary<string, byte[]> files, long? size = null, string? publicKey = "") =>
+    private Task<ReleaseDownload.Result> Run(Dictionary<string, byte[]> files, long? size = null, string? publicKey = "",
+                                            Action<string, string>? move = null) =>
         ReleaseDownload.RunAsync(dir, Asset, size ?? payload.Length, "Demo", "v1.2.0", (name, dest) =>
         {
             if (!files.TryGetValue(name, out var data)) throw new HttpRequestException($"no {name}");
             File.WriteAllBytes(dest, data);
             return Task.CompletedTask;
-        }, publicKey == "" ? PublicKey : publicKey);
+        }, publicKey == "" ? PublicKey : publicKey, move);
+
+    /// <summary>File.Move, except that the moves numbered in <paramref name="fail"/> (1-based, counting every move) are refused.</summary>
+    private static Action<string, string> FailingMove(params int[] fail)
+    {
+        int n = 0;
+        return (from, to) =>
+        {
+            if (fail.Contains(++n)) throw new IOException($"synthetic refusal of move {n}");
+            File.Move(from, to);
+        };
+    }
+
+    private void SeedEarlierBundle()
+    {
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, Asset), "earlier build");
+        File.WriteAllText(Path.Combine(dir, "SHA256SUMS"), "earlier sums");
+        File.WriteAllText(Path.Combine(dir, "SHA256SUMS.minisig"), "earlier sig");
+    }
+
+    private void AssertEarlierBundleIntact()
+    {
+        Assert.Equal(new[] { "Demo-Windows-x64.exe", "SHA256SUMS", "SHA256SUMS.minisig" }, FolderNames());
+        Assert.Equal("earlier build", File.ReadAllText(Path.Combine(dir, Asset)));
+        Assert.Equal("earlier sums", File.ReadAllText(Path.Combine(dir, "SHA256SUMS")));
+        Assert.Equal("earlier sig", File.ReadAllText(Path.Combine(dir, "SHA256SUMS.minisig")));
+    }
+
+    // Moves 1-3 set the earlier copy aside, 4-6 place the new asset, SHA256SUMS and signature.
+    [Theory]
+    [InlineData(6)]   // the third new file can't be placed
+    [InlineData(5)]   // the second
+    [InlineData(4)]   // the first
+    [InlineData(2)]   // setting the earlier SHA256SUMS aside
+    public async Task AFailedPlacementPutsTheEarlierBundleBack(int failing)
+    {
+        SeedEarlierBundle();
+        await Assert.ThrowsAsync<IOException>(() => Run(Release(), move: FailingMove(failing)));
+        AssertEarlierBundleIntact();
+    }
+
+    [Fact]
+    public async Task AFailedPlacementIntoAnEmptyFolderLeavesItEmpty()
+    {
+        await Assert.ThrowsAsync<IOException>(() => Run(Release(), move: FailingMove(3)));
+        Assert.Empty(FolderNames());
+    }
+
+    [Fact]
+    public async Task WhenTheEarlierCopyCantGoBackTheErrorSaysWhereItIs()
+    {
+        SeedEarlierBundle();
+        // Move 6 (the signature) fails, then putting the earlier SHA256SUMS back (move 8) fails too.
+        var error = await Assert.ThrowsAnyAsync<IOException>(() => Run(Release(), move: FailingMove(6, 8)));
+        var kept = Directory.GetDirectories(dir, "previous-download-*").Single();
+        Assert.Contains(kept, error.Message);
+        Assert.Equal("earlier sums", File.ReadAllText(Path.Combine(kept, "SHA256SUMS")));
+        Assert.Equal("earlier build", File.ReadAllText(Path.Combine(dir, Asset)));   // the others went back
+        Assert.Equal("earlier sig", File.ReadAllText(Path.Combine(dir, "SHA256SUMS.minisig")));
+    }
+
+    [Fact]
+    public async Task AnOversizedChecksumListIsRefused()
+    {
+        var files = Release();
+        files["SHA256SUMS"] = new byte[DownloadLimits.SumsMax + 1];
+        await AssertRejected(files);
+    }
 
     private string[] FolderNames() =>
-        Directory.Exists(dir) ? Directory.GetFileSystemEntries(dir).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray()! : Array.Empty<string>();
+        Directory.Exists(dir) ? Directory.GetFileSystemEntries(dir).Select(p => Path.GetFileName(p)).Order(StringComparer.Ordinal).ToArray() : Array.Empty<string>();
 
     private async Task AssertRejected(Dictionary<string, byte[]> files, long? size = null, string? publicKey = "")
     {
