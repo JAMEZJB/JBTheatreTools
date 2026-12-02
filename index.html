@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JB Theatre Tools</title>
+<meta name="description" content="One launcher that installs, updates and opens the JB Theatre Tools apps for show video, lighting, sound and networks, on Mac, Windows and Android.">
+<meta property="og:title" content="JB Theatre Tools">
+<meta property="og:description" content="One launcher for the whole suite of show tools, on Mac, Windows and Android.">
+<meta property="og:image" content="https://jbtt.app/icons/jbtt-256.png">
+<meta name="theme-color" content="#141619">
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="apple-touch-icon" href="icons/jbtt-256.png">
+<style>
+@font-face { font-family: "Inter"; font-weight: 400; font-display: swap; src: url("fonts/Inter-Regular.woff2") format("woff2"); }
+@font-face { font-family: "Inter"; font-weight: 500; font-display: swap; src: url("fonts/Inter-Medium.woff2") format("woff2"); }
+@font-face { font-family: "Inter"; font-weight: 600; font-display: swap; src: url("fonts/Inter-SemiBold.woff2") format("woff2"); }
+@font-face { font-family: "JetBrains Mono"; font-weight: 400; font-display: swap; src: url("fonts/JetBrainsMono-Regular.woff2") format("woff2"); }
+
+/* House tokens: the launcher's own palette (Theme.swift). Light first, then the system dark, then the explicit stamps. */
+:root {
+  --ground: #F3F4F6;
+  --surface: #FFFFFF;
+  --raised: #F8F9FB;
+  --sunken: #ECEEF1;
+  --line: #DCDFE4;
+  --line-strong: #C6CAD2;
+  --text: #16181C;
+  --text-2: #5F6670;
+  --text-3: #676E78;
+  --accent: #AF52DE;
+  --accent-fill: #9A3FC9;
+  --accent-text: #8E3BBA;
+  --on-accent: #FFFFFF;
+  --accent-wash: rgba(175, 82, 222, 0.10);
+  --shadow: 0 1px 2px rgba(22, 24, 28, 0.06), 0 8px 24px rgba(22, 24, 28, 0.06);
+  --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ground: #141619;
+    --surface: #1B1E23;
+    --raised: #22262C;
+    --sunken: #101215;
+    --line: #2C3138;
+    --line-strong: #3A4048;
+    --text: #E8EAEE;
+    --text-2: #9AA1AB;
+    --text-3: #868D97;
+    --accent: #C77BF0;
+    --accent-fill: #C77BF0;
+    --accent-text: #D59CF4;
+    --on-accent: #0B0F1E;
+    --accent-wash: rgba(199, 123, 240, 0.12);
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.25);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --ground: #141619;
+  --surface: #1B1E23;
+  --raised: #22262C;
+  --sunken: #101215;
+  --line: #2C3138;
+  --line-strong: #3A4048;
+  --text: #E8EAEE;
+  --text-2: #9AA1AB;
+  --text-3: #868D97;
+  --accent: #C77BF0;
+  --accent-fill: #C77BF0;
+  --accent-text: #D59CF4;
+  --on-accent: #0B0F1E;
+  --accent-wash: rgba(199, 123, 240, 0.12);
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.25);
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--text);
+  font: 400 16px/1.55 var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--accent-text); text-underline-offset: 2px; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+h1, h2, h3 { text-wrap: balance; margin: 0; }
+p { margin: 0; }
+
+.wrap { max-width: 1040px; margin: 0 auto; padding: 0 24px; }
+
+/* Top bar */
+.bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 20px 0; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; color: var(--text); text-decoration: none; }
+.brand img { width: 32px; height: 32px; }
+.bar nav { display: flex; gap: 20px; font-size: 14px; }
+.bar nav a { color: var(--text-2); text-decoration: none; }
+.bar nav a:hover { color: var(--text); }
+
+/* Hero */
+.hero { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 48px; align-items: center; padding: 40px 0 56px; }
+.eyebrow { font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); margin-bottom: 14px; }
+.hero h1 { font-size: clamp(34px, 5vw, 50px); line-height: 1.08; letter-spacing: -0.022em; font-weight: 600; }
+.hero h1 em { font-style: normal; color: var(--accent); }
+.lede { margin-top: 18px; font-size: 18px; color: var(--text-2); max-width: 34em; }
+.facts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; padding: 0; list-style: none; }
+.facts li { font-size: 13px; color: var(--text-2); background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 4px 11px; }
+
+/* Download card */
+.get { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); padding: 24px; }
+.get h2 { font-size: 15px; font-weight: 600; }
+.version { margin-top: 4px; font: 400 13px/1.4 var(--mono); color: var(--text-3); }
+.btn {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  margin-top: 16px; padding: 13px 16px; border-radius: 10px;
+  background: var(--accent-fill); color: var(--on-accent);
+  font-weight: 600; font-size: 16px; text-decoration: none;
+  transition: filter 0.15s ease, transform 0.15s ease;
+}
+.btn:hover { filter: brightness(1.07); }
+.btn:active { transform: translateY(1px); }
+.btn svg { flex: none; width: 20px; height: 20px; }
+.btn .sub { margin-left: auto; font: 400 12px/1 var(--mono); opacity: 0.85; }
+.others { margin-top: 14px; display: grid; gap: 6px; }
+.alt {
+  display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--raised); color: var(--text);
+  font-size: 14px; font-weight: 500; text-decoration: none;
+}
+.alt:hover { border-color: var(--line-strong); }
+.alt[hidden] { display: none; }
+.alt svg { flex: none; width: 16px; height: 16px; color: var(--text-2); }
+.alt .sub { margin-left: auto; font: 400 12px/1 var(--mono); color: var(--text-3); }
+.note { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); font-size: 13px; color: var(--text-2); }
+
+/* Sections */
+section { padding: 56px 0; border-top: 1px solid var(--line); }
+.head { margin-bottom: 28px; }
+.head h2 { font-size: 26px; font-weight: 600; letter-spacing: -0.012em; }
+.head p { margin-top: 8px; color: var(--text-2); max-width: 40em; }
+
+/* Steps: a real order, so they are numbered */
+.steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; list-style: none; padding: 0; margin: 0; counter-reset: step; }
+.steps > li { counter-increment: step; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+.steps > li::before {
+  content: counter(step); display: inline-grid; place-items: center;
+  width: 26px; height: 26px; border-radius: 50%;
+  background: var(--accent-wash); color: var(--accent-text);
+  font: 600 13px/1 var(--font); margin-bottom: 12px;
+}
+.steps h3 { font-size: 16px; font-weight: 600; margin-bottom: 6px; }
+.steps p { font-size: 14px; color: var(--text-2); }
+
+/* First open, per platform */
+.tabs { display: inline-flex; gap: 2px; padding: 3px; background: var(--sunken); border: 1px solid var(--line); border-radius: 9px; margin-bottom: 16px; }
+.tabs button {
+  appearance: none; border: 0; background: transparent; color: var(--text-2);
+  font: 500 14px/1 var(--font); padding: 8px 16px; border-radius: 7px; cursor: pointer;
+}
+.tabs button[aria-selected="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 22px 24px; }
+.panel[hidden] { display: none; }
+.panel ol { margin: 0; padding-left: 20px; display: grid; gap: 10px; }
+.panel li { padding-left: 4px; max-width: 62ch; }
+.panel li::marker { color: var(--text-3); font-variant-numeric: tabular-nums; }
+.panel .req { margin-top: 16px; font-size: 13px; color: var(--text-3); }
+.ui { font-weight: 600; white-space: nowrap; }
+kbd, code { font: 400 0.88em/1 var(--mono); background: var(--sunken); border: 1px solid var(--line); border-radius: 5px; padding: 2px 5px; }
+
+/* App catalogue */
+.cats { display: grid; gap: 36px; }
+.cat h3 {
+  font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3);
+  display: flex; align-items: baseline; gap: 8px; margin-bottom: 12px;
+}
+.cat h3 span { font-family: var(--mono); letter-spacing: 0; font-weight: 400; }
+.apps { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; list-style: none; padding: 0; margin: 0; }
+.app { display: flex; gap: 14px; align-items: flex-start; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+.app img { flex: none; width: 44px; height: 44px; }
+.app b { display: block; font-size: 15px; font-weight: 600; }
+.app p { font-size: 14px; color: var(--text-2); margin-top: 2px; }
+.tag { display: inline-block; margin-top: 6px; font-size: 12px; color: var(--text-3); border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; }
+
+/* Questions */
+.faq { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 32px; }
+.faq h3 { font-size: 16px; font-weight: 600; margin-bottom: 6px; }
+.faq p { font-size: 15px; color: var(--text-2); }
+
+footer { border-top: 1px solid var(--line); padding: 28px 0 40px; font-size: 13px; color: var(--text-3); }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; }
+footer a { color: var(--text-2); }
+
+@media (max-width: 860px) {
+  .hero { grid-template-columns: 1fr; gap: 32px; padding-top: 16px; }
+  .steps { grid-template-columns: 1fr; }
+  .faq { grid-template-columns: 1fr; }
+  .bar nav { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; }
+}
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <header class="bar">
+    <a class="brand" href="./"><img src="icons/jbtt-256.png" alt="" width="32" height="32">JB Theatre Tools</a>
+    <nav aria-label="Page">
+      <a href="#start">Getting started</a>
+      <a href="#apps">The apps</a>
+      <a href="#questions">Questions</a>
+      <a href="https://github.com/JAMEZJB/JBTheatreTools">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div>
+        <p class="eyebrow">For show video, lighting, sound and networks</p>
+        <h1>Every show tool, from <em>one launcher</em>.</h1>
+        <p class="lede">JB Theatre Tools installs, updates and opens a whole suite of tools for the people who run the technical side of a show. Download the launcher once, then pick the apps you need.</p>
+        <ul class="facts" aria-label="At a glance">
+          <li><span id="appCount">26</span> apps</li>
+          <li>Mac, Windows and Android</li>
+          <li>Works offline once installed</li>
+          <li>Show lock for show time</li>
+        </ul>
+      </div>
+
+      <div class="get" id="download">
+        <h2>Download the launcher</h2>
+        <p class="version" id="version">Latest version</p>
+
+        <a class="btn" id="primary" href="https://github.com/JAMEZJB/JBTheatreTools/releases/latest/download/JBTheatreTools-macOS.zip">
+          <svg id="primaryIcon" viewBox="0 0 20 20" aria-hidden="true"><path fill="currentColor" d="M10 2.5a.9.9 0 0 1 .9.9v8.4l2.9-2.9a.9.9 0 1 1 1.3 1.3l-4.45 4.45a.9.9 0 0 1-1.3 0L4.9 10.2a.9.9 0 1 1 1.3-1.3l2.9 2.9V3.4a.9.9 0 0 1 .9-.9ZM4 15.6h12a.9.9 0 1 1 0 1.8H4a.9.9 0 1 1 0-1.8Z"/></svg>
+          <span id="primaryLabel">Download for Mac</span>
+          <span class="sub" id="primarySub">.zip</span>
+        </a>
+
+        <div class="others" id="others">
+          <a class="alt" data-os="mac" href="https://github.com/JAMEZJB/JBTheatreTools/releases/latest/download/JBTheatreTools-macOS.zip">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5 13.5h6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+            Mac<span class="sub">macOS 13 or later</span></a>
+          <a class="alt" data-os="win" href="https://github.com/JAMEZJB/JBTheatreTools/releases/latest/download/JBTheatreTools-Windows-x64.exe">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M1.5 3.2 7 2.4v5.1H1.5V3.2Zm6.5-.9 6.5-.9v6.1H8V2.3ZM1.5 8.5H7v5.1l-5.5-.8V8.5Zm6.5 0h6.5v6.1L8 13.7V8.5Z"/></svg>
+            Windows<span class="sub">most PCs (x64)</span></a>
+          <a class="alt" data-os="winarm" href="https://github.com/JAMEZJB/JBTheatreTools/releases/latest/download/JBTheatreTools-Windows-arm64.exe">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M1.5 3.2 7 2.4v5.1H1.5V3.2Zm6.5-.9 6.5-.9v6.1H8V2.3ZM1.5 8.5H7v5.1l-5.5-.8V8.5Zm6.5 0h6.5v6.1L8 13.7V8.5Z"/></svg>
+            Windows on Arm<span class="sub">Snapdragon, Surface Pro X</span></a>
+          <a class="alt" data-os="android" id="androidLink" href="https://github.com/JAMEZJB/JBTheatreTools/releases/latest">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M7 12.4h2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+            Android<span class="sub">Android 10 or later</span></a>
+        </div>
+
+        <p class="note">To download apps you need the <strong>suite passphrase</strong>. Ask James Breedon for it. You type it in once.</p>
+      </div>
+    </div>
+
+    <section id="start" aria-labelledby="start-title">
+      <div class="head">
+        <h2 id="start-title">Getting started</h2>
+        <p>About five minutes from download to your first app.</p>
+      </div>
+      <ol class="steps">
+        <li>
+          <h3>Download the launcher</h3>
+          <p>Pick your computer above. The launcher is the only thing you download from this page: it fetches every app for you.</p>
+        </li>
+        <li>
+          <h3>Open it the first time</h3>
+          <p>The launcher isn't from an app store, so your computer may ask you to confirm the first time you open it. The steps for each platform are below.</p>
+        </li>
+        <li>
+          <h3>Enter the passphrase and pick apps</h3>
+          <p>Type the suite passphrase when asked (capitals, spaces and punctuation don't matter). Then press <span class="ui">Install</span> on the apps you want, or <span class="ui">Download All</span>.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section id="first-open" aria-labelledby="first-title">
+      <div class="head">
+        <h2 id="first-title">Opening it for the first time</h2>
+        <p>You only do this once. After that the launcher opens normally and keeps itself and every app up to date.</p>
+      </div>
+
+      <div class="tabs" role="tablist" aria-label="Platform">
+        <button role="tab" id="tab-mac" aria-controls="p-mac" aria-selected="true">Mac</button>
+        <button role="tab" id="tab-win" aria-controls="p-win" aria-selected="false" tabindex="-1">Windows</button>
+        <button role="tab" id="tab-android" aria-controls="p-android" aria-selected="false" tabindex="-1">Android</button>
+      </div>
+
+      <div class="panel" role="tabpanel" id="p-mac" aria-labelledby="tab-mac">
+        <ol>
+          <li>Open your Downloads folder and double-click <code>JBTheatreTools-macOS.zip</code>. It unzips to <span class="ui">JB Theatre Tools</span>.</li>
+          <li>Double-click <span class="ui">JB Theatre Tools</span>. If macOS says it can't check the app for malicious software, click <span class="ui">Done</span>.</li>
+          <li>Open <span class="ui">System Settings → Privacy &amp; Security</span>, scroll down to the message about JB Theatre Tools and click <span class="ui">Open Anyway</span>. Confirm with your Mac password or Touch ID.</li>
+          <li>The launcher offers to move itself to your Applications folder. Say yes, so it's easy to find again.</li>
+        </ol>
+        <p class="req">Needs macOS 13 Ventura or later, on Apple silicon or Intel. Apps installed through the launcher open without these steps.</p>
+      </div>
+
+      <div class="panel" role="tabpanel" id="p-win" aria-labelledby="tab-win" hidden>
+        <ol>
+          <li>Open the downloaded <code>JBTheatreTools-Windows-x64.exe</code> (or the <code>arm64</code> one).</li>
+          <li>If a blue <span class="ui">Windows protected your PC</span> box appears, click <span class="ui">More info</span>, then <span class="ui">Run anyway</span>.</li>
+          <li>The launcher offers to install itself, with a Start menu entry. Choose <span class="ui">Install</span>. You don't need to be an administrator.</li>
+        </ol>
+        <p class="req">Needs Windows 10 or 11. Not sure which to pick? Most PCs are x64. Choose Arm only for Snapdragon laptops and Arm Surface devices.</p>
+      </div>
+
+      <div class="panel" role="tabpanel" id="p-android" aria-labelledby="tab-android" hidden>
+        <ol>
+          <li>On the phone or tablet, tap <span class="ui">Android</span> in the download box above. The <code>.apk</code> file downloads.</li>
+          <li>Open it from your notifications or the Downloads app.</li>
+          <li>When Android asks, allow your browser to <span class="ui">install unknown apps</span>, then go back and tap <span class="ui">Install</span>.</li>
+          <li>The launcher asks the same once for itself, so it can install the apps you choose.</li>
+        </ol>
+        <p class="req">Needs Android 10 or later on an Arm phone or tablet (almost all of them). There's no iPhone or iPad version.</p>
+      </div>
+    </section>
+
+    <section id="apps" aria-labelledby="apps-title">
+      <div class="head">
+        <h2 id="apps-title">The apps</h2>
+        <p>Install only the ones you need. Every download is checked against a signed list before it's allowed to run.</p>
+      </div>
+      <div class="cats" id="cats"></div>
+    </section>
+
+    <section id="questions" aria-labelledby="q-title">
+      <div class="head">
+        <h2 id="q-title">Questions</h2>
+      </div>
+      <div class="faq">
+        <div>
+          <h3>Why can't I download the apps straight from here?</h3>
+          <p>The apps are shared with the people James works with, so they come through the launcher with the suite passphrase. The launcher also checks each download before it installs it and keeps everything up to date.</p>
+        </div>
+        <div>
+          <h3>Do the apps need the internet?</h3>
+          <p>Only to download and update. Once an app is installed it works offline, which matters in a venue with no internet.</p>
+        </div>
+        <div>
+          <h3>Will an update ever interrupt a show?</h3>
+          <p>Not if you turn on <span class="ui">Show lock</span> in the launcher. It pauses every install, update and removal until you turn it off, and you can still open apps as normal.</p>
+        </div>
+        <div>
+          <h3>Can I set up a second computer the same way?</h3>
+          <p>Yes. In the launcher, export your setup to a small file and import it on the other computer. It shows what will be installed before anything happens.</p>
+        </div>
+        <div>
+          <h3>What are Light and Full?</h3>
+          <p>A few apps come in two editions. Light is smaller and covers most jobs. Full adds heavier extras, such as offline text recognition in PDF Tools. You can install both side by side.</p>
+        </div>
+        <div>
+          <h3>Something isn't working</h3>
+          <p>Every app keeps a troubleshooting log. Use <span class="ui">Open Log</span> in the app's settings and send the file to James.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<footer>
+  <div class="wrap">
+    <span>Made by James Breedon &amp; Claude Code</span>
+    <span><a href="https://github.com/JAMEZJB/JBTheatreTools">Source and releases on GitHub</a> · <a href="https://github.com/JAMEZJB/JBTheatreTools/blob/main/LICENSE.md">Licence</a></span>
+  </div>
+</footer>
+
+<script>
+(function () {
+  "use strict";
+  var REPO = "JAMEZJB/JBTheatreTools";
+  var DL = "https://github.com/" + REPO + "/releases/latest/download/";
+
+  // The apps, in the launcher's own sections (from its catalog).
+  var SECTIONS = [
+    ["Show control", [
+      ["showdashboard", "Show Dashboard", "Generate a Node-RED show-control dashboard for a production."],
+      ["psntools", "PSN Tools", "Monitor, visualise, generate and record PosiStageNet (PSN) tracking data."],
+      ["dmxtools", "DMX Tools", "Monitor, generate and translate Art-Net and sACN lighting data."],
+      ["showcontroltools", "Show Control Tools", "Monitor and translate OSC, MIDI and MSC show-control messages."],
+      ["timecodetools", "Timecode Tools", "Monitor, generate, convert and compare LTC, MTC and Art-Net timecode."]
+    ]],
+    ["Audio & video", [
+      ["helocontrol", "HELO Control", "Control AJA HELO stream and record encoders."],
+      ["projectorcontrol", "Projector Control", "Control theatre projectors over PJLink (Panasonic and Epson)."],
+      ["deskconvert", "Desk Convert", "Convert mixing-console show files between manufacturers (DiGiCo and Yamaha)."],
+      ["nditools", "NDI Tools", "Discover NDI video sources on the network and check their health and bandwidth.", "Light and Full"]
+    ]],
+    ["Networking", [
+      ["ciscoswitchtools", "Cisco Switch Tools", "Back up and manage Cisco CBS350 and SG switches over SSH."],
+      ["netgearswitchtools", "NETGEAR Switch Tools", "Back up, save, command and reboot a fleet of NETGEAR managed switches."],
+      ["mikrotikroutertools", "MikroTik Router Tools", "Back up, snapshot, command and reboot a fleet of MikroTik devices."],
+      ["ciscobrotherlabels", "Cisco Brother Labels", "Print Brother P-touch port labels from Cisco switch configs."],
+      ["networkportmap", "Network Port Map", "Map switch ports to the devices plugged into them."],
+      ["shownetscanner", "ShowNet Scanner", "Discover every device on a show network in one live inventory."]
+    ]],
+    ["Documents & media", [
+      ["pdftools", "PDF Tools", "A private, offline PDF toolbox: merge, split, convert, redact and more.", "Light and Full"],
+      ["imagetools", "Image Tools", "A private, offline image toolbox: convert, resize, watermark and remove location data.", "Light and Full"],
+      ["surtitletools", "Surtitle Tools", "An offline subtitle and surtitle toolbox: convert, retime, clean and check caption files.", "Light and Full"],
+      ["convert", "Convert Tools", "Universal offline file converter. A repackage of the open-source p2r3/convert (GPL-2.0); all credit to its authors."],
+      ["renametools", "Rename Tools", "Bulk-rename lots of files and folders at once with reusable rules."]
+    ]],
+    ["Planning & admin", [
+      ["machineinventory", "Machine Inventory", "Collect hardware and software inventory from show machines."],
+      ["showhandbook", "Show Handbook", "Generate a video handbook document for each show."],
+      ["powercalc", "PowerCalc", "Plan power distribution, balance the phases and print a load sheet."],
+      ["reporadar", "Repo Radar", "Every GitHub Actions run across your account in one live window."],
+      ["stagehand", "Stagehand", "Choose what Claude may do in each app, with show lock for the whole suite, and look after your show PCs from one laptop.", "Mac and Windows"],
+      ["driveatlas", "Drive Atlas", "See what's filling your drives: a zoomable map of every folder, and safe clean-up to the Bin.", "Mac and Windows"]
+    ]]
+  ];
+
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+
+  var cats = document.getElementById("cats");
+  var total = 0;
+  SECTIONS.forEach(function (s) {
+    var box = el("div", "cat");
+    var h = el("h3", null, s[0] + " ");
+    h.appendChild(el("span", null, String(s[1].length)));
+    box.appendChild(h);
+    var ul = el("ul", "apps");
+    s[1].forEach(function (a) {
+      total++;
+      var li = el("li", "app");
+      var img = el("img");
+      img.src = "icons/" + a[0] + ".png";
+      img.alt = "";
+      img.width = 44; img.height = 44;
+      img.loading = "lazy";
+      li.appendChild(img);
+      var d = el("div");
+      d.appendChild(el("b", null, a[1]));
+      d.appendChild(el("p", null, a[2]));
+      if (a[3]) d.appendChild(el("span", "tag", a[3]));
+      li.appendChild(d);
+      ul.appendChild(li);
+    });
+    box.appendChild(ul);
+    cats.appendChild(box);
+  });
+  document.getElementById("appCount").textContent = String(total);
+
+  // Pick the right download for this device. The links work without this; it only reorders.
+  var PLAT = {
+    mac: { label: "Download for Mac", sub: ".zip", href: DL + "JBTheatreTools-macOS.zip" },
+    win: { label: "Download for Windows", sub: ".exe", href: DL + "JBTheatreTools-Windows-x64.exe" },
+    winarm: { label: "Download for Windows on Arm", sub: ".exe", href: DL + "JBTheatreTools-Windows-arm64.exe" },
+    android: { label: "Download for Android", sub: ".apk", href: document.getElementById("androidLink").href }
+  };
+  var ua = navigator.userAgent || "";
+  var os = /Android/i.test(ua) ? "android" : /Windows/i.test(ua) ? "win" : /iPhone|iPad|iPod/i.test(ua) ? "ios" : "mac";
+
+  function showPrimary(key) {
+    var p = PLAT[key];
+    var a = document.getElementById("primary");
+    a.href = p.href;
+    document.getElementById("primaryLabel").textContent = p.label;
+    document.getElementById("primarySub").textContent = p.sub;
+    document.querySelectorAll("#others .alt").forEach(function (x) {
+      x.hidden = x.getAttribute("data-os") === key;
+    });
+  }
+
+  if (os === "ios") {
+    var a = document.getElementById("primary");
+    a.removeAttribute("href");
+    a.setAttribute("aria-disabled", "true");
+    a.style.opacity = "0.55";
+    document.getElementById("primaryLabel").textContent = "No iPhone or iPad version";
+    document.getElementById("primarySub").textContent = "";
+  } else {
+    showPrimary(os);
+  }
+  if (os === "win" && navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
+    navigator.userAgentData.getHighEntropyValues(["architecture"]).then(function (v) {
+      if (v && v.architecture === "arm") showPrimary("winarm");
+    }).catch(function () {});
+  }
+
+  // Version, date and the Android file (its name carries the version) from the public release.
+  fetch("https://api.github.com/repos/" + REPO + "/releases/latest", { headers: { Accept: "application/vnd.github+json" } })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (rel) {
+      if (!rel || !rel.tag_name) return;
+      var when = rel.published_at ? new Date(rel.published_at).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "";
+      document.getElementById("version").textContent = "Version " + rel.tag_name.replace(/^v/, "") + (when ? " · " + when : "");
+      var apk = (rel.assets || []).filter(function (x) { return /\.apk$/i.test(x.name); })[0];
+      if (apk) {
+        document.getElementById("androidLink").href = apk.browser_download_url;
+        PLAT.android.href = apk.browser_download_url;
+        if (os === "android") document.getElementById("primary").href = apk.browser_download_url;
+      }
+    })
+    .catch(function () {});
+
+  // Platform tabs (arrow keys move between them).
+  var tabs = Array.prototype.slice.call(document.querySelectorAll('[role="tab"]'));
+  function select(t) {
+    tabs.forEach(function (x) {
+      var on = x === t;
+      x.setAttribute("aria-selected", on ? "true" : "false");
+      x.tabIndex = on ? 0 : -1;
+      document.getElementById(x.getAttribute("aria-controls")).hidden = !on;
+    });
+  }
+  tabs.forEach(function (t, i) {
+    t.addEventListener("click", function () { select(t); });
+    t.addEventListener("keydown", function (e) {
+      var j = e.key === "ArrowRight" ? i + 1 : e.key === "ArrowLeft" ? i - 1 : null;
+      if (j === null) return;
+      var n = tabs[(j + tabs.length) % tabs.length];
+      select(n); n.focus(); e.preventDefault();
+    });
+  });
+  var start = { mac: "tab-mac", win: "tab-win", winarm: "tab-win", android: "tab-android" }[os];
+  if (start) select(document.getElementById(start));
+})();
+</script>
+</body>
+</html>
