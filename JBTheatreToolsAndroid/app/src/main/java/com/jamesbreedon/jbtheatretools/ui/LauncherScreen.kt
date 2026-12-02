@@ -264,6 +264,22 @@ fun LauncherScreen(vm: LauncherViewModel, widthClass: WindowWidthSizeClass) {
                     SmallText(status.note ?: "No release", color = c.text2, weight = FontWeight.Normal)
                     VSpace(12.dp)
                 }
+                val retry = state.reinstallRetries[app.id]
+                if (retry != null && status?.isInstalled != true) {
+                    // Removed for an older version that didn't install: say so plainly, and offer the kept build.
+                    val again = VersionCompare.display(retry.plan.tag)
+                    SmallText(
+                        "${app.name} isn't installed right now. The checked $again is kept, ready to install again.",
+                        color = c.text2, weight = FontWeight.Medium, maxLines = 3,
+                    )
+                    VSpace(10.dp)
+                    if (!state.showLock) {
+                        PrimaryButton("Install $again again", Modifier.fillMaxWidth(), enabled = progress?.isActive != true) {
+                            vm.retryReinstall(app.id)
+                        }
+                        VSpace(10.dp)
+                    }
+                }
                 if (status?.isInstalled == true) {
                     PrimaryButton("Open", Modifier.fillMaxWidth()) { vm.openApp(app) }
                     VSpace(10.dp)
@@ -429,20 +445,23 @@ fun LauncherScreen(vm: LauncherViewModel, widthClass: WindowWidthSizeClass) {
             Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
                 TitleText(
                     when (request.kind) {
-                        ReinstallRequest.Kind.BACK_TO_RELEASE -> "Back to the release of $name?"
+                        ReinstallRequest.Kind.BACK_TO_RELEASE -> "Back to the release of $name ($to)?"
                         ReinstallRequest.Kind.ROLL_BACK -> if (from != null) "Roll $name back from $from to $to?" else "Roll $name back to $to?"
                         ReinstallRequest.Kind.PICKED -> "Install $name $to?"
                     },
                     maxLines = 3,
                 )
                 VSpace(6.dp)
+                // The download and every check come first: nothing is removed until the replacement is ready.
                 val removal = if (!request.needsRemoval) "" else when (request.kind) {
                     ReinstallRequest.Kind.BACK_TO_RELEASE ->
-                        "Android can't install an older version over a newer one, so the development build is removed " +
-                            "first and the release installs straight after. The app's saved settings on this device are reset."
+                        "The release $to is downloaded and checked first. Then, as Android can't install an older version " +
+                            "over a newer one, the development build${from?.let { " $it" } ?: ""} is removed (Android asks " +
+                            "you to confirm) and $to installs straight after. The app's saved settings on this device are reset."
                     else ->
-                        "Android can't install an older version over a newer one, so ${from ?: "the installed version"} is removed " +
-                            "first and $to installs straight after. The app's saved settings on this device are reset."
+                        "$to is downloaded and checked first. Then, as Android can't install an older version over a newer " +
+                            "one, ${from ?: "the installed version"} is removed (Android asks you to confirm) and $to installs " +
+                            "straight after. The app's saved settings on this device are reset."
                 }
                 val hold = if (request.kind == ReinstallRequest.Kind.ROLL_BACK)
                     "It's then held at that version, so Update all and automatic updates leave it alone — release the hold " +
@@ -454,6 +473,34 @@ fun LauncherScreen(vm: LauncherViewModel, widthClass: WindowWidthSizeClass) {
                     SecondaryButton("Cancel", Modifier.weight(1f), onClick = vm::cancelReinstall)
                     if (request.needsRemoval) DangerButton("Remove and reinstall", Modifier.weight(1f)) { vm.confirmReinstall(request) }
                     else PrimaryButton("Roll back", Modifier.weight(1f)) { vm.confirmReinstall(request) }
+                }
+            }
+        }
+    }
+
+    // An older version didn't install after Android removed the app: the app is gone, the checked build is kept.
+    state.retrySheet?.let { retry ->
+        val name = retry.request.app.name
+        val again = VersionCompare.display(retry.plan.tag)
+        ModalBottomSheet(
+            onDismissRequest = vm::closeRetrySheet,
+            containerColor = c.raised,
+            shape = RoundedCornerShape(topStart = Radii.window, topEnd = Radii.window),
+            sheetState = rememberModalBottomSheetState(),
+        ) {
+            Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+                TitleText("$name isn't installed right now", maxLines = 3)
+                VSpace(6.dp)
+                BodyText(
+                    "Android removed ${VersionCompare.display(retry.plan.from)}, but $again didn’t install: ${retry.reason.trimEnd('.')}. " +
+                        "The checked $again is kept, so it can install again without another download. " +
+                        "It stays offered in $name's details until it's installed.",
+                    maxLines = Int.MAX_VALUE,
+                )
+                VSpace(16.dp)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SecondaryButton("Not now", Modifier.weight(1f), onClick = vm::closeRetrySheet)
+                    if (!state.showLock) PrimaryButton("Install $again again", Modifier.weight(1f)) { vm.retryReinstall(retry.request.app.id) }
                 }
             }
         }

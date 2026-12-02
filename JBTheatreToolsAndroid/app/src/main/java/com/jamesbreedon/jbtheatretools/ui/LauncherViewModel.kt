@@ -29,7 +29,9 @@ import com.jamesbreedon.jbtheatretools.core.InstallResult
 import com.jamesbreedon.jbtheatretools.core.LauncherRepository
 import com.jamesbreedon.jbtheatretools.core.LauncherWhatsNew
 import com.jamesbreedon.jbtheatretools.core.Notifier
+import com.jamesbreedon.jbtheatretools.core.SafeReinstall
 import com.jamesbreedon.jbtheatretools.core.SetupPlanner
+import com.jamesbreedon.jbtheatretools.core.StagedBuild
 import com.jamesbreedon.jbtheatretools.core.SetupProfile
 import com.jamesbreedon.jbtheatretools.core.StatusFilter
 import com.jamesbreedon.jbtheatretools.core.UpdateAnnouncer
@@ -82,18 +84,20 @@ data class VersionsSheet(
 
 /**
  * Going to another version of an installed app. Android can't install an older version over a newer one, so an older
- * target ([needsRemoval]) removes the app first and installs straight after — asked first, as it resets the app's
- * saved settings.
+ * target ([needsRemoval]) is downloaded and checked first, then the app is removed and the target installs straight
+ * after — asked first, as it resets the app's saved settings (see [SafeReinstall]).
  */
 data class ReinstallRequest(
     val app: CatalogApp,
-    /** The release tag to install; null = the channel's latest (Back to release). */
-    val tag: String?,
+    /** The exact release tag to install — the one the confirmation shows (Back to release included). */
+    val tag: String,
     /** The version being installed, for the wording ("1.1.0"). */
     val target: String,
     val from: String?,
     val kind: Kind,
     val needsRemoval: Boolean,
+    /** The Development builds setting when it was asked: a change before the removal stops it. */
+    val devChannel: Boolean = false,
 ) {
     enum class Kind {
         /** A dev build back to the release (Development builds switched off). */
@@ -103,7 +107,45 @@ data class ReinstallRequest(
         /** A version hand-picked from "Install version". */
         PICKED,
     }
+
+    /** What [SafeReinstall] runs for this request: the exact tag shown, from the version shown. Null when not installed. */
+    fun plan(): SafeReinstall.Plan? = from?.let {
+        SafeReinstall.Plan(app.id, app.name, tag, it, lenient = kind == Kind.PICKED, devChannel = devChannel)
+    }
+
+    companion object {
+        /** Back to release: the stable release the row shows ([AppStatus.latestVersion]), exactly that one. */
+        fun backToRelease(status: AppStatus, devChannel: Boolean): ReinstallRequest? {
+            val target = status.latestVersion ?: return null
+            return ReinstallRequest(
+                status.app, target, target, status.installedVersion, Kind.BACK_TO_RELEASE, needsRemoval = true,
+                devChannel = devChannel,
+            )
+        }
+
+        fun rollBack(app: CatalogApp, tag: String, installed: String, devChannel: Boolean) = ReinstallRequest(
+            app, tag, VersionCompare.norm(tag), installed, Kind.ROLL_BACK,
+            needsRemoval = PreviousVersion.needsRemoval(installed, tag), devChannel = devChannel,
+        )
+
+        fun picked(app: CatalogApp, tag: String, installed: String?, devChannel: Boolean) = ReinstallRequest(
+            app, tag, VersionCompare.norm(tag), installed, Kind.PICKED,
+            needsRemoval = PreviousVersion.needsRemoval(installed, tag), devChannel = devChannel,
+        )
+    }
 }
+
+/**
+ * An older version whose install didn't finish after Android removed the app: the app is NOT installed now, and the
+ * verified build is kept so it can install again without another download.
+ */
+data class ReinstallRetry(
+    val request: ReinstallRequest,
+    val plan: SafeReinstall.Plan,
+    val staged: StagedBuild,
+    /** Why the install didn't finish ("the install was cancelled", "show lock is on", …). */
+    val reason: String,
+)
 
 data class LauncherUiState(
     /** There is a release feed to check. True without a passphrase: full releases download with no credential. */
@@ -164,6 +206,10 @@ data class LauncherUiState(
     val versions: VersionsSheet? = null,
     /** The section whose actions are showing (long-press on its header). */
     val sectionSheet: String? = null,
+    /** Apps removed for an older version that didn't install yet, by catalog id (the details offer the retry). */
+    val reinstallRetries: Map<String, ReinstallRetry> = emptyMap(),
+    /** The "isn't installed right now" sheet that follows such a failure. */
+    val retrySheet: ReinstallRetry? = null,
 ) {
     val installedCount: Int get() = statuses.count { it.isInstalled }
     /** Apps with an update that isn't held. */
@@ -277,6 +323,8 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         AppVisibility.foreground = true   // the view model is created with the activity, i.e. on screen
+        // Builds kept for a retry live only as long as the screen that offered it; older ones are left-overs.
+        viewModelScope.launch(Dispatchers.IO) { repo.sweepStaged(olderThanMs = 6 * 60 * 60 * 1000L) }
         prepareLauncherWhatsNew()
         reloadHistory()
         refreshInstalledOnly()   // what's installed and each app's previous version, off the main thread
@@ -782,8 +830,13 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
             }
             val held = repo.settings.heldApps
             val previous = ids.mapNotNull { id -> repo.settings.previousVersion(id)?.let { id to it } }.toMap()
+            // Installed again (from its row, say): a kept build for that app is no longer needed.
+            val settled = _state.value.reinstallRetries.filterKeys { installedNow[it] != null && !repo.isInstalling(it) }
+            if (settled.isNotEmpty()) withContext(Dispatchers.IO) { settled.values.forEach { repo.discardStaged(it.staged) } }
             _state.update { s ->
                 s.copy(
+                    reinstallRetries = s.reinstallRetries - settled.keys,
+                    retrySheet = s.retrySheet?.takeIf { it.request.app.id !in settled.keys },
                     previousVersions = previous,
                     statuses = s.statuses.map {
                         if (it.app.id !in installedNow) return@map it
@@ -1145,12 +1198,9 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         if (app == null) { cancelReinstall(); return }
         if (blockedByLock()) return
         val status = _state.value.statuses.firstOrNull { it.app.id == app.id } ?: return
-        val target = status.latestVersion ?: return
-        _state.update {
-            it.copy(sheetFor = null, confirmReinstall = ReinstallRequest(
-                app, null, target, status.installedVersion, ReinstallRequest.Kind.BACK_TO_RELEASE, needsRemoval = true,
-            ))
-        }
+        // The exact release shown is the one that installs, even if a newer one is published meanwhile.
+        val request = ReinstallRequest.backToRelease(status, repo.settings.devChannel) ?: return
+        _state.update { it.copy(sheetFor = null, confirmReinstall = request) }
     }
 
     /** "Roll back to vX…": asks first (it's a downgrade — Android removes the app first — and the app is held after). */
@@ -1158,10 +1208,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         if (blockedByLock()) return
         val installed = _state.value.statuses.firstOrNull { it.app.id == app.id }?.installedVersion ?: return
         _state.update {
-            it.copy(sheetFor = null, confirmReinstall = ReinstallRequest(
-                app, tag, VersionCompare.norm(tag), installed, ReinstallRequest.Kind.ROLL_BACK,
-                needsRemoval = PreviousVersion.needsRemoval(installed, tag),
-            ))
+            it.copy(sheetFor = null, confirmReinstall = ReinstallRequest.rollBack(app, tag, installed, repo.settings.devChannel))
         }
     }
 
@@ -1198,11 +1245,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         if (blockedByLock()) return
         val installed = _state.value.statuses.firstOrNull { it.app.id == app.id }?.installedVersion
         if (PreviousVersion.needsRemoval(installed, tag)) {
-            _state.update {
-                it.copy(confirmReinstall = ReinstallRequest(
-                    app, tag, VersionCompare.norm(tag), installed, ReinstallRequest.Kind.PICKED, needsRemoval = true,
-                ))
-            }
+            _state.update { it.copy(confirmReinstall = ReinstallRequest.picked(app, tag, installed, repo.settings.devChannel)) }
         } else {
             startInstall(app, tag, lenient = true)
         }
@@ -1210,13 +1253,13 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cancelReinstall() = _state.update { it.copy(confirmReinstall = null) }
 
-    /** The confirm sheet's go-ahead: remove first when Android needs it, then install; a roll back is then held. */
+    /** The confirm sheet's go-ahead: an older version is made ready before the removal; a roll back is then held. */
     fun confirmReinstall(request: ReinstallRequest) {
         _state.update { it.copy(confirmReinstall = null) }
         if (blockedByLock()) return
         val lenient = request.kind == ReinstallRequest.Kind.PICKED
         val after: (() -> Unit)? = if (request.kind != ReinstallRequest.Kind.ROLL_BACK) null else { { holdAfterRollBack(request) } }
-        if (request.needsRemoval) removeThenInstall(request.app, request.tag, request.from, lenient, after)
+        if (request.needsRemoval) reinstallOlder(request, after)
         else startInstall(request.app, request.tag, lenient, afterInstalled = after)
     }
 
@@ -1236,28 +1279,104 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Android refuses to install an OLDER version over a newer one, so the app is removed first (the system asks to
-     * confirm), then [tag] installs as soon as the package is gone. Gives up quietly if the removal is cancelled.
+     * Android refuses to install an OLDER version over a newer one, so the app has to be removed first — and that
+     * resets its settings. So the exact version confirmed is downloaded and checked BEFORE Android is asked to remove
+     * anything (Cancel works meanwhile), and the installed version, the permission and show lock are checked again
+     * just before the removal. Anything that stops there leaves the app as it was. See [SafeReinstall].
      */
-    private fun removeThenInstall(app: CatalogApp, tag: String?, from: String?, lenient: Boolean, afterInstalled: (() -> Unit)?) {
+    private fun reinstallOlder(request: ReinstallRequest, afterInstalled: (() -> Unit)?) {
+        val app = request.app
+        val plan = request.plan() ?: return
+        val from = plan.from
         if (!repo.canRequestInstalls()) {
             _state.update { it.copy(snackbar = "Allow JB Theatre Tools to install apps, then try again.") }
             repo.openInstallPermissionSettings()
             return
         }
-        synchronized(pendingRemovals) { pendingRemovals[app.id] = from }
-        repo.remove(app.id)
+        if (_state.value.progress[app.id]?.isActive == true || repo.isInstalling(app.id)) return
+        repo.clearCancel(app.id)
+        // Downloading at once (Cancel shows), before the release lookup's network call.
+        val placeholder = InstallProgress(app.id, InstallProgress.Phase.DOWNLOADING, 0.0)
+        onProgress(placeholder)
         viewModelScope.launch {
-            for (i in 0 until 240) {                     // up to 2 minutes for the system uninstall dialog
-                kotlinx.coroutines.delay(500)
-                if (!withContext(Dispatchers.IO) { repo.isInstalled(app.id) }) break
+            val outcome = repo.reinstallOlder(app, plan, { p -> onProgress(p) }) {
+                synchronized(pendingRemovals) { pendingRemovals[app.id] = from }
             }
-            refreshInstalledOnly()
-            if (withContext(Dispatchers.IO) { repo.isInstalled(app.id) }) {
-                _state.update { it.copy(snackbar = "${app.name} was not removed, so it's still at ${from?.let(VersionCompare::display) ?: "its version"}") }
-                return@launch
+            finishReinstall(request, plan, outcome, placeholder, afterInstalled)
+        }
+    }
+
+    /** "Install vX again" on an app whose older version didn't install after the removal. */
+    fun retryReinstall(appId: String) {
+        val retry = _state.value.reinstallRetries[appId] ?: return
+        _state.update { it.copy(retrySheet = null, sheetFor = null) }
+        if (blockedByLock()) return
+        val app = retry.request.app
+        if (!repo.canRequestInstalls()) {
+            _state.update { it.copy(snackbar = "Allow JB Theatre Tools to install apps, then try again.") }
+            repo.openInstallPermissionSettings()
+            return
+        }
+        if (_state.value.progress[app.id]?.isActive == true || repo.isInstalling(app.id)) return
+        val placeholder = InstallProgress(app.id, InstallProgress.Phase.INSTALLING, 1.0)
+        onProgress(placeholder)
+        val after: (() -> Unit)? = if (retry.request.kind != ReinstallRequest.Kind.ROLL_BACK) null else { { holdAfterRollBack(retry.request) } }
+        viewModelScope.launch {
+            val outcome = repo.retryReinstall(app, retry.plan, retry.staged) { p -> onProgress(p) }
+            finishReinstall(retry.request, retry.plan, outcome, placeholder, after)
+        }
+    }
+
+    /** "Not now": the sheet closes; the retry stays in the app's details. */
+    fun closeRetrySheet() = _state.update { it.copy(retrySheet = null) }
+
+    private fun finishReinstall(
+        request: ReinstallRequest,
+        plan: SafeReinstall.Plan,
+        outcome: SafeReinstall.Outcome?,
+        placeholder: InstallProgress,
+        afterInstalled: (() -> Unit)?,
+    ) {
+        val app = request.app
+        val to = VersionCompare.display(plan.tag)
+        val from = VersionCompare.display(plan.from)
+        if (outcome == null) {
+            // Lost a race with another install of this app: leave its progress alone, drop only our placeholder.
+            _state.update { s -> if (s.progress[app.id] === placeholder) s.copy(progress = s.progress - app.id) else s }
+            return
+        }
+        refreshInstalledOnly()
+        reloadHistory()
+        when (outcome) {
+            is SafeReinstall.Outcome.Installed -> {
+                _state.update { it.copy(
+                    snackbar = "${app.name} $to installed",
+                    reinstallRetries = it.reinstallRetries - app.id,
+                    retrySheet = it.retrySheet?.takeIf { r -> r.request.app.id != app.id },
+                ) }
+                afterInstalled?.invoke()
             }
-            startInstall(app, tag, lenient, replacing = from, afterInstalled = afterInstalled)
+            is SafeReinstall.Outcome.Kept -> _state.update {
+                // Nothing was removed (or a kept build is no longer needed): the installed app is as it was.
+                it.copy(
+                    reinstallRetries = if (outcome.why == SafeReinstall.Why.CHANGED) it.reinstallRetries - app.id else it.reinstallRetries,
+                    snackbar = when (outcome.why) {
+                        SafeReinstall.Why.CANCELLED ->
+                            if (repo.settings.showLock) "Show lock is on — ${app.name} is still at $from"
+                            else "Cancelled — ${app.name} is still at $from"
+                        SafeReinstall.Why.REFUSED -> "${app.name} $to couldn't be made ready, so nothing was removed: ${outcome.reason}"
+                        SafeReinstall.Why.CHANGED -> "Nothing was removed — ${outcome.reason}"
+                        SafeReinstall.Why.NOT_REMOVED -> outcome.reason
+                    },
+                )
+            }
+            is SafeReinstall.Outcome.NotInstalled -> {
+                val retry = ReinstallRetry(request, plan, outcome.staged, outcome.reason)
+                _state.update { it.copy(
+                    reinstallRetries = it.reinstallRetries + (app.id to retry),
+                    retrySheet = retry,
+                ) }
+            }
         }
     }
 

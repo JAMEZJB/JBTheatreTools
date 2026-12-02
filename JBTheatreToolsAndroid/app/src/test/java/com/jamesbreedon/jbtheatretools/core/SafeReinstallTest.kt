@@ -1,0 +1,334 @@
+package com.jamesbreedon.jbtheatretools.core
+
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+/**
+ * Going to an older version (Back to release, Roll back, an older pick): nothing is removed until the exact build the
+ * confirmation showed is downloaded and verified, and the device is re-checked just before the removal. Every fake
+ * here is inert — no network, no package manager, no real install or uninstall.
+ */
+class SafeReinstallTest {
+
+    @get:Rule val tmp = TemporaryFolder()
+
+    /** Thrown by the fakes for a Cancel (the real one maps the download's own cancel exception). */
+    private class Cancelled : Exception("cancelled")
+
+    /** Everything the fakes were asked to do, in order. */
+    private val calls = mutableListOf<String>()
+    private val steps = mutableListOf<SafeReinstall.Step>()
+
+    // ── the fakes ──────────────────────────────────────────────────────────────
+
+    /** The release feed: tag -> its Android build (null = the release has no Android build). */
+    private inner class FakeResolver(val releases: Map<String, String?>) : SafeReinstall.Resolver {
+        override fun resolve(plan: SafeReinstall.Plan): SafeReinstall.Target {
+            calls += "resolve ${plan.tag}"
+            if (plan.tag !in releases) throw IllegalStateException("${plan.tag} isn't one of the releases")
+            val asset = releases[plan.tag] ?: throw IllegalStateException("release ${plan.tag} has no Android build")
+            return SafeReinstall.Target(plan.tag, asset, 1_000)
+        }
+    }
+
+    private inner class FakeDownloader(
+        var freeBytes: Long = 10_000_000_000,
+        var cancelMidway: Boolean = false,
+        var onDownloaded: () -> Unit = {},
+    ) : SafeReinstall.Downloader {
+        override suspend fun download(plan: SafeReinstall.Plan, target: SafeReinstall.Target): StagedBuild {
+            calls += "download ${target.assetName}"
+            DiskSpace.shortfall(DiskSpace.required(target.size, target.assetName), freeBytes)?.let { throw IllegalStateException(it) }
+            val file = tmp.newFile("${plan.appId}-${target.tag}-${calls.size}.apk")
+            file.writeBytes(ByteArray(target.size.toInt()) { 7 })
+            if (cancelMidway) { file.delete(); throw Cancelled() }
+            onDownloaded()
+            return StagedBuild(plan.appId, target.tag, target.assetName, file)
+        }
+    }
+
+    private inner class FakeVerifier(var refuse: String? = null) : SafeReinstall.Verifier {
+        override suspend fun verify(plan: SafeReinstall.Plan, target: SafeReinstall.Target, staged: StagedBuild): StagedBuild {
+            calls += "verify ${staged.assetName}"
+            refuse?.let { throw IllegalStateException(it) }
+            return staged.copy(sha256 = Sha256Sums.sha256Hex(staged.file), packageName = "com.example.${plan.appId}")
+        }
+    }
+
+    /** The package observer plus the uninstall / install sinks. */
+    private inner class FakeDevice(
+        var installed: String? = "1.3.0-dev.2",
+        var canInstall: Boolean = true,
+        var showLock: Boolean = false,
+        var devChannel: Boolean = false,
+        var cancelRequested: Boolean = false,
+        /** False = the person cancels Android's uninstall dialog. */
+        var uninstallConfirmed: Boolean = true,
+        var installResults: ArrayDeque<InstallResult> = ArrayDeque(listOf(InstallResult.INSTALLED)),
+    ) : SafeReinstall.Device {
+        val discarded = mutableListOf<File>()
+        var removals = 0
+        var installs = 0
+
+        override fun snapshot(appId: String) =
+            SafeReinstall.Snapshot(installed, canInstall, showLock, devChannel, cancelRequested)
+
+        override fun requestRemoval(plan: SafeReinstall.Plan) { removals++; calls += "remove ${plan.appId}" }
+
+        override suspend fun awaitRemoval(appId: String): Boolean {
+            if (uninstallConfirmed) installed = null
+            return installed == null
+        }
+
+        override suspend fun install(plan: SafeReinstall.Plan, staged: StagedBuild): InstallResult {
+            installs++
+            calls += "install ${staged.tag}"
+            assertTrue("the verified bytes are still there", staged.file.isFile)
+            val result = installResults.removeFirstOrNull() ?: InstallResult.INSTALLED
+            if (result == InstallResult.INSTALLED) installed = VersionCompare.norm(staged.tag)
+            return result
+        }
+
+        override fun discard(staged: StagedBuild) { discarded += staged.file; staged.file.delete() }
+    }
+
+    private val plan = SafeReinstall.Plan(
+        appId = "dmx", name = "DMX Tools", tag = "v1.2.0", from = "1.3.0-dev.2", lenient = false, devChannel = false,
+    )
+
+    private fun flow(
+        resolver: SafeReinstall.Resolver = FakeResolver(mapOf("v1.2.0" to "DMXTools-1.2.0-android-arm64.apk")),
+        downloader: SafeReinstall.Downloader = FakeDownloader(),
+        verifier: SafeReinstall.Verifier = FakeVerifier(),
+        device: SafeReinstall.Device,
+    ) = SafeReinstall(
+        resolver, downloader, verifier, device,
+        isCancellation = { it is Cancelled },
+        describe = { it.message ?: "failed" },
+        onStep = { steps += it },
+    )
+
+    private fun stagedFiles(): List<File> = tmp.root.listFiles()?.filter { it.isFile }.orEmpty()
+
+    /** Stopped before the removal: nothing removed or installed, the private download deleted, the app untouched. */
+    private fun assertKept(outcome: SafeReinstall.Outcome, device: FakeDevice, why: SafeReinstall.Why) {
+        assertTrue("expected Kept, got $outcome", outcome is SafeReinstall.Outcome.Kept)
+        assertEquals(why, (outcome as SafeReinstall.Outcome.Kept).why)
+        assertEquals("no removal requested", 0, device.removals)
+        assertEquals("nothing installed", 0, device.installs)
+        assertFalse(calls.any { it.startsWith("remove") })
+        assertEquals("the app is still installed", "1.3.0-dev.2", device.installed)
+        assertEquals("no download left behind", emptyList<File>(), stagedFiles())
+    }
+
+    // ── the healthy path ──────────────────────────────────────────────────────
+
+    @Test fun healthyRunPreparesVerifiesConfirmsRemovesThenInstallsOnceEach() = runBlocking {
+        val device = FakeDevice()
+        val outcome = flow(device = device).run(plan)
+        assertEquals(SafeReinstall.Outcome.Installed("v1.2.0"), outcome)
+        assertEquals(
+            listOf(SafeReinstall.Step.PREPARE, SafeReinstall.Step.VERIFY, SafeReinstall.Step.CONFIRM,
+                SafeReinstall.Step.REMOVE, SafeReinstall.Step.INSTALL),
+            steps,
+        )
+        assertEquals(
+            listOf("resolve v1.2.0", "download DMXTools-1.2.0-android-arm64.apk", "verify DMXTools-1.2.0-android-arm64.apk",
+                "remove dmx", "install v1.2.0"),
+            calls,
+        )
+        assertEquals(1, device.removals)
+        assertEquals(1, device.installs)
+        assertEquals("1.2.0", device.installed)
+        assertEquals("the kept build is deleted once installed", emptyList<File>(), stagedFiles())
+    }
+
+    @Test fun theRemovalComesOnlyAfterTheVerification() = runBlocking {
+        val device = FakeDevice()
+        flow(device = device).run(plan)
+        assertTrue(calls.indexOf("verify DMXTools-1.2.0-android-arm64.apk") < calls.indexOf("remove dmx"))
+    }
+
+    @Test fun theExactTagShownIsTheOneResolvedEvenWhenANewerReleaseExists() = runBlocking {
+        val device = FakeDevice()
+        val resolver = FakeResolver(mapOf(
+            "v1.2.0" to "DMXTools-1.2.0-android-arm64.apk",
+            "v1.4.0" to "DMXTools-1.4.0-android-arm64.apk",   // published after the confirmation
+        ))
+        val outcome = flow(resolver = resolver, device = device).run(plan)
+        assertEquals(SafeReinstall.Outcome.Installed("v1.2.0"), outcome)
+        assertEquals("resolve v1.2.0", calls.first())
+        assertFalse(calls.any { it.contains("1.4.0") })
+    }
+
+    @Test fun aResolverThatAnswersAnotherVersionIsRefusedBeforeAnyDownload() = runBlocking {
+        val device = FakeDevice()
+        val wrong = SafeReinstall.Resolver { SafeReinstall.Target("v1.4.0", "DMXTools-1.4.0-android-arm64.apk", 1_000) }
+        assertKept(flow(resolver = wrong, device = device).run(plan), device, SafeReinstall.Why.REFUSED)
+        assertFalse(calls.any { it.startsWith("download") })
+    }
+
+    // ── every refusal before the removal: zero removal requests ─────────────────
+
+    @Test fun missingVersionRemovesNothing() = runBlocking {
+        val device = FakeDevice()
+        val outcome = flow(resolver = FakeResolver(emptyMap()), device = device).run(plan)
+        assertKept(outcome, device, SafeReinstall.Why.REFUSED)
+        assertTrue((outcome as SafeReinstall.Outcome.Kept).reason.contains("isn't one of the releases"))
+    }
+
+    @Test fun releaseWithoutAnAndroidBuildRemovesNothing() = runBlocking {
+        val device = FakeDevice()
+        assertKept(flow(resolver = FakeResolver(mapOf("v1.2.0" to null)), device = device).run(plan), device, SafeReinstall.Why.REFUSED)
+    }
+
+    @Test fun lowSpaceRemovesNothing() = runBlocking {
+        val device = FakeDevice()
+        val outcome = flow(downloader = FakeDownloader(freeBytes = 10), device = device).run(plan)
+        assertKept(outcome, device, SafeReinstall.Why.REFUSED)
+        assertFalse(calls.any { it.startsWith("verify") })
+    }
+
+    @Test fun verificationRefusalRemovesNothingAndDeletesTheDownload() = runBlocking {
+        val device = FakeDevice()
+        val verifier = FakeVerifier(refuse = "checksum mismatch for DMXTools-1.2.0-android-arm64.apk")
+        val outcome = flow(verifier = verifier, device = device).run(plan)
+        assertKept(outcome, device, SafeReinstall.Why.REFUSED)
+        assertEquals(1, device.discarded.size)
+        assertTrue((outcome as SafeReinstall.Outcome.Kept).reason.startsWith("checksum mismatch"))
+    }
+
+    @Test fun cancelDuringTheDownloadRemovesNothing() = runBlocking {
+        val device = FakeDevice()
+        assertKept(flow(downloader = FakeDownloader(cancelMidway = true), device = device).run(plan), device, SafeReinstall.Why.CANCELLED)
+    }
+
+    @Test fun cancelTappedWhileItWasPreparingRemovesNothing() = runBlocking {
+        val device = FakeDevice()
+        val downloader = FakeDownloader(onDownloaded = { device.cancelRequested = true })
+        assertKept(flow(downloader = downloader, device = device).run(plan), device, SafeReinstall.Why.CANCELLED)
+    }
+
+    @Test fun showLockSwitchedOnWhileItPreparedRemovesNothing() = runBlocking {
+        val device = FakeDevice()
+        val downloader = FakeDownloader(onDownloaded = { device.showLock = true })
+        val outcome = flow(downloader = downloader, device = device).run(plan)
+        assertKept(outcome, device, SafeReinstall.Why.CANCELLED)
+        assertEquals(listOf(SafeReinstall.Step.PREPARE, SafeReinstall.Step.VERIFY, SafeReinstall.Step.CONFIRM), steps)
+    }
+
+    @Test fun developmentBuildsSwitchedMeanwhileRemovesNothing() = runBlocking {
+        val device = FakeDevice()
+        val downloader = FakeDownloader(onDownloaded = { device.devChannel = true })
+        val outcome = flow(downloader = downloader, device = device).run(plan)
+        assertKept(outcome, device, SafeReinstall.Why.CHANGED)
+        assertTrue((outcome as SafeReinstall.Outcome.Kept).reason.contains("Development builds"))
+    }
+
+    @Test fun installedVersionChangedMeanwhileRemovesNothing() = runBlocking {
+        val device = FakeDevice()
+        val downloader = FakeDownloader(onDownloaded = { device.installed = "1.3.0-dev.3" })
+        val outcome = flow(downloader = downloader, device = device).run(plan)
+        assertTrue(outcome is SafeReinstall.Outcome.Kept)
+        assertEquals(SafeReinstall.Why.CHANGED, (outcome as SafeReinstall.Outcome.Kept).why)
+        assertEquals(0, device.removals)
+        assertEquals(0, device.installs)
+        assertEquals("1.3.0-dev.3", device.installed)
+    }
+
+    @Test fun installPermissionWithdrawnMeanwhileRemovesNothing() = runBlocking {
+        val device = FakeDevice()
+        val downloader = FakeDownloader(onDownloaded = { device.canInstall = false })
+        assertKept(flow(downloader = downloader, device = device).run(plan), device, SafeReinstall.Why.CHANGED)
+    }
+
+    @Test fun changedSinceIsNullOnlyWhenEverythingMatches() {
+        val same = SafeReinstall.Snapshot("v1.3.0-dev.2", canInstall = true, showLock = false, devChannel = false)
+        assertEquals(null, SafeReinstall.changedSince(plan, same))
+        assertEquals(SafeReinstall.Why.CANCELLED, SafeReinstall.changedSince(plan, same.copy(showLock = true))?.first)
+        assertEquals(SafeReinstall.Why.CHANGED, SafeReinstall.changedSince(plan, same.copy(installedVersion = null))?.first)
+        assertEquals(SafeReinstall.Why.CHANGED, SafeReinstall.changedSince(plan, same.copy(installedVersion = "1.3.0"))?.first)
+    }
+
+    // ── after the removal ────────────────────────────────────────────────────
+
+    @Test fun cancelledUninstallStartsNoInstall() = runBlocking {
+        val device = FakeDevice(uninstallConfirmed = false)
+        val outcome = flow(device = device).run(plan)
+        assertTrue(outcome is SafeReinstall.Outcome.Kept)
+        assertEquals(SafeReinstall.Why.NOT_REMOVED, (outcome as SafeReinstall.Outcome.Kept).why)
+        assertEquals(1, device.removals)
+        assertEquals(0, device.installs)
+        assertEquals("1.3.0-dev.2", device.installed)
+        assertEquals(emptyList<File>(), stagedFiles())
+    }
+
+    @Test fun failedInstallAfterRemovalKeepsTheVerifiedBuildForALabelledRetry() = runBlocking {
+        val device = FakeDevice(installResults = ArrayDeque(listOf(InstallResult.NOT_INSTALLED)))
+        val outcome = flow(device = device).run(plan)
+        assertTrue("expected NotInstalled, got $outcome", outcome is SafeReinstall.Outcome.NotInstalled)
+        outcome as SafeReinstall.Outcome.NotInstalled
+        assertEquals(null, device.installed)                  // the app is not installed now
+        assertEquals("v1.2.0", outcome.staged.tag)            // the retry names the exact version
+        assertTrue(outcome.staged.file.isFile)                // the verified bytes are kept
+        assertTrue(outcome.staged.sha256 != null)
+        assertEquals("the install didn't finish", outcome.reason)
+        assertEquals(1, device.removals)
+
+        // The retry installs the kept build without another download or removal.
+        calls.clear()
+        val again = flow(device = device).retry(plan, outcome.staged)
+        assertEquals(SafeReinstall.Outcome.Installed("v1.2.0"), again)
+        assertEquals(listOf("install v1.2.0"), calls)
+        assertEquals(1, device.removals)
+        assertFalse(outcome.staged.file.exists())
+    }
+
+    @Test fun cancelledInstallDialogAfterRemovalIsAlsoRetryable() = runBlocking {
+        val device = FakeDevice(installResults = ArrayDeque(listOf(InstallResult.CANCELLED)))
+        val outcome = flow(device = device).run(plan) as SafeReinstall.Outcome.NotInstalled
+        assertEquals("the install was cancelled", outcome.reason)
+        assertTrue(outcome.staged.file.isFile)
+    }
+
+    @Test fun showLockOnAfterTheRemovalHoldsTheInstallButKeepsTheBuild() = runBlocking {
+        val device = FakeDevice()
+        val wrapped = object : SafeReinstall.Device by device {
+            override suspend fun awaitRemoval(appId: String): Boolean = device.awaitRemoval(appId).also { device.showLock = true }
+        }
+        val outcome = flow(device = wrapped).run(plan)
+        assertTrue(outcome is SafeReinstall.Outcome.NotInstalled)
+        assertEquals("show lock is on", (outcome as SafeReinstall.Outcome.NotInstalled).reason)
+        assertEquals(0, device.installs)
+        assertTrue(outcome.staged.file.isFile)
+    }
+
+    @Test fun retryDropsTheKeptBuildWhenTheAppWasInstalledAnotherWay() = runBlocking {
+        val device = FakeDevice(installResults = ArrayDeque(listOf(InstallResult.NOT_INSTALLED)))
+        val outcome = flow(device = device).run(plan) as SafeReinstall.Outcome.NotInstalled
+        device.installed = "1.4.0"
+        val again = flow(device = device).retry(plan, outcome.staged)
+        assertTrue(again is SafeReinstall.Outcome.Kept)
+        assertEquals(1, device.installs)
+        assertFalse(outcome.staged.file.exists())
+    }
+
+    @Test fun allThreeRoutesRunTheSameOrder() = runBlocking {
+        for ((tag, lenient) in listOf("v1.2.0" to false, "v1.1.0" to false, "v1.0.0" to true)) {
+            calls.clear(); steps.clear()
+            val device = FakeDevice()
+            val resolver = FakeResolver(mapOf(tag to "DMXTools-${VersionCompare.norm(tag)}-android-arm64.apk"))
+            val outcome = flow(resolver = resolver, device = device).run(plan.copy(tag = tag, lenient = lenient))
+            assertEquals(SafeReinstall.Outcome.Installed(tag), outcome)
+            assertEquals(SafeReinstall.Step.values().toList(), steps)
+            assertEquals(1, device.removals)
+            assertEquals(1, device.installs)
+        }
+    }
+}

@@ -371,6 +371,183 @@ class LauncherRepository(private val context: Context) {
         }
     }
 
+    // ── an older version: the replacement is ready before anything is removed ──
+
+    /** Where a downgrade's verified build waits: the launcher's private storage, apart from the download cache. */
+    private val stagedDir: File get() = File(context.noBackupFilesDir, "staged")
+
+    /**
+     * Back to release, Roll back or an older pick from Install version — see [SafeReinstall]: the exact [plan] tag is
+     * downloaded and verified before Android is asked to remove the installed app. The app's install slot is held from
+     * the first download to the end, so no row, batch or automatic update touches the app meanwhile. Download Cancel
+     * works while the build is being prepared. [onRemovalRequested] hears the moment Android is asked to remove it.
+     * Null when the app is already downloading or installing (nothing started).
+     */
+    suspend fun reinstallOlder(
+        app: CatalogApp,
+        plan: SafeReinstall.Plan,
+        onProgress: (InstallProgress) -> Unit,
+        onRemovalRequested: () -> Unit,
+    ): SafeReinstall.Outcome? = reserved(app) {
+        log.log("reinstall ${app.id}: ${plan.from} → ${plan.tag} — preparing it before anything is removed")
+        reported(app, plan, onProgress, safeReinstall(app, onProgress, onRemovalRequested).run(plan))
+    }
+
+    /** Another try at installing a build [reinstallOlder] kept after the app was removed. Null when already running. */
+    suspend fun retryReinstall(
+        app: CatalogApp,
+        plan: SafeReinstall.Plan,
+        staged: StagedBuild,
+        onProgress: (InstallProgress) -> Unit,
+    ): SafeReinstall.Outcome? = reserved(app) {
+        log.log("reinstall ${app.id}: trying ${staged.tag} again (the app is not installed)")
+        reported(app, plan, onProgress, safeReinstall(app, onProgress) {}.retry(plan, staged))
+    }
+
+    /** Deletes a kept build (the retry was dismissed, or the app was installed some other way). */
+    fun discardStaged(staged: StagedBuild) {
+        if (staged.file.delete()) log.debug("reinstall", "${staged.appId}: kept build ${staged.file.name} deleted")
+    }
+
+    /** Deletes kept builds older than [olderThanMs] (a retry offered before the launcher last closed). */
+    fun sweepStaged(olderThanMs: Long) {
+        val cutoff = System.currentTimeMillis() - olderThanMs
+        stagedDir.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { runCatching { it.delete() } }
+    }
+
+    /** Runs [block] holding [app]'s one-install-at-a-time slot; null when another install of it holds the slot. */
+    private suspend fun reserved(app: CatalogApp, block: suspend () -> SafeReinstall.Outcome): SafeReinstall.Outcome? =
+        withContext(Dispatchers.IO) {
+            if (!ActiveInstalls.running.add(app.id)) {
+                log.log("reinstall ${app.id}: already downloading or installing — not started again")
+                return@withContext null
+            }
+            lastFailure.remove(app.id)
+            try { block() } finally {
+                ActiveInstalls.running.remove(app.id)
+                cancelRequests.remove(app.id)
+            }
+        }
+
+    /** Logs [outcome], records a refusal in the history, and leaves the row showing how it ended. */
+    private fun reported(
+        app: CatalogApp,
+        plan: SafeReinstall.Plan,
+        onProgress: (InstallProgress) -> Unit,
+        outcome: SafeReinstall.Outcome,
+    ): SafeReinstall.Outcome {
+        when (outcome) {
+            is SafeReinstall.Outcome.Installed -> log.log("reinstall ${app.id}: ${outcome.tag} installed")
+            is SafeReinstall.Outcome.Kept -> {
+                log.log("reinstall ${app.id}: stopped before anything was removed (${outcome.why.name.lowercase()}): ${outcome.reason}")
+                if (outcome.why == SafeReinstall.Why.REFUSED) {
+                    addHistory(app.id, app.name, "failed", null, plan.tag, outcome.reason)
+                    onProgress(InstallProgress(app.id, InstallProgress.Phase.FAILED, message = outcome.reason))
+                } else {
+                    onProgress(InstallProgress(app.id, InstallProgress.Phase.CANCELLED))
+                }
+            }
+            is SafeReinstall.Outcome.NotInstalled -> {
+                log.log("reinstall ${app.id}: removed, but ${outcome.staged.tag} did not install (${outcome.reason}); the checked build is kept for another try")
+                onProgress(InstallProgress(
+                    app.id, InstallProgress.Phase.FAILED,
+                    message = "Not installed — ${VersionCompare.display(outcome.staged.tag)} is ready to install again",
+                ))
+            }
+        }
+        return outcome
+    }
+
+    /** The real steps behind [SafeReinstall] for [app]. */
+    private fun safeReinstall(
+        app: CatalogApp,
+        onProgress: (InstallProgress) -> Unit,
+        onRemovalRequested: () -> Unit,
+    ): SafeReinstall {
+        val noStop: () -> Boolean = { false }
+        @Suppress("UNCHECKED_CAST")
+        fun sourceOf(target: SafeReinstall.Target) = target.source as Pair<GitHubClient, ReleaseInfo>
+        return SafeReinstall(
+            resolver = { plan ->
+                if (cancelled(app, noStop)) throw DownloadCancelledException()
+                val client = client() ?: throw IllegalStateException(NO_FEED)
+                // The exact version the confirmation showed, never "the latest by now".
+                val release = releaseForTag(client, app, plan.tag)
+                val asset = androidAssetOf(app, release)
+                SafeReinstall.Target(release.tagName, asset.name, asset.size, client to release)
+            },
+            downloader = { _, target ->
+                val (client, release) = sourceOf(target)
+                val asset = release.assets.first { it.name == target.assetName }
+                stagedDir.mkdirs()
+                checkSpace(stagedDir, asset)
+                if (cancelled(app, noStop)) throw DownloadCancelledException()
+                // A new private file each time: never the shared cache file an ordinary install may be writing.
+                val file = File(stagedDir, "${app.id}-${PathSafe.component(release.tagName)}-${java.util.UUID.randomUUID()}.apk")
+                onProgress(InstallProgress(app.id, InstallProgress.Phase.DOWNLOADING, 0.0))
+                try {
+                    downloadChecked(client, app, asset, file, onProgress, noStop)
+                } catch (e: Exception) {
+                    file.delete()
+                    throw e
+                }
+                StagedBuild(app.id, release.tagName, asset.name, file)
+            },
+            verifier = { plan, target, staged ->
+                val (client, release) = sourceOf(target)
+                onProgress(InstallProgress(app.id, InstallProgress.Phase.VERIFYING, 1.0))
+                verify(client, app, release, staged.assetName, staged.file, plan.lenient)
+                val pkg = checkPackage(app, staged.file, strict = true)
+                staged.copy(sha256 = Sha256Sums.sha256Hex(staged.file), packageName = pkg)
+            },
+            device = object : SafeReinstall.Device {
+                override fun snapshot(appId: String) = SafeReinstall.Snapshot(
+                    installedVersion = installedVersionFor(appId),
+                    canInstall = canRequestInstalls(),
+                    showLock = settings.showLock,
+                    devChannel = settings.devChannel,
+                    cancelRequested = appId in cancelRequests,
+                )
+
+                override fun requestRemoval(plan: SafeReinstall.Plan) {
+                    onProgress(InstallProgress(app.id, InstallProgress.Phase.INSTALLING, 1.0))
+                    onRemovalRequested()
+                    remove(plan.appId)
+                }
+
+                override suspend fun awaitRemoval(appId: String): Boolean {
+                    for (i in 0 until 240) {          // up to 2 minutes for the system uninstall dialog
+                        delay(500)
+                        if (!isInstalled(appId)) return true
+                    }
+                    return !isInstalled(appId)
+                }
+
+                override suspend fun install(plan: SafeReinstall.Plan, staged: StagedBuild): InstallResult {
+                    // The bytes Android gets are the bytes that were verified.
+                    val sha = staged.sha256 ?: throw IllegalStateException("the kept download was never checked")
+                    if (!staged.file.isFile || !Sha256Sums.hexEquals(Sha256Sums.sha256Hex(staged.file), sha)) {
+                        throw IllegalStateException("the kept download changed after it was checked")
+                    }
+                    onProgress(InstallProgress(app.id, InstallProgress.Phase.INSTALLING, 1.0))
+                    return try {
+                        commitSession(
+                            app, staged.tag, staged.assetName, staged.file,
+                            staged.packageName ?: PackageIds.packageId(app.id), plan.from, unattended = false, onProgress,
+                        )
+                    } catch (e: ShowLockedException) {
+                        throw IllegalStateException("show lock is on")
+                    }
+                }
+
+                override fun discard(staged: StagedBuild) = discardStaged(staged)
+            },
+            isCancellation = { it is DownloadCancelledException || it is ShowLockedException },
+            describe = { UserMessage.of(it) },
+            onStep = { step -> log.debug("reinstall", "${app.id}: ${step.name.lowercase()}") },
+        )
+    }
+
     /**
      * The release a setup file's held [tag] names, by version equality (so "1.2.0" finds "v1.2.0"); a development
      * build only with Development builds on. Pages past the first [GitHubClient.PAGE_SIZE] releases (up to
@@ -414,97 +591,24 @@ class LauncherRepository(private val context: Context) {
             if (cancelled(app, stop)) throw DownloadCancelledException()
             val release = if (tag != null) releaseForTag(client, app, tag) else pickRelease(client, app)
             releaseTag = release.tagName
-            val assetName = AndroidAsset.resolve(app, release.tagName, release.assets.map { it.name })
-                ?: throw IllegalStateException(
-                    "release ${release.tagName} has no Android build (looked for " +
-                        AndroidAsset.candidates(app, release.tagName).joinToString(", ") + ")"
-                )
-            val asset = release.assets.first { it.name == assetName }
+            val asset = androidAssetOf(app, release)
+            val assetName = asset.name
 
             // Refuse up front rather than failing mid-install on a full device (usableSpace is 0 when unknown).
-            val free = cache.usableSpace.takeIf { it > 0 } ?: -1L
-            DiskSpace.shortfall(DiskSpace.required(asset.size, assetName), free)?.let { throw IllegalStateException(it) }
+            checkSpace(cache, asset)
 
             if (cancelled(app, stop)) throw DownloadCancelledException()
             onProgress(InstallProgress(app.id, InstallProgress.Phase.DOWNLOADING, 0.0))
             apk = File(cache, assetName)
-            client.downloadAsset(
-                app.owner, app.repo, asset.id, apk,
-                progress = { f -> onProgress(InstallProgress(app.id, InstallProgress.Phase.DOWNLOADING, f)) },
-                shouldCancel = { cancelled(app, stop) },
-            )
-            cancelRequests.remove(app.id)   // past the download: a late Cancel no longer applies
-
-            if (asset.size > 0 && apk.length() != asset.size) {
-                throw IllegalStateException(
-                    "download is ${apk.length()} bytes but the release lists ${asset.size}"
-                )
-            }
+            downloadChecked(client, app, asset, apk, onProgress, stop)
 
             onProgress(InstallProgress(app.id, InstallProgress.Phase.VERIFYING, 1.0))
             verify(client, app, release, asset.name, apk, lenient)
 
             onProgress(InstallProgress(app.id, InstallProgress.Phase.INSTALLING, 1.0))
             val expectedPackage = PackageIds.packageId(app.id)
-            val declared = ApkVerifier.packageNameOf(context, apk)
-            if (expectedPackage != null && declared != null && declared != expectedPackage) {
-                throw IllegalStateException(
-                    "the APK declares $declared, but the catalog expects $expectedPackage"
-                )
-            }
-            // ONE PackageInstaller session at a time (downloads + hashing above still run in parallel): two
-            // overlapping sessions made Android's package verifier reject one of them with
-            // INSTALL_FAILED_VERIFICATION_FAILURE ("Install not allowed for file:///data/app/vmdl….tmp") when
-            // several tiles were tapped in a row — each succeeded on a retry. So: serialise, and retry that
-            // one error once after a pause.
-            // Show lock is checked INSIDE the session lock (and again before the retry): an install queued behind
-            // another's confirm dialog must not go ahead if the lock was switched on while it waited.
-            val outcome = sessionMutex.withLock {
-                if (settings.showLock) throw ShowLockedException()
-                log.debug("install", "${app.id} ${release.tagName}: handing ${apk.name} (${apk.length()} bytes, package ${expectedPackage ?: declared}) to the system installer${if (unattended) " (automatic update)" else ""}")
-                var result = installer.install(apk, expectedPackage ?: declared, app.id, unattended)
-                log.debug("install", "${app.id} ${release.tagName}: the system installer answered ${result.javaClass.simpleName}")
-                if (result is ApkInstaller.Outcome.Failed && result.detail.contains("VERIFICATION_FAILURE")) {
-                    log.log("install ${app.id} ${release.tagName}: verifier busy — retrying once")
-                    delay(2_500)
-                    if (settings.showLock) throw ShowLockedException()
-                    result = installer.install(apk, expectedPackage ?: declared, app.id, unattended)
-                }
-                result
-            }
-            when (outcome) {
-                is ApkInstaller.Outcome.Succeeded -> {
-                    settings.setInstalledTag(app.id, release.tagName)
-                    settings.setPreviousVersion(
-                        app.id, PreviousVersion.after(before, VersionCompare.norm(release.tagName), settings.previousVersion(app.id)),
-                    )
-                    log.log("install ${app.id} ${release.tagName}: $assetName verified + installed")
-                    addHistory(app.id, app.name, ActivityHistory.actionFor(before, release.tagName), before, release.tagName)
-                    onProgress(InstallProgress(app.id, InstallProgress.Phase.DONE, 1.0))
-                    InstallResult.INSTALLED
-                }
-                is ApkInstaller.Outcome.NeedsUser -> {
-                    // Automatic update: Android would have asked. Nothing was shown; the row keeps its Update button.
-                    log.log("install ${app.id} ${release.tagName}: automatic update needs your OK — left for later")
-                    onProgress(InstallProgress(app.id, InstallProgress.Phase.CANCELLED))
-                    InstallResult.NEEDS_USER
-                }
-                is ApkInstaller.Outcome.Cancelled -> {
-                    // The system's install dialog was cancelled: recorded as cancelled, never as a failure.
-                    log.log("install ${app.id} ${release.tagName}: the install dialog was cancelled")
-                    addHistory(app.id, app.name, "cancelled", null, release.tagName)
-                    onProgress(InstallProgress(app.id, InstallProgress.Phase.CANCELLED))
-                    InstallResult.CANCELLED
-                }
-                is ApkInstaller.Outcome.Failed -> {
-                    log.log("install ${app.id} ${release.tagName}: ${outcome.detail}")
-                    addHistory(app.id, app.name, "failed", null, release.tagName, outcome.message)
-                    onProgress(
-                        InstallProgress(app.id, InstallProgress.Phase.FAILED, message = outcome.message)
-                    )
-                    InstallResult.NOT_INSTALLED
-                }
-            }
+            val declared = checkPackage(app, apk, strict = false)
+            commitSession(app, release.tagName, assetName, apk, expectedPackage ?: declared, before, unattended, onProgress)
         } catch (e: ShowLockedException) {
             apk?.delete()
             log.log("install ${app.id}: not installed — show lock is on")
@@ -527,6 +631,124 @@ class LauncherRepository(private val context: Context) {
             InstallResult.NOT_INSTALLED
         } finally {
             apk?.delete()
+        }
+    }
+
+    /** [release]'s Android build for [app]; throws when it has none. */
+    private fun androidAssetOf(app: CatalogApp, release: ReleaseInfo): com.jamesbreedon.jbtheatretools.net.ReleaseAsset {
+        val assetName = AndroidAsset.resolve(app, release.tagName, release.assets.map { it.name })
+            ?: throw IllegalStateException(
+                "release ${release.tagName} has no Android build (looked for " +
+                    AndroidAsset.candidates(app, release.tagName).joinToString(", ") + ")"
+            )
+        return release.assets.first { it.name == assetName }
+    }
+
+    /** Refuses when [dir] hasn't room for [asset] (usableSpace is 0 when unknown: then it goes ahead). */
+    private fun checkSpace(dir: File, asset: com.jamesbreedon.jbtheatretools.net.ReleaseAsset) {
+        val free = dir.usableSpace.takeIf { it > 0 } ?: -1L
+        DiskSpace.shortfall(DiskSpace.required(asset.size, asset.name), free)?.let { throw IllegalStateException(it) }
+    }
+
+    /** Downloads [asset] to [dest] (Cancel, Stop and show lock stop it) and checks the size the release lists. */
+    private fun downloadChecked(
+        client: GitHubClient,
+        app: CatalogApp,
+        asset: com.jamesbreedon.jbtheatretools.net.ReleaseAsset,
+        dest: File,
+        onProgress: (InstallProgress) -> Unit,
+        stop: () -> Boolean,
+    ) {
+        client.downloadAsset(
+            app.owner, app.repo, asset.id, dest,
+            progress = { f -> onProgress(InstallProgress(app.id, InstallProgress.Phase.DOWNLOADING, f)) },
+            shouldCancel = { cancelled(app, stop) },
+        )
+        cancelRequests.remove(app.id)   // past the download: a late Cancel no longer applies
+        if (asset.size > 0 && dest.length() != asset.size) {
+            throw IllegalStateException("download is ${dest.length()} bytes but the release lists ${asset.size}")
+        }
+    }
+
+    /**
+     * The package [apk] declares, refused when it isn't the catalog's. [strict] (a build that's about to replace a
+     * removed app) also refuses an archive whose package can't be read.
+     */
+    private fun checkPackage(app: CatalogApp, apk: File, strict: Boolean): String? {
+        val expectedPackage = PackageIds.packageId(app.id)
+        val declared = ApkVerifier.packageNameOf(context, apk)
+        if (expectedPackage != null && declared != null && declared != expectedPackage) {
+            throw IllegalStateException("the APK declares $declared, but the catalog expects $expectedPackage")
+        }
+        if (strict && (declared == null || expectedPackage == null)) {
+            throw IllegalStateException("the APK's package couldn't be read, so it can't be checked against the catalog")
+        }
+        return declared
+    }
+
+    /**
+     * Hands a verified [apk] to Android and records what happened. Throws [ShowLockedException] when show lock is on.
+     */
+    private suspend fun commitSession(
+        app: CatalogApp,
+        tag: String,
+        assetName: String,
+        apk: File,
+        pkg: String?,
+        before: String?,
+        unattended: Boolean,
+        onProgress: (InstallProgress) -> Unit,
+    ): InstallResult {
+        // ONE PackageInstaller session at a time (downloads + hashing above still run in parallel): two
+        // overlapping sessions made Android's package verifier reject one of them with
+        // INSTALL_FAILED_VERIFICATION_FAILURE ("Install not allowed for file:///data/app/vmdl….tmp") when
+        // several tiles were tapped in a row — each succeeded on a retry. So: serialise, and retry that
+        // one error once after a pause.
+        // Show lock is checked INSIDE the session lock (and again before the retry): an install queued behind
+        // another's confirm dialog must not go ahead if the lock was switched on while it waited.
+        val outcome = sessionMutex.withLock {
+            if (settings.showLock) throw ShowLockedException()
+            log.debug("install", "${app.id} $tag: handing ${apk.name} (${apk.length()} bytes, package $pkg) to the system installer${if (unattended) " (automatic update)" else ""}")
+            var result = installer.install(apk, pkg, app.id, unattended)
+            log.debug("install", "${app.id} $tag: the system installer answered ${result.javaClass.simpleName}")
+            if (result is ApkInstaller.Outcome.Failed && result.detail.contains("VERIFICATION_FAILURE")) {
+                log.log("install ${app.id} $tag: verifier busy — retrying once")
+                delay(2_500)
+                if (settings.showLock) throw ShowLockedException()
+                result = installer.install(apk, pkg, app.id, unattended)
+            }
+            result
+        }
+        return when (outcome) {
+            is ApkInstaller.Outcome.Succeeded -> {
+                settings.setInstalledTag(app.id, tag)
+                settings.setPreviousVersion(
+                    app.id, PreviousVersion.after(before, VersionCompare.norm(tag), settings.previousVersion(app.id)),
+                )
+                log.log("install ${app.id} $tag: $assetName verified + installed")
+                addHistory(app.id, app.name, ActivityHistory.actionFor(before, tag), before, tag)
+                onProgress(InstallProgress(app.id, InstallProgress.Phase.DONE, 1.0))
+                InstallResult.INSTALLED
+            }
+            is ApkInstaller.Outcome.NeedsUser -> {
+                // Automatic update: Android would have asked. Nothing was shown; the row keeps its Update button.
+                log.log("install ${app.id} $tag: automatic update needs your OK — left for later")
+                onProgress(InstallProgress(app.id, InstallProgress.Phase.CANCELLED))
+                InstallResult.NEEDS_USER
+            }
+            is ApkInstaller.Outcome.Cancelled -> {
+                // The system's install dialog was cancelled: recorded as cancelled, never as a failure.
+                log.log("install ${app.id} $tag: the install dialog was cancelled")
+                addHistory(app.id, app.name, "cancelled", null, tag)
+                onProgress(InstallProgress(app.id, InstallProgress.Phase.CANCELLED))
+                InstallResult.CANCELLED
+            }
+            is ApkInstaller.Outcome.Failed -> {
+                log.log("install ${app.id} $tag: ${outcome.detail}")
+                addHistory(app.id, app.name, "failed", null, tag, outcome.message)
+                onProgress(InstallProgress(app.id, InstallProgress.Phase.FAILED, message = outcome.message))
+                InstallResult.NOT_INSTALLED
+            }
         }
     }
 
