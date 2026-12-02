@@ -27,9 +27,10 @@ public sealed class ReleaseInfo
 
 public enum GitHubErrorKind { NoRelease, NotAccessible, Unauthorized, Http, AssetNotFound, Bad }
 
-/// <summary>Builds clients for the active auth mode ("token" = GitHub PAT, "server" = download-server
-/// relay with the suite passphrase). Windows Credential Manager reads are silent, so unlike macOS
-/// there is no prompt to defer.</summary>
+/// <summary>Builds clients for the active auth mode ("token" = GitHub PAT, "server" = the download server, with the
+/// suite passphrase when one is saved). Without a passphrase the download server serves full releases only; the
+/// passphrase adds development builds. Windows Credential Manager reads are silent, so unlike macOS there is no prompt
+/// to defer.</summary>
 public static class AuthClient
 {
     /// <summary>The relay base URL: the user-invisible settings.json override wins, else the
@@ -38,20 +39,32 @@ public static class AuthClient
         // The invisible ServerUrl override is clamped to https on a jamesbreedon.com host (audit F2).
         => RelayUrl.Resolve(settings.ServerUrl, catalogServer);
 
-    /// <summary>True when the active mode's credentials are all present (no secrets returned).</summary>
-    public static bool HasCredentials(AppSettings settings, string? catalogServer) =>
-        settings.AuthMode == "server"
-            ? ResolveServerUrl(settings, catalogServer) != null && TokenStore.LoadServerPass() != null
-            : TokenStore.Load() != null;
+    /// <summary>How downloads go right now (reads whether a secret is saved; never returns one).</summary>
+    public static DownloadAccessKind Access(AppSettings settings, string? catalogServer)
+    {
+        bool server = DownloadAccess.IsServer(settings.AuthMode);
+        return DownloadAccess.Resolve(settings.AuthMode,
+            hasServerUrl: server && ResolveServerUrl(settings, catalogServer) != null,
+            hasPassphrase: server && TokenStore.LoadServerPass() != null,
+            hasToken: !server && TokenStore.Load() != null);
+    }
 
-    /// <summary>Client for the active mode, or null when its credentials are missing.</summary>
+    /// <summary>True when the launcher can check and download: always in download-server mode (full releases need no
+    /// passphrase), and with a saved token in token mode.</summary>
+    public static bool CanDownload(AppSettings settings, string? catalogServer) =>
+        DownloadAccess.CanDownload(Access(settings, catalogServer));
+
+    /// <summary>A passphrase is saved for the download server (never returns it).</summary>
+    public static bool HasServerPassphrase() => TokenStore.LoadServerPass() != null;
+
+    /// <summary>Client for the active mode, or null when it can't download (token mode without a token). In download-server
+    /// mode with no passphrase saved this is a client that sends no credential: full releases only.</summary>
     public static GitHubClient? Active(AppSettings settings, string? catalogServer)
     {
-        if (settings.AuthMode == "server")
+        if (DownloadAccess.IsServer(settings.AuthMode))
         {
             var url = ResolveServerUrl(settings, catalogServer);
-            var pass = TokenStore.LoadServerPass();
-            return url == null || pass == null ? null : new GitHubClient(url, pass);
+            return url == null ? null : new GitHubClient(url, TokenStore.LoadServerPass());
         }
         var token = TokenStore.Load();
         return token == null ? null : new GitHubClient(token);
@@ -61,7 +74,7 @@ public static class AuthClient
     /// of credentials: uses the relay when fully configured, else direct GitHub (token optional).</summary>
     public static GitHubClient SelfUpdate(AppSettings settings, string? catalogServer)
     {
-        if (settings.AuthMode == "server")
+        if (DownloadAccess.IsServer(settings.AuthMode))
         {
             var url = ResolveServerUrl(settings, catalogServer);
             var pass = TokenStore.LoadServerPass();
@@ -103,6 +116,8 @@ public sealed class GitHubClient : IDisposable
     private readonly HttpClient _http;
     /// <summary>Words for the log: how this client reaches GitHub. Never a credential.</summary>
     private readonly string _mode;
+    /// <summary>Requests go to the download server (not straight to GitHub).</summary>
+    private readonly bool _viaServer;
 
     /// <summary>Direct GitHub access. `token` may be null for unauthenticated calls against public
     /// repos (self-update check).</summary>
@@ -121,22 +136,39 @@ public sealed class GitHubClient : IDisposable
     /// <summary>Download-server (relay) access: same API paths, sent to the relay with HTTP Basic
     /// auth (fixed username "suite" + the suite passphrase). The relay injects its own GitHub token
     /// server-side and passes responses through — including the 302 to S3, which we follow without
-    /// credentials exactly as in direct mode.</summary>
-    public GitHubClient(string serverBase, string passphrase)
+    /// credentials exactly as in direct mode. A null or empty <paramref name="passphrase"/> sends no
+    /// Authorization header at all: the download server then serves full releases only.</summary>
+    public GitHubClient(string serverBase, string? passphrase)
     {
         _apiBase = serverBase.Trim().TrimEnd('/');
-        // Normalise before auth so entry is case- and spacing-insensitive; the relay recognises the same
-        // normalised phrases. (An empty result — e.g. all-punctuation — just won't match.)
-        var pass = Passphrase.Normalize(passphrase);
-        _authValue = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes($"suite:{pass}"));
-        _mode = "through the download server (passphrase)";
-        Log.RegisterSecret(passphrase);
-        Log.RegisterSecret(pass);
+        _viaServer = true;
+        if (string.IsNullOrEmpty(passphrase))
+        {
+            _authValue = null;
+            _mode = "through the download server (no passphrase: full releases only)";
+        }
+        else
+        {
+            // Normalise before auth so entry is case- and spacing-insensitive; the relay recognises the same
+            // normalised phrases. (An empty result — e.g. all-punctuation — just won't match.)
+            var pass = Passphrase.Normalize(passphrase);
+            _authValue = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes($"suite:{pass}"));
+            _mode = "through the download server (passphrase)";
+            Log.RegisterSecret(passphrase);
+            Log.RegisterSecret(pass);
+        }
         _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         {
             Timeout = TimeSpan.FromMinutes(10)
         };
     }
+
+    /// <summary>This client sends a credential (a token or the suite passphrase).</summary>
+    public bool SendsCredential => _authValue != null;
+
+    /// <summary>A 401 from the download server to a request that carried no credential: it needs the passphrase for
+    /// that (an older server, or a development build).</summary>
+    private bool PassphraseNeeded => DownloadAccess.IsPassphraseNeeded(_viaServer, SendsCredential);
 
     /// <summary>One request/response with a verbose log line: where it went, what came back and how long it took, or why it failed.</summary>
     private async Task<HttpResponseMessage> SendTracedAsync(HttpRequestMessage req, string what,
@@ -202,6 +234,8 @@ public sealed class GitHubClient : IDisposable
         using var resp = await SendTracedAsync(req, $"latest release of {owner}/{repo}").ConfigureAwait(false);
         if (resp.StatusCode == HttpStatusCode.NotFound)
             throw new GitHubException(GitHubErrorKind.NoRelease, "No published release found.");
+        if (resp.StatusCode == HttpStatusCode.Unauthorized && PassphraseNeeded)
+            throw new GitHubException(GitHubErrorKind.Unauthorized, DownloadAccess.PassphraseNeeded);
         if (!resp.IsSuccessStatusCode)
             throw new GitHubException(GitHubErrorKind.Http, $"GitHub returned HTTP {(int)resp.StatusCode}.");
         var json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
@@ -229,8 +263,11 @@ public sealed class GitHubClient : IDisposable
         using var resp = await SendTracedAsync(req, $"releases of {owner}/{repo} page {page}").ConfigureAwait(false);
         if (resp.StatusCode == HttpStatusCode.Unauthorized)
         {
-            Log.Debug("github", $"{owner}/{repo}: 401, the credential was refused ({_mode})");
-            throw new GitHubException(GitHubErrorKind.Unauthorized, "GitHub token is invalid or expired.");
+            Log.Debug("github", PassphraseNeeded
+                ? $"{owner}/{repo}: 401, the download server wants the passphrase for this ({_mode})"
+                : $"{owner}/{repo}: 401, the credential was refused ({_mode})");
+            throw new GitHubException(GitHubErrorKind.Unauthorized,
+                DownloadAccess.UnauthorizedMessage(_viaServer, SendsCredential, "GitHub token is invalid or expired."));
         }
         if (resp.StatusCode == HttpStatusCode.NotFound)
         {
@@ -319,6 +356,8 @@ public sealed class GitHubClient : IDisposable
         if (!resp.IsSuccessStatusCode)
         {
             Log.Warn("download", $"{LogFile.HostPath(url)} answered HTTP {(int)resp.StatusCode} instead of the file");
+            if (resp.StatusCode == HttpStatusCode.Unauthorized && PassphraseNeeded)
+                throw new GitHubException(GitHubErrorKind.Unauthorized, DownloadAccess.PassphraseNeeded);
             throw new GitHubException(GitHubErrorKind.Http, $"Download failed: HTTP {(int)resp.StatusCode}.");
         }
 

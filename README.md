@@ -210,9 +210,11 @@ is already in place — or one you chose to keep — isn't asked again. Settings
 
 ## Auth
 
-The catalog repos are **private**, so downloads need authentication. By default the launcher uses
-its **built-in download server**: enter the suite **passphrase** once (ask the suite owner) and
-you're done — **no GitHub token is needed on the machine**. A **GitHub token** mode (paste a
+The apps' source code is private; their builds are not. By default the launcher uses its **built-in
+download server**, which serves every **full release** to anyone, with **no passphrase and no GitHub
+token**. **Development builds** (pre-releases, marked "dev") need the suite **passphrase**: enter it
+once in Settings → Download access (ask the suite owner), then switch on Development builds. Without
+it the launcher works normally and offers full releases only. A **GitHub token** mode (paste a
 fine-grained PAT, Contents: read) remains available in Settings → Download access, and machines
 that already have a token keep using it.
 

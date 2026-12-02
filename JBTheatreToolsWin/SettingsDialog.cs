@@ -64,6 +64,10 @@ public sealed class SettingsDialog : Form
     private readonly HouseButton _viewRelease = new(HouseRole.Primary) { AutoSize = true };
     private readonly Label _checkResult = new();
     private readonly HouseCheckBox _devChannel = new();
+    private readonly Label _devHint = new();   // under the switch: development builds need the passphrase
+    private bool _devRevealed;                 // the hidden gesture showed the switch (this session only)
+    private readonly bool _devOnAtOpen;        // the switch was on when Settings opened
+    private bool _hasPassphrase;               // a download-server passphrase is saved (as last read; never the value)
     // Appearance is a genuine System / Light / Dark switch: the house segmented control, as on the mac.
     private readonly HouseSegmented _appearance = new(new[] { "System", "Light", "Dark" }, large: true) { AccessibleName = "Appearance" };
     private readonly HouseComboBox _closeBehavior = new();
@@ -148,6 +152,7 @@ public sealed class SettingsDialog : Form
     {
         _extras = extras;
         _settings = settings;
+        _devOnAtOpen = settings.DevChannel;
         _selfInfo = selfInfo;
         _currentVersion = currentVersion;
         _downloadServer = downloadServer;
@@ -224,7 +229,7 @@ public sealed class SettingsDialog : Form
         _serverRemove.Click += (_, _) =>
         {
             if (HouseMessage.Show(this,
-                    "Remove the server passphrase? You'll need to enter it again before you can install or update apps.",
+                    "Remove the server passphrase? Full releases still download without it. Development builds need it.",
                     "Remove passphrase", MessageBoxButtons.YesNo, MessageBoxIcon.Question, destructive: true) != DialogResult.Yes) return;
             TokenStore.ClearServerPass();
             UpdateServerState();
@@ -276,7 +281,8 @@ public sealed class SettingsDialog : Form
         };
         _devChannel.Text = "Development builds on this PC (pre-releases marked “dev”)";
         _devChannel.Checked = _settings.DevChannel;
-        _devChannel.CheckedChanged += (_, _) => _settings.DevChannel = _devChannel.Checked;
+        _devChannel.CheckedChanged += (_, _) => { _settings.DevChannel = _devChannel.Checked; UpdateDevChannel(); };
+        _devHint.Text = DownloadAccess.DevBuildsNeedPassphrase;
 
         _check.Text = "Check for Updates";
         _check.Click += async (_, _) =>
@@ -454,9 +460,9 @@ public sealed class SettingsDialog : Form
         SetShown(_viewRelease, false);
         SetShown(_clearCache, _extras != null);
         SetShown(_diag, _extras != null);
-        // Shown only while dev mode is ON (or after the gesture above, this session only): switch it off and the
-        // checkbox is gone next time Settings opens.
-        SetShown(_devChannel, _settings.DevChannel);
+        // Shown while dev mode is ON, when a passphrase (download server) or token (token mode) is saved, or after the
+        // gesture above (this session only): otherwise switch it off and the checkbox is gone next time Settings opens.
+        UpdateDevChannel(layout: false);
 
         // Tab order = reading order: the panel area (left column, then right), then the bar with Done last.
         _scroll.Controls.Add(_content);
@@ -516,7 +522,9 @@ public sealed class SettingsDialog : Form
             Row(Server, _serverSave, _serverRemove), Full(_serverRelay, () => Server() && _serverRelay.Text.Length > 0)));
         _left.Add(NewSection("Updates",
             Fixed(_updateMode), Full(_updateHint), Split(_intervalLabel, _interval),
-            Rule(), Split(_versionLabel, _check), CheckResult(), Full(_devChannel)));
+            Rule(), Split(_versionLabel, _check), CheckResult(), Full(_devChannel),
+            Full(_devHint, () => IsShown(_devChannel) && DownloadAccess.ShowDevPassphraseHint(
+                _settings.AuthMode, _hasPassphrase, _settings.DevChannel))));
         _left.Add(NewSection("Appearance", Fixed(_appearance)));
         _left.Add(NewSection("When I close the window", Fixed(_closeBehavior), Full(_closeHint)));
         _left.Add(NewSection("Quick launch", Full(_tray),
@@ -557,9 +565,9 @@ public sealed class SettingsDialog : Form
             Full(_verbose), Row(null, _openLog),
             Full(Hint("Records every step in the log so a problem can be traced. Turn it off when you have what you need."))));
 
-        _subLabels.AddRange(new[] { _tokenHelp, _serverHint, _serverRelay, _updateHint, _checkResult, _closeHint, _installHint,
+        _subLabels.AddRange(new[] { _tokenHelp, _serverHint, _serverRelay, _updateHint, _devHint, _checkResult, _closeHint, _installHint,
                                     _storageInstalled, _storageCache, _storageNote, _trigTokenState, _trigNoApps, _trigAnswering });
-        foreach (var l in new[] { _tokenState, _serverState, _serverHint, _serverRelay, _tokenHelp, _updateHint, _intervalLabel,
+        foreach (var l in new[] { _tokenState, _serverState, _serverHint, _serverRelay, _tokenHelp, _updateHint, _devHint, _intervalLabel,
                                   _versionLabel, _checkResult, _closeHint, _installHint, _storageInstalledLabel, _storageInstalled,
                                   _storageCacheLabel, _storageCache, _storageNote, _restoreLocked, _lockHeld, _stagehandMissing,
                                   _trigBindLabel, _trigPortLabel, _trigTokenState, _trigStatus, _trigAnswering, _trigAppsLabel, _trigNoApps })
@@ -925,6 +933,7 @@ public sealed class SettingsDialog : Form
     /// panel area scrolls to it).</summary>
     private void RevealDevChannel()
     {
+        _devRevealed = true;
         if (IsShown(_devChannel)) return;
         SetShown(_devChannel, true);
         LayoutAll();
@@ -940,13 +949,26 @@ public sealed class SettingsDialog : Form
 
     private void UpdateServerState()
     {
-        bool has = AuthClient.ResolveServerUrl(_settings, _downloadServer) != null && TokenStore.LoadServerPass() != null;
-        _serverState.Text = has
-            ? "Passphrase saved in Credential Manager."
-            : "Enter the suite passphrase (ask whoever set up your access) — downloads are disabled until you do.";
+        // Full releases download without a passphrase; a saved one adds development builds. (Never reads it back out.)
+        bool has = AuthClient.ResolveServerUrl(_settings, _downloadServer) != null && AuthClient.HasServerPassphrase();
+        _serverState.Text = DownloadAccess.ServerStatus(has);
         _serverState.ForeColor = has ? Theme.Ok : Theme.Sub(Theme.CurrentDark);
         SetShown(_serverRemove, has);
-        LayoutAll();
+        UpdateDevChannel();
+    }
+
+    /// <summary>Shows or hides the Development builds switch (see <see cref="DownloadAccess.ShowDevSwitch"/>) and the
+    /// passphrase hint under it. "Already on" counts the switch as it was when Settings opened too, so switching it off
+    /// here doesn't make it vanish under the pointer.</summary>
+    private void UpdateDevChannel(bool layout = true)
+    {
+        bool server = DownloadAccess.IsServer(_settings.AuthMode);
+        _hasPassphrase = server && AuthClient.HasServerPassphrase();
+        SetShown(_devChannel, DownloadAccess.ShowDevSwitch(_settings.AuthMode,
+            hasPassphrase: _hasPassphrase,
+            hasToken: !server && TokenStore.Load() != null,
+            revealed: _devRevealed, devOn: _devOnAtOpen || _settings.DevChannel));
+        if (layout) LayoutAll();
     }
 
     private async Task CheckLauncherAsync()
@@ -1117,7 +1139,7 @@ public sealed class SettingsDialog : Form
             : "No token saved — downloads are disabled until you add one.";
         _tokenState.ForeColor = has ? Theme.Ok : Theme.Sub(Theme.CurrentDark);
         SetShown(_remove, has);
-        LayoutAll();
+        UpdateDevChannel();
     }
 
     public void ApplyTheme(bool dark)

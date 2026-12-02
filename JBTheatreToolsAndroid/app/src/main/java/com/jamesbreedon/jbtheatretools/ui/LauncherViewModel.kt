@@ -23,6 +23,7 @@ import com.jamesbreedon.jbtheatretools.core.AutoUpdatePolicy
 import com.jamesbreedon.jbtheatretools.core.AutoUpdateScheduler
 import com.jamesbreedon.jbtheatretools.core.CatalogApp
 import com.jamesbreedon.jbtheatretools.core.Diagnostics
+import com.jamesbreedon.jbtheatretools.core.DownloadAccess
 import com.jamesbreedon.jbtheatretools.core.InstallProgress
 import com.jamesbreedon.jbtheatretools.core.InstallResult
 import com.jamesbreedon.jbtheatretools.core.LauncherRepository
@@ -105,7 +106,14 @@ data class ReinstallRequest(
 }
 
 data class LauncherUiState(
-    val signedIn: Boolean = false,
+    /** There is a release feed to check. True without a passphrase: full releases download with no credential. */
+    val canCheck: Boolean = false,
+    /** A suite passphrase is saved (development builds possible). */
+    val hasPassphrase: Boolean = false,
+    /** A fine-grained access token is saved instead (direct to GitHub). */
+    val hasToken: Boolean = false,
+    /** The optional "enter the passphrase" screen is showing (reached from About → Download access). */
+    val showAccessScreen: Boolean = false,
     val loading: Boolean = false,
     val statuses: List<AppStatus> = emptyList(),
     val progress: Map<String, InstallProgress> = emptyMap(),
@@ -168,6 +176,13 @@ data class LauncherUiState(
     )
     val anyInstallRunning: Boolean get() = busyAll || progress.values.any { it.isActive }
 
+    /** A passphrase or token is saved. */
+    val hasCredential: Boolean get() = hasPassphrase || hasToken
+    /** The Development builds switch is offered (see [DownloadAccess.showDevSwitch]). */
+    val showDevSwitch: Boolean get() = DownloadAccess.showDevSwitch(devRevealed, devChannel, hasCredential)
+    /** The line under the switch when it's on with nothing that could deliver a development build. */
+    val devSwitchHint: String? get() = DownloadAccess.devSwitchHint(devChannel, hasCredential)
+
     /** Install every app's work: everything with an Android build not installed yet, plus the pending updates. */
     val installAllWork: List<AppStatus> get() = BatchRules.installAllWork(statuses)
     val installAllBytes: Long get() = ByteSize.sum(installAllWork.map { it.apkSizeBytes })
@@ -227,7 +242,9 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _state = MutableStateFlow(
         LauncherUiState(
-            signedIn = repo.hasCredential(),
+            canCheck = repo.canCheck(),
+            hasPassphrase = repo.secrets.hasPassphrase(),
+            hasToken = repo.secrets.hasToken(),
             appearance = repo.settings.appearance,
             statuses = repo.initialStatuses(),
             layout = repo.settings.layout,
@@ -263,7 +280,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         prepareLauncherWhatsNew()
         reloadHistory()
         refreshInstalledOnly()   // what's installed and each app's previous version, off the main thread
-        if (repo.hasCredential()) refresh()
+        if (repo.canCheck()) refresh()
         updateShortcuts()
         if (_state.value.notifyUpdates) notifier.ensureChannel()
         syncBackgroundChecks()
@@ -273,7 +290,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
             while (true) {
                 delay(60_000)
                 val s = _state.value
-                if (AppVisibility.foreground && s.signedIn && !s.showLock && !s.loading && !s.anyInstallRunning &&
+                if (AppVisibility.foreground && s.canCheck && !s.showLock && !s.loading && !s.anyInstallRunning &&
                     UpdatePolicy.isDue(lastCheck, Instant.now(), repo.settings.autoCheckInterval)
                 ) runRefresh(scheduled = true)
             }
@@ -292,8 +309,8 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     /** The background check runs only when notifications are on and allowed (it has nothing else to do); automatic
      *  updates have their own job (charging + Wi-Fi + idle). */
     private fun syncBackgroundChecks() {
-        UpdateCheckScheduler.sync(getApplication(), repo.settings, repo.hasCredential() && notifier.canPost())
-        AutoUpdateScheduler.sync(getApplication(), repo.settings, repo.hasCredential())
+        UpdateCheckScheduler.sync(getApplication(), repo.settings, repo.canCheck() && notifier.canPost())
+        AutoUpdateScheduler.sync(getApplication(), repo.settings, repo.canCheck())
     }
 
     fun refresh() = runRefresh(scheduled = false)
@@ -317,7 +334,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
                     } else n
                 }
                 s.copy(
-                    loading = false, statuses = statuses, signedIn = repo.hasCredential(),
+                    loading = false, statuses = statuses, canCheck = repo.canCheck(),
                     appReleases = emptyMap(),   // a check may have found new releases: the details load them again
                     // The launcher's check reports "no update" and "failed" alike; only a restart clears a found one.
                     launcherUpdate = if (scheduled) launcherUpdate ?: s.launcherUpdate else launcherUpdate,
@@ -335,7 +352,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun runAutoUpdate() {
         val s = _state.value
-        if (!s.autoInstallUpdates || s.showLock || s.busyAll || !repo.hasCredential()) return
+        if (!s.autoInstallUpdates || s.showLock || s.busyAll || !repo.canCheck()) return
         val pending = AutoUpdatePolicy.candidates(s.statuses, repo.settings.heldApps, ActiveInstalls.ids())
         if (pending.isEmpty()) return
         stopRequested = false
@@ -452,20 +469,45 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         }
         repo.settings.authMode = mode
         repo.settings.firstRunDone = true
-        _state.update { it.copy(signedIn = repo.hasCredential()) }
+        _state.update { it.copy(showAccessScreen = false, appReleases = emptyMap()).withAccess() }
         syncBackgroundChecks()
         refresh()
     }
 
-    fun signOut() {
+    /** About → Download access: the optional screen for the passphrase (or a token). Nothing needs it for full releases. */
+    fun openAccessScreen() = _state.update { it.copy(showAccessScreen = true) }
+
+    fun closeAccessScreen() = _state.update { it.copy(showAccessScreen = false) }
+
+    /**
+     * Forgets the saved passphrase or token (and a debug feed). Downloads keep working, without a credential: the
+     * next check reads full releases from the download server. Nothing else is reset.
+     */
+    fun removeCredential() {
+        val had = when {
+            repo.secrets.hasToken() -> "Access token"
+            repo.secrets.hasPassphrase() -> "Passphrase"
+            else -> null
+        }
         repo.secrets.clear()
         repo.settings.debugFeedBase = ""
         repo.settings.authMode = AuthMode.SERVER
         _state.update {
-            it.copy(signedIn = false, statuses = repo.initialStatuses(), appReleases = emptyMap())
+            it.copy(
+                appReleases = emptyMap(),
+                snackbar = had?.let { what -> "$what removed. Full releases still download without it." },
+            ).withAccess()
         }
         syncBackgroundChecks()
+        refresh()
     }
+
+    /** The state with what's saved and reachable read again from the repository (never a secret). */
+    private fun LauncherUiState.withAccess(): LauncherUiState = copy(
+        canCheck = repo.canCheck(),
+        hasPassphrase = repo.secrets.hasPassphrase(),
+        hasToken = repo.secrets.hasToken(),
+    )
 
     // ── Show lock ───────────────────────────────────────────────────────────
 
@@ -1046,18 +1088,17 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     /** The support report (no secrets). Reads the log file: call it off the main thread. */
     private fun diagnostics(): String {
         val s = _state.value
-        val relayHost = if (repo.settings.authMode == AuthMode.SERVER) {
-            runCatching { java.net.URL(repo.relayBase() ?: "").host }.getOrNull()
-        } else null
+        val route = repo.route()
+        val relayHost = when (route) {
+            is DownloadAccess.Route.Passphrase -> runCatching { java.net.URL(route.base).host }.getOrNull()
+            is DownloadAccess.Route.Anonymous -> runCatching { java.net.URL(route.base).host }.getOrNull()
+            else -> null
+        }
         return Diagnostics.build(Diagnostics.Info(
             launcherVersion = launcherVersion,
             os = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
             arch = Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown",
-            authMode = when (repo.settings.authMode) {
-                AuthMode.TOKEN -> "GitHub token"
-                AuthMode.DEBUG_FEED -> "Debug feed"
-                AuthMode.SERVER -> "Download server"
-            },
+            authMode = DownloadAccess.describe(route),
             relayHost = relayHost,
             devChannel = s.devChannel,
             showLock = s.showLock,

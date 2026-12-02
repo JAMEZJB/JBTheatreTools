@@ -24,6 +24,7 @@ enum FetchOutcome: Sendable {
     case releases([ReleaseInfo])
     case noAccess
     case unauthorized
+    case needsPassphrase
     case noRelease
     case error(String)
 }
@@ -417,8 +418,14 @@ final class AppState: ObservableObject {
         RelayPolicy.validatedOverride(UserDefaults.standard.string(forKey: "theatre.serverURL"))
     }
 
-    /// Credentials for the ACTIVE mode are present — drives the "can download at all" UI state.
+    /// Downloads are possible in the ACTIVE mode — drives the "can download at all" UI state. Token mode needs
+    /// a token; the download server serves full releases without a passphrase, so server mode always can.
     var hasCredentials: Bool {
+        Self.authMode == .token ? hasToken : serverBase != nil
+    }
+
+    /// Development builds can be fetched: a token in token mode, the saved suite passphrase in server mode.
+    var canGetDevBuilds: Bool {
         Self.authMode == .token ? hasToken : hasServerAuth
     }
 
@@ -437,8 +444,11 @@ final class AppState: ObservableObject {
             guard let token = currentToken() else { return nil }
             return GitHubClient(token: token)
         case .server:
-            guard let base = serverBase, let pass = currentServerPass() else { return nil }
-            return GitHubClient(serverBase: base, passphrase: pass)
+            guard let base = serverBase else { return nil }
+            // Read the Keychain only when a passphrase is saved: without one, the server's no-passphrase tier
+            // serves full releases, and a new machine never sees a Keychain prompt.
+            if hasServerAuth, let pass = currentServerPass() { return GitHubClient(serverBase: base, passphrase: pass) }
+            return GitHubClient(serverBase: base)
         }
     }
 
@@ -620,6 +630,7 @@ final class AppState: ObservableObject {
                     do { return (a.id, .releases(try await client.releases(owner: a.owner, repo: a.repo))) }
                     catch GitHubError.notAccessible { return (a.id, .noAccess) }
                     catch GitHubError.unauthorized { return (a.id, .unauthorized) }
+                    catch GitHubError.needsPassphrase { return (a.id, .needsPassphrase) }
                     catch GitHubError.noRelease { return (a.id, .noRelease) }
                     catch { return (a.id, .error(error.localizedDescription)) }
                 }
@@ -680,6 +691,12 @@ final class AppState: ObservableObject {
                 ? "Your GitHub token is invalid or expired. Open Settings to paste a new one."
                 : "The download server rejected the passphrase. Check it in Settings."
             AppLog.shared.log("refresh: credentials rejected (\(Self.authMode.rawValue) mode)")
+        case .needsPassphrase:
+            // The download server wouldn't serve this without the passphrase (a server that serves nothing
+            // without one). One clear message, the same as for a refused credential.
+            update(id) { $0.status = .noAccess; $0.releases = []; $0.latestRelease = nil; $0.latest = nil; $0.latestAssetId = nil }
+            globalError = GitHubError.needsPassphrase.errorDescription
+            AppLog.shared.log("refresh: the download server needs the passphrase for \(id)")
         case .noRelease:
             AppLog.shared.debug("refresh", "\(id): the repository has no published release yet")
             update(id) { $0.latest = nil; $0.releases = []; $0.latestRelease = nil; $0.status = .noRelease }

@@ -57,7 +57,7 @@ object UpdateAnnouncer {
 object UpdateCheckScheduler {
     private const val JOB_ID = 7301
 
-    /** [canRun]: signed in, and notifications may be posted. */
+    /** [canRun]: there is a release feed to check (no passphrase needed), and notifications may be posted. */
     fun sync(context: Context, settings: Settings, canRun: Boolean) {
         val js = context.getSystemService(JobScheduler::class.java) ?: return
         val interval = UpdatePolicy.interval(settings.autoCheckInterval)?.toMillis()
@@ -85,7 +85,7 @@ class UpdateCheckJob : JobService() {
             try {
                 val repo = LauncherRepository(applicationContext)
                 val notifier = Notifier(applicationContext)
-                if (repo.settings.notifyUpdates && !repo.settings.showLock && notifier.canPost() && repo.hasCredential()) {
+                if (repo.settings.notifyUpdates && !repo.settings.showLock && notifier.canPost() && repo.canCheck()) {
                     val statuses = repo.refresh()
                     val launcherUpdate = repo.checkLauncherUpdate()
                     UpdateAnnouncer.announce(repo.settings, notifier, statuses, launcherUpdate)
@@ -120,7 +120,7 @@ object AutoUpdateScheduler {
     private const val JOB_ID = 7302
     private const val INTERVAL_MS = 6 * 60 * 60 * 1000L
 
-    /** [canRun]: signed in. */
+    /** [canRun]: there is a release feed to check (no passphrase needed). */
     fun sync(context: Context, settings: Settings, canRun: Boolean) {
         val js = context.getSystemService(JobScheduler::class.java) ?: return
         if (!canRun || !settings.autoInstallUpdates || !AutoUpdatePolicy.available(android.os.Build.VERSION.SDK_INT)) {
@@ -147,7 +147,7 @@ class AutoUpdateJob : JobService() {
         scope.launch {
             try {
                 val repo = LauncherRepository(applicationContext)
-                if (repo.settings.autoInstallUpdates && !repo.settings.showLock && repo.hasCredential()) {
+                if (repo.settings.autoInstallUpdates && !repo.settings.showLock && repo.canCheck()) {
                     val result = repo.autoUpdate(repo.refresh())
                     AutoUpdatePolicy.notification(result.updated, result.needsUser)?.let { (title, body) ->
                         Notifier(applicationContext).post(title, body)

@@ -32,12 +32,13 @@ public static partial class Cli
         "--backup-all", "--restore-all",
     };
 
-    /// <summary>Download-server override (`--server` / `--server-pass`): when set, every client the
-    /// CLI builds goes through the relay with Basic auth instead of GitHub with a Bearer token.</summary>
+    /// <summary>Download server (`--server` / `--server-pass`, or download-server mode set in the app): when set, every
+    /// client the CLI builds goes through the download server — with Basic auth when there is a passphrase, and with no
+    /// credential (full releases only) when there isn't — instead of GitHub with a Bearer token.</summary>
     private static string? _serverBase;
     private static string? _serverPass;
 
-    private static bool ServerConfigured => _serverBase != null && _serverPass != null;
+    private static bool ServerConfigured => _serverBase != null;
 
     /// <summary>ARM64 PCs: the install slots set (in the app) to use the x64 build — the command line installs the same
     /// build the app would. The CLI works on each app's default slot.</summary>
@@ -47,9 +48,9 @@ public static partial class Cli
 
     /// <summary>The client for this invocation: the server relay when configured, else direct GitHub.</summary>
     private static GitHubClient MakeClient(string? token) =>
-        ServerConfigured ? new GitHubClient(_serverBase!, _serverPass!) : new GitHubClient(token);
+        ServerConfigured ? new GitHubClient(_serverBase!, _serverPass) : new GitHubClient(token);
 
-    /// <summary>Whether this invocation has ANY usable download auth (token or server pair).</summary>
+    /// <summary>Whether this invocation can download: a token, or the download server (passphrase optional).</summary>
     private static bool HasAuth(string? token) => token != null || ServerConfigured;
 
     public static async Task<int> Run(string[] args)
@@ -120,7 +121,8 @@ public static partial class Cli
 
         // Resolve download auth: explicit server flags win (either flag implies server mode, the URL
         // defaulting to the built-in relay); then a usable token; then the GUI-configured server mode
-        // (built-in URL + saved passphrase) so a machine set up in the app works with no flags at all.
+        // (built-in URL, plus the saved passphrase when there is one) so a machine set up in the app works with no
+        // flags at all. Without a passphrase the download server serves full releases only.
         var settings = AppSettings.Load();
         _x64Slots = settings.X64Slots;
         // The same release pick the window makes on this PC: with Development builds on, "latest" (--list, --install
@@ -134,15 +136,13 @@ public static partial class Cli
             // passphrase by itself.
             if (cmd == "--self-update" && (_serverBase != null || _serverPass != null)) _serverBase ??= builtInServer;
         }
-        else if (_serverBase != null || _serverPass != null)
+        else
         {
-            _serverBase ??= builtInServer;
-            _serverPass ??= SafeLoadServerPass();
-        }
-        else if (token == null && settings.AuthMode == "server" && builtInServer != null)
-        {
-            var pass = SafeLoadServerPass();
-            if (pass != null) { _serverBase = builtInServer; _serverPass = pass; }
+            var choice = DownloadAccess.ResolveCli(_serverBase, _serverPass, token, settings.AuthMode, builtInServer, SafeLoadServerPass);
+            if (choice.Server != null) { _serverBase = choice.Server; _serverPass = choice.Passphrase; }
+            Log.RegisterSecret(_serverPass);
+            if (ServerConfigured)
+                Log.Debug("cli", $"{cmd}: through the download server {(_serverPass != null ? "with the passphrase" : "without a passphrase (full releases only)")}");
         }
 
         // Show lock (set in the app) pauses installs, updates and removals — the command line honours it too.
@@ -193,7 +193,8 @@ public static partial class Cli
                     }
                 }
                 catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.NotAccessible) { latest = "—"; note = "HIDDEN — token has no access to this repo"; }
-                catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Unauthorized) { latest = "—"; note = "token invalid or expired"; }
+                catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Unauthorized)
+                    { latest = "—"; note = client.SendsCredential ? "token invalid or expired" : ge.Message; }
                 catch (Exception ex) { latest = "error"; note = ex.Message; }
             }
             else note = "no auth — set $GITHUB_TOKEN, pass --token, or --server + --server-pass";

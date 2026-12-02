@@ -1,5 +1,6 @@
 package com.jamesbreedon.jbtheatretools.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,10 +25,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.jamesbreedon.jbtheatretools.BuildConfig
 import com.jamesbreedon.jbtheatretools.core.AuthMode
+import com.jamesbreedon.jbtheatretools.core.DownloadAccess
 
 /**
- * First run (§1a): the passphrase (or a fine-grained PAT) is pasted once and kept in the Android
- * Keystore. Nothing is written to preferences or to the log.
+ * Download access (opened from About): the suite passphrase (or a fine-grained PAT) is pasted once and kept in
+ * the Android Keystore. Nothing is written to preferences or to the log. It is optional — full releases download
+ * without it — so the screen never blocks the launcher: Not now (or Back) returns to About.
  *
  * A debug build adds a third option — a local feed — so the verify + install path can be exercised
  * without a passphrase. `BuildConfig.ALLOW_DEBUG_FEED` is false in every release build, so the option
@@ -36,6 +39,7 @@ import com.jamesbreedon.jbtheatretools.core.AuthMode
 @Composable
 fun SignInScreen(vm: LauncherViewModel) {
     val c = House.colors
+    BackHandler { vm.closeAccessScreen() }
     var mode by remember { mutableStateOf(AuthMode.SERVER) }
     var secret by remember { mutableStateOf("") }
     var feedBase by remember { mutableStateOf(vm.repo.settings.debugFeedBase) }
@@ -56,9 +60,9 @@ fun SignInScreen(vm: LauncherViewModel) {
         VSpace(48.dp)
         IdentityTile(64.dp)
         VSpace(14.dp)
-        TitleText("JB Theatre Tools")
+        TitleText("Download access")
         VSpace(6.dp)
-        BodyText("Enter the suite passphrase to see and install the tools.", maxLines = 3)
+        BodyText(DownloadAccess.PANEL_NO_PASSPHRASE, maxLines = 4)
         VSpace(24.dp)
 
         val options = buildList {
@@ -120,7 +124,7 @@ fun SignInScreen(vm: LauncherViewModel) {
         VSpace(20.dp)
         Box(Modifier.fillMaxWidth()) {
             PrimaryButton(
-                text = "Continue",
+                text = "Save",
                 modifier = Modifier.fillMaxWidth(),
                 enabled = when (mode) {
                     AuthMode.DEBUG_FEED -> feedBase.isNotBlank()
@@ -128,6 +132,8 @@ fun SignInScreen(vm: LauncherViewModel) {
                 },
             ) { vm.signIn(secret, mode, feedBase, feedKey) }
         }
+        VSpace(10.dp)
+        SecondaryButton("Not now", Modifier.fillMaxWidth()) { vm.closeAccessScreen() }
         VSpace(16.dp)
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             BodyText(

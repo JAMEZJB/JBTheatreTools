@@ -111,12 +111,19 @@ class LauncherRepository(private val context: Context) {
     private val installed = InstalledApps(context)
     private val installer = ApkInstaller(context)
 
+    val catalog: Catalog by lazy {
+        context.assets.open("catalog.json").use { Catalog.parse(it.readBytes().toString(Charsets.UTF_8)).forAndroid() }
+    }
+
+    val launcherVersion: String get() = BuildConfig.VERSION_NAME
+
     init {
+        // After `catalog`: the header names the download route, which reads the catalog's server.
         // Always written, verbose or not: what is running and the settings that explain its behaviour.
         log.writeHeader(
             BuildConfig.VERSION_NAME,
             listOf(
-                "download access" to settings.authMode.name.lowercase(),
+                "download access" to DownloadAccess.describe(route()),
                 "development builds" to if (settings.devChannel) "on" else "off",
                 "show lock" to if (settings.showLock) "on" else "off",
                 "update checks" to settings.autoCheckInterval,
@@ -124,12 +131,6 @@ class LauncherRepository(private val context: Context) {
             ),
         )
     }
-
-    val catalog: Catalog by lazy {
-        context.assets.open("catalog.json").use { Catalog.parse(it.readBytes().toString(Charsets.UTF_8)).forAndroid() }
-    }
-
-    val launcherVersion: String get() = BuildConfig.VERSION_NAME
 
     /**
      * The relay's "New in vX" lines: the last good copy is kept on disk (whats-new.json) so an offline start still
@@ -157,29 +158,38 @@ class LauncherRepository(private val context: Context) {
 
     // ── the release feed ─────────────────────────────────────────────────────
 
-    /** The API base in use, or null when the launcher has no credential yet. */
-    fun client(): GitHubClient? {
-        if (BuildConfig.ALLOW_DEBUG_FEED && settings.authMode == AuthMode.DEBUG_FEED) {
-            val base = settings.debugFeedBase
-            return if (base.isBlank()) null else GitHubClient.unauthenticated(base)
-        }
-        return when (settings.authMode) {
-            AuthMode.TOKEN -> secrets.token()?.let { GitHubClient.direct(it) }
-            else -> {
-                val pass = secrets.passphrase() ?: return null
-                val base = relayBase() ?: return null
-                GitHubClient.server(base, pass)
-            }
-        }
+    /** How the release feed is reached right now (see [DownloadAccess.route]). Never holds a secret. */
+    fun route(): DownloadAccess.Route = DownloadAccess.route(
+        mode = settings.authMode,
+        hasPassphrase = secrets.hasPassphrase(),
+        hasToken = secrets.hasToken(),
+        relayBase = relayBase(),
+        debugFeedAllowed = BuildConfig.ALLOW_DEBUG_FEED,
+        debugFeedBase = settings.debugFeedBase,
+    )
+
+    /**
+     * The release feed's client: the download server with the passphrase when one is saved, else the same server
+     * with no credential (full releases only); a token goes direct to GitHub. Null only when there is no feed to
+     * reach at all.
+     */
+    fun client(): GitHubClient? = when (val r = route()) {
+        is DownloadAccess.Route.DebugFeed -> GitHubClient.unauthenticated(r.base)
+        DownloadAccess.Route.Token -> secrets.token()?.let { GitHubClient.direct(it) }
+        is DownloadAccess.Route.Passphrase -> secrets.passphrase()?.let { GitHubClient.server(r.base, it) }
+            ?: GitHubClient.anonymous(r.base)
+        is DownloadAccess.Route.Anonymous -> GitHubClient.anonymous(r.base)
+        DownloadAccess.Route.None -> null
     }
 
     /** The download server in use in server mode (a validated override, else the catalog's) — for diagnostics. */
     fun relayBase(): String? = RelayPolicy.validatedOverride(settings.relayOverride) ?: catalog.downloadServer
 
-    fun hasCredential(): Boolean =
-        (BuildConfig.ALLOW_DEBUG_FEED && settings.authMode == AuthMode.DEBUG_FEED &&
-            settings.debugFeedBase.isNotBlank()) ||
-            secrets.hasPassphrase() || secrets.hasToken()
+    /** A passphrase or token is saved (development builds possible). Not needed for full releases. */
+    fun hasCredential(): Boolean = secrets.hasPassphrase() || secrets.hasToken()
+
+    /** There is a release feed to check: the download server (with or without the passphrase), a token, or a debug feed. */
+    fun canCheck(): Boolean = route() != DownloadAccess.Route.None
 
     // ── release choice (stable, or the Dev channel) ─────────────────────────
 
@@ -261,7 +271,7 @@ class LauncherRepository(private val context: Context) {
         if (client == null) {
             return AppStatus(
                 app = app, installedVersion = installedVersion,
-                note = "Sign in to see releases", whatsNew = line, whatsNewVersion = lineVersion,
+                note = NO_FEED, whatsNew = line, whatsNewVersion = lineVersion,
             )
         }
         return try {
@@ -392,7 +402,7 @@ class LauncherRepository(private val context: Context) {
         replacing: String? = null,
     ): InstallResult = withContext(Dispatchers.IO) {
         val client = client() ?: run {
-            onProgress(InstallProgress(app.id, InstallProgress.Phase.FAILED, message = "Not signed in"))
+            onProgress(InstallProgress(app.id, InstallProgress.Phase.FAILED, message = NO_FEED))
             return@withContext InstallResult.NOT_INSTALLED
         }
         val cache = File(context.cacheDir, "downloads").apply { mkdirs() }
@@ -744,7 +754,7 @@ class LauncherRepository(private val context: Context) {
 
     /** Every (non-draft) release of an app, for the in-app release notes. Throws on a network / access error. */
     suspend fun releasesFor(app: CatalogApp): List<ReleaseInfo> = withContext(Dispatchers.IO) {
-        val client = client() ?: throw IllegalStateException("Sign in to see release notes")
+        val client = client() ?: throw IllegalStateException(NO_FEED)
         // Development builds exist only for devices with the Development builds switch on — never in release
         // notes, version lists or a setup file's version pick anywhere else.
         client.releases(app.owner, app.repo).filter { settings.devChannel || !VersionCompare.isDev(it.tagName) }
@@ -862,6 +872,9 @@ class LauncherRepository(private val context: Context) {
 
 /** How many pages of releases a setup file's held version is looked for in. */
 private const val MAX_RELEASE_PAGES = 4
+
+/** No release feed to reach (no download server set, or a debug feed with no address). */
+private const val NO_FEED = "No download server is set"
 
 /** Keeps a release tag safe to use as a filename component. */
 object PathSafe {

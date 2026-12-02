@@ -69,6 +69,7 @@ import com.jamesbreedon.jbtheatretools.core.ActivityHistory
 import com.jamesbreedon.jbtheatretools.core.AppFilter
 import com.jamesbreedon.jbtheatretools.core.AppStatus
 import com.jamesbreedon.jbtheatretools.core.Appearance
+import com.jamesbreedon.jbtheatretools.core.DownloadAccess
 import com.jamesbreedon.jbtheatretools.core.ByteSize
 import com.jamesbreedon.jbtheatretools.core.InstallProgress
 import com.jamesbreedon.jbtheatretools.core.RelativeAge
@@ -91,7 +92,9 @@ fun LauncherScreen(vm: LauncherViewModel, widthClass: WindowWidthSizeClass) {
     val c = House.colors
     val context = LocalContext.current
 
-    if (!state.signedIn) {
+    // No passphrase is needed to use the launcher: full releases download without one. The passphrase screen is
+    // optional, opened from About → Download access.
+    if (state.showAccessScreen) {
         SignInScreen(vm)
         return
     }
@@ -282,7 +285,7 @@ fun LauncherScreen(vm: LauncherViewModel, widthClass: WindowWidthSizeClass) {
                     VSpace(10.dp)
                 }
                 SecondaryButton("Release notes", Modifier.fillMaxWidth()) { vm.showReleaseNotes(app) }
-                if (!state.showLock && status != null && state.signedIn && progress?.isActive != true) {
+                if (!state.showLock && status != null && state.canCheck && progress?.isActive != true) {
                     VSpace(10.dp)
                     SecondaryButton("Install version…", Modifier.fillMaxWidth()) { vm.showVersions(app) }
                     if (rollback != null) {
@@ -1105,7 +1108,30 @@ private fun AboutScreen(vm: LauncherViewModel, state: LauncherUiState, gutter: a
             VSpace(12.dp)
         }
         item { AboutV130Panels(vm, state) }
-        if (state.devRevealed) {
+        item {
+            // The passphrase is optional: full releases download without it; it adds development builds.
+            Panel(Modifier.fillMaxWidth()) {
+                Column {
+                    LabelText("Download access")
+                    VSpace(8.dp)
+                    BodyText(DownloadAccess.panelText(state.hasPassphrase, state.hasToken), maxLines = Int.MAX_VALUE)
+                    VSpace(12.dp)
+                    if (state.hasCredential) {
+                        SecondaryButton(
+                            if (state.hasToken) "Change access token" else "Change passphrase", Modifier.fillMaxWidth(),
+                        ) { vm.openAccessScreen() }
+                        VSpace(10.dp)
+                        SecondaryButton(
+                            if (state.hasToken) "Remove access token" else "Remove passphrase", Modifier.fillMaxWidth(),
+                        ) { vm.removeCredential() }
+                    } else {
+                        SecondaryButton("Enter passphrase", Modifier.fillMaxWidth()) { vm.openAccessScreen() }
+                    }
+                }
+            }
+            VSpace(12.dp)
+        }
+        if (state.showDevSwitch) {
             item {
                 Panel(Modifier.fillMaxWidth()) {
                     Column {
@@ -1113,6 +1139,10 @@ private fun AboutScreen(vm: LauncherViewModel, state: LauncherUiState, gutter: a
                         VSpace(8.dp)
                         Segmented(listOf("Off", "On"), if (state.devChannel) 1 else 0, { vm.setDevChannel(it == 1) },
                             Modifier.fillMaxWidth())
+                        state.devSwitchHint?.let { hint ->
+                            VSpace(8.dp)
+                            SmallText(hint, color = c.text2, weight = FontWeight.Medium, maxLines = Int.MAX_VALUE)
+                        }
                         VSpace(8.dp)
                         BodyText(
                             "On this device only: also offer pre-release development builds (marked “dev”). " +
@@ -1135,8 +1165,6 @@ private fun AboutScreen(vm: LauncherViewModel, state: LauncherUiState, gutter: a
                             "must be signed with the suite certificate.",
                         maxLines = Int.MAX_VALUE,
                     )
-                    VSpace(12.dp)
-                    SecondaryButton("Sign out", Modifier.fillMaxWidth()) { vm.signOut() }
                 }
             }
             VSpace(12.dp)

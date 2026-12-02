@@ -28,8 +28,11 @@ enum GitHubError: LocalizedError {
     case noRelease
     /// The token can't see this repository (private + not in the token's scope, or nonexistent).
     case notAccessible
-    /// The token itself is invalid or expired (HTTP 401).
+    /// The credential itself was refused (HTTP 401): a bad or expired token, or a wrong passphrase.
     case unauthorized
+    /// The download server answered 401 to a request sent WITHOUT a passphrase: a development build, or a
+    /// server that doesn't serve anything without one.
+    case needsPassphrase
     case http(Int)
     case assetNotFound(String)
     case badResponse
@@ -41,7 +44,8 @@ enum GitHubError: LocalizedError {
         switch self {
         case .noRelease: return "No published release found."
         case .notAccessible: return "This token can’t access that repository."
-        case .unauthorized: return "GitHub token is invalid or expired."
+        case .unauthorized: return "The passphrase or token was not accepted."
+        case .needsPassphrase: return "Downloads need the suite passphrase for now. Enter it in Settings."
         case .http(let c): return "GitHub returned HTTP \(c)."
         case .assetNotFound(let n): return "Release has no asset named “\(n)”."
         case .badResponse: return "Unexpected response from GitHub."
@@ -148,6 +152,23 @@ final class GitHubClient: NSObject, @unchecked Sendable {
         super.init()
     }
 
+    /// The download server WITHOUT a passphrase: it serves full releases to anyone, and development builds
+    /// only with the passphrase. Same paths and redirect handling as the passphrase client.
+    init(serverBase: String) {
+        var base = serverBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        apiBase = base
+        authValue = nil
+        mode = "through the download server (no passphrase)"
+        super.init()
+    }
+
+    /// A 401 means "needs the passphrase" when this client sent no credential to the download server, and
+    /// "credential refused" otherwise.
+    private var refusedError: GitHubError {
+        authValue == nil && apiBase != "https://api.github.com" ? .needsPassphrase : .unauthorized
+    }
+
     /// One request/response with a verbose log line: where it went, what came back and how long it took, or why it failed.
     private func traced(_ req: URLRequest, what: String) async throws -> (Data, URLResponse) {
         let t0 = Date()
@@ -200,6 +221,7 @@ final class GitHubClient: NSObject, @unchecked Sendable {
         let req = apiRequest(url, accept: "application/vnd.github+json")
         let (data, resp) = try await traced(req, what: "latest release of \(owner)/\(repo)")
         guard let http = resp as? HTTPURLResponse else { throw GitHubError.badResponse }
+        if http.statusCode == 401 { throw refusedError }
         if http.statusCode == 404 { throw GitHubError.noRelease }
         guard http.statusCode == 200 else { throw GitHubError.http(http.statusCode) }
         return try JSONDecoder().decode(ReleaseInfo.self, from: data)
@@ -222,7 +244,7 @@ final class GitHubClient: NSObject, @unchecked Sendable {
         let req = apiRequest(url, accept: "application/vnd.github+json")
         let (data, resp) = try await traced(req, what: "releases of \(owner)/\(repo) page \(page)")
         guard let http = resp as? HTTPURLResponse else { throw GitHubError.badResponse }
-        if http.statusCode == 401 { AppLog.shared.debug("github", "\(owner)/\(repo): 401, the credential was refused (\(mode))"); throw GitHubError.unauthorized }
+        if http.statusCode == 401 { AppLog.shared.debug("github", "\(owner)/\(repo): 401 (\(mode))"); throw refusedError }
         if http.statusCode == 404 { AppLog.shared.debug("github", "\(owner)/\(repo): 404, this credential can't see the repository, so the app is hidden"); throw GitHubError.notAccessible }
         guard http.statusCode == 200 else { throw GitHubError.http(http.statusCode) }
         do {
@@ -330,7 +352,7 @@ extension GitHubClient: URLSessionDownloadDelegate {
         guard let ctx = removeContext(for: task.taskIdentifier) else { return }
         if let http = task.response as? HTTPURLResponse, http.statusCode != 200 {
             AppLog.shared.warn("download", "\(AppLog.hostPath(task.currentRequest?.url)) answered HTTP \(http.statusCode) instead of the file")
-            ctx.continuation.resume(throwing: GitHubError.http(http.statusCode)); return
+            ctx.continuation.resume(throwing: http.statusCode == 401 ? refusedError : GitHubError.http(http.statusCode)); return
         }
         if let error = error {
             AppLog.shared.warn("download", "\(AppLog.hostPath(task.originalRequest?.url)) failed: \(Self.explain(error))")

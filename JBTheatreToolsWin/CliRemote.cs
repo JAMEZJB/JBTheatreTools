@@ -114,7 +114,11 @@ public static partial class Cli
                     }
                 }
                 catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.NotAccessible) { o["status"] = "no-access"; }
-                catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Unauthorized) { o["status"] = "unauthorized"; }
+                catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Unauthorized)
+                {
+                    o["status"] = "unauthorized";
+                    if (!client.SendsCredential) o["error"] = ge.Message;   // the download server wants the passphrase
+                }
                 catch (Exception ex) { o["status"] = "error"; o["error"] = ex.Message; }
             }
             apps.Add(o);

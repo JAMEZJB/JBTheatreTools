@@ -132,9 +132,11 @@ public sealed class MainForm : Form
     private const string Uncategorised = "Other";
 
     // Notice-banner messages (the banner doubles as the no-creds / bad-creds / no-access notice).
-    // Worded per auth mode: "token" = GitHub PAT, "server" = download-server relay + suite passphrase.
+    // Worded per auth mode: "token" = GitHub PAT, "server" = download server (full releases need no passphrase; the
+    // suite passphrase adds development builds).
+    // Download-server mode can always download, so its no-creds wording only shows in a build with no download server.
     private string NoCredsMsg => _settings.AuthMode == "server"
-        ? "Enter the suite passphrase to enable downloads  —  Settings → Download access (ask whoever set up your access)."
+        ? "Downloads aren't available: this build has no download server."
         : "Add a GitHub token to enable downloads  —  Settings → paste a fine-grained PAT.";
     private string BadCredsMsg => _settings.AuthMode == "server"
         ? "The download server rejected the passphrase  —  check it in Settings."
@@ -142,6 +144,8 @@ public sealed class MainForm : Form
     private string NoAccessMsg => _settings.AuthMode == "server"
         ? "No apps are reachable right now  —  check the passphrase in Settings, or ask whoever set up your access."
         : "This token can’t access any apps  —  check its repository access, or ask whoever set up your access.";
+    // Download server without a passphrase: there is no passphrase to check.
+    private const string NoAccessFullReleasesMsg = "No apps are reachable right now  —  try again in a moment.";
 
     public MainForm()
     {
@@ -214,7 +218,7 @@ public sealed class MainForm : Form
             ApplyLock();
             _scheduler.Start();
             StartWebTrigger();   // the launcher's own process listens (with the window, or from the tray), and only when on
-            ShowNotice(AuthClient.HasCredentials(_settings, _catalog.DownloadServer) ? null : NoCredsMsg);
+            ShowNotice(AuthClient.CanDownload(_settings, _catalog.DownloadServer) ? null : NoCredsMsg);
             if (_settings.UpdateMode == "everyLaunch")
             {
                 await RefreshAllAsync();
@@ -1562,6 +1566,8 @@ public sealed class MainForm : Form
         UpdateStatusLine(UpdatesAvailable());
         LayoutHeaderButtons();
         bool unauthorized = false;
+        // Download server with no passphrase: a 401 isn't a wrong passphrase, the download server wants one for now.
+        bool anonymous = DownloadAccess.IsPassphraseNeeded(DownloadAccess.IsServer(_settings.AuthMode), active.SendsCredential);
         try
         {
             using var client = active;
@@ -1651,8 +1657,10 @@ public sealed class MainForm : Form
             }
 
             // One clear notice for the whole-credential states instead of rows full of errors.
-            if (unauthorized) { ShowNotice(BadCredsMsg); Log.Write($"refresh: credentials rejected ({_settings.AuthMode} mode)"); }
-            else if (!_rows.Any(WouldShow)) ShowNotice(NoAccessMsg);
+            if (unauthorized && anonymous)
+                { ShowNotice(DownloadAccess.PassphraseNeeded); Log.Write("refresh: the download server wants the passphrase (none saved)"); }
+            else if (unauthorized) { ShowNotice(BadCredsMsg); Log.Write($"refresh: credentials rejected ({_settings.AuthMode} mode)"); }
+            else if (!_rows.Any(WouldShow)) ShowNotice(anonymous ? NoAccessFullReleasesMsg : NoAccessMsg);
             else ShowNotice(null);
         }
         finally
@@ -1672,7 +1680,7 @@ public sealed class MainForm : Form
         int updates = UpdatesAvailable();
         bool show = _batchRunning
                     || (!Locked && _rows.Any(WouldShow)
-                        && AuthClient.HasCredentials(_settings, _catalog.DownloadServer)
+                        && AuthClient.CanDownload(_settings, _catalog.DownloadServer)
                         && (updates > 0 || HasAnyToDownload(false)));
         bool stopping = _batchRunning && _batchCts?.IsCancellationRequested == true;
         _downloadAll.Text = stopping ? "Stopping…" : _batchRunning ? "Stop" : updates > 0 ? $"Update All ({updates})" : "Download All";
@@ -1885,10 +1893,10 @@ public sealed class MainForm : Form
         try
         {
             if (_refreshing) { ShowBalloon("JB Theatre Tools", "Already checking for updates."); return; }
-            if (!AuthClient.HasCredentials(_settings, _catalog.DownloadServer))
+            if (!AuthClient.CanDownload(_settings, _catalog.DownloadServer))
             {
                 ShowBalloon("Can't check for updates", _settings.AuthMode == "server"
-                    ? "Enter the suite passphrase in Settings → Download access first."
+                    ? NoCredsMsg
                     : "Add a GitHub token in Settings → Download access first.");
                 return;
             }
@@ -2853,7 +2861,7 @@ public sealed class MainForm : Form
         try
         {
             if (!_settings.AutoInstallUpdates || Locked || _batchRunning || _rows.Any(r => r.IsBusy)) return;
-            if (!AuthClient.HasCredentials(_settings, _catalog.DownloadServer)) return;
+            if (!AuthClient.CanDownload(_settings, _catalog.DownloadServer)) return;
             var candidates = UpdateWork();
             if (candidates.Count == 0) return;
             // Which apps are open: a walk of the process list per slot — off the UI thread.
@@ -2891,7 +2899,7 @@ public sealed class MainForm : Form
         {
             if (_settings.UpdateMode != "everyLaunch" || _refreshing || _batchRunning || _rows.Any(r => r.IsBusy)) return;
             // Show lock: nothing happens by itself during a show. No credentials: nothing to check.
-            if (Locked || !AuthClient.HasCredentials(_settings, _catalog.DownloadServer)) return;
+            if (Locked || !AuthClient.CanDownload(_settings, _catalog.DownloadServer)) return;
             // A dialog is open (Uninstall? / Roll back? / Settings / a message box): WinForms timers still tick under
             // it, and a check + automatic update could start underneath the user's decision.
             if (IsHandleCreated && !IsWindowEnabled(Handle)) return;
@@ -3046,7 +3054,7 @@ public sealed class MainForm : Form
             RecomputeRow(row);
         }
         ApplyViewMode();
-        ShowNotice(AuthClient.HasCredentials(_settings, _catalog.DownloadServer) ? null : NoCredsMsg);
+        ShowNotice(AuthClient.CanDownload(_settings, _catalog.DownloadServer) ? null : NoCredsMsg);
         ReloadTriggerToken();   // a restore may have brought the web trigger's token
     }
 
@@ -3380,7 +3388,7 @@ public sealed class MainForm : Form
         RefreshDownloadAllButton();
         Log.Write($"import setup: {plan.ToInstall.Count} to install, {plan.HoldIds.Count} held, layout {(preview.ApplyLayout ? "applied" : "kept")}");
         if (plan.ToInstall.Count == 0) return;
-        if (!AuthClient.HasCredentials(_settings, _catalog.DownloadServer))
+        if (!AuthClient.CanDownload(_settings, _catalog.DownloadServer))
         {
             HouseMessage.Show(this, NoCredsMsg, "Import setup", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;

@@ -122,10 +122,13 @@ struct SettingsView: View {
             Text("You'll need to paste a token again before you can install or update apps.")
         }
         .confirmationDialog("Remove server passphrase?", isPresented: $confirmingServerRemove, titleVisibility: .visible) {
-            Button("Remove", role: .destructive) { state.clearServerAuth() }
+            Button("Remove", role: .destructive) {
+                state.clearServerAuth()
+                Task { await state.refreshAll() }
+            }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("You'll need to enter the passphrase again before you can install or update apps.")
+            Text("Full releases still download without it. Development builds need it.")
         }
         // Switching modes invalidates cached release state (different credentials see different repos).
         // (single-param onChange for macOS 13 compatibility)
@@ -185,8 +188,8 @@ struct SettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text(state.hasServerAuth
-                         ? "Passphrase saved in your Keychain."
-                         : "Enter the suite passphrase (ask whoever set up your access) — downloads are disabled until you do.")
+                         ? "Passphrase saved in your Keychain. Development builds are available: switch them on under Updates."
+                         : "Full releases download without a passphrase. Enter the suite passphrase to also get development builds.")
                         .font(JBFont.body)
                         .foregroundStyle(state.hasServerAuth ? Color.jbOk : Color.jbText2)
 
@@ -268,13 +271,18 @@ struct SettingsView: View {
                     .disabled(checkingLauncher)
                 }
                 if let result = launcherResult { launcherResultView(result) }
-                if devRevealed || devChannel {
+                if devRevealed || devChannel || state.canGetDevBuilds {
                     Divider()
                     Toggle("Development builds on this Mac", isOn: $devChannel)
                         .onChange(of: devChannel) { _ in Task { await state.refreshAll() } }
                     Text("Also offer pre-release development builds (marked “dev”). They're verified exactly like releases, and a proper release always replaces them.")
                         .font(JBFont.small).foregroundStyle(Color.jbText2)
                         .fixedSize(horizontal: false, vertical: true)
+                    if devChannel && !state.canGetDevBuilds {
+                        Text("Development builds need the suite passphrase. Enter it under Download access.")
+                            .font(JBFont.small).foregroundStyle(Color.jbWarn)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
             .padding(8)

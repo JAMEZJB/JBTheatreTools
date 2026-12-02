@@ -1,6 +1,7 @@
 package com.jamesbreedon.jbtheatretools.net
 
 import com.jamesbreedon.jbtheatretools.core.AppLog
+import com.jamesbreedon.jbtheatretools.core.DownloadAccess
 import com.jamesbreedon.jbtheatretools.core.Passphrase
 import com.jamesbreedon.jbtheatretools.core.ReleasePaging
 import com.jamesbreedon.jbtheatretools.core.WhatsNewNotes
@@ -38,12 +39,17 @@ data class ReleaseInfo(
 class DownloadCancelledException : IOException("Download cancelled")
 
 class GitHubException(val kind: Kind, message: String) : IOException(message) {
-    enum class Kind { NO_RELEASE, NOT_ACCESSIBLE, UNAUTHORIZED, HTTP, ASSET_NOT_FOUND, BAD_RESPONSE, BAD_URL }
+    /** [NEEDS_PASSPHRASE]: a 401 on a request that carried no credential (the passphrase would be needed). */
+    enum class Kind { NO_RELEASE, NOT_ACCESSIBLE, UNAUTHORIZED, NEEDS_PASSPHRASE, HTTP, ASSET_NOT_FOUND, BAD_RESPONSE, BAD_URL }
 
     companion object {
         fun noRelease() = GitHubException(Kind.NO_RELEASE, "No published release found.")
         fun notAccessible() = GitHubException(Kind.NOT_ACCESSIBLE, "This token can’t access that repository.")
-        fun unauthorized() = GitHubException(Kind.UNAUTHORIZED, "The passphrase or token was not accepted.")
+        fun unauthorized() = GitHubException(Kind.UNAUTHORIZED, DownloadAccess.NOT_ACCEPTED)
+        fun needsPassphrase() = GitHubException(Kind.NEEDS_PASSPHRASE, DownloadAccess.NEEDS_PASSPHRASE)
+
+        /** A refusal: worded by whether the request carried a credential (no sign-out either way). */
+        fun refused(sentCredential: Boolean) = if (sentCredential) unauthorized() else needsPassphrase()
         fun http(code: Int) = GitHubException(Kind.HTTP, "The server returned HTTP $code.")
         fun assetNotFound(name: String) = GitHubException(Kind.ASSET_NOT_FOUND, "Release has no asset named “$name”.")
         fun badResponse() = GitHubException(Kind.BAD_RESPONSE, "Unexpected response from the release feed.")
@@ -53,9 +59,9 @@ class GitHubException(val kind: Kind, message: String) : IOException(message) {
 
 /**
  * Talks to the GitHub REST API — directly with a fine-grained PAT, or through the suite's download
- * relay with the passphrase. Both modes use the SAME endpoint shapes, because the relay forwards the
- * same paths to GitHub with its own server-side token; only the base URL and the `Authorization`
- * header differ. This mirrors the macOS `GitHubClient.swift` and the Windows `GitHubClient.cs`.
+ * relay, with the passphrase (every release) or with no credential at all (full releases only). Every
+ * mode uses the SAME endpoint shapes, because the relay forwards the same paths to GitHub with its own
+ * server-side token; only the base URL and the `Authorization` header (or its absence) differ. This mirrors the macOS `GitHubClient.swift` and the Windows `GitHubClient.cs`.
  *
  * Private release assets cannot be fetched from `browser_download_url`; the API asset endpoint is hit
  * with `Accept: application/octet-stream`, and the 302 to the signed S3 URL is followed MANUALLY with
@@ -65,6 +71,8 @@ class GitHubException(val kind: Kind, message: String) : IOException(message) {
 class GitHubClient private constructor(
     private val apiBase: String,
     private val authValue: String?,
+    /** The download server reached with no credential (full releases only), as opposed to a debug feed. */
+    private val anonymousServer: Boolean = false,
 ) {
     companion object {
         private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -101,14 +109,25 @@ class GitHubClient private constructor(
          * emulator install-path proof. Never reachable from a release build (see BuildConfig.ALLOW_DEBUG_FEED).
          */
         fun unauthenticated(base: String): GitHubClient = GitHubClient(base.trim().trimEnd('/'), null)
+
+        /**
+         * The download server with NO Authorization header: it serves full releases (not development builds) to
+         * anyone. A request it refuses comes back as [GitHubException.Kind.NEEDS_PASSPHRASE].
+         */
+        fun anonymous(serverBase: String): GitHubClient =
+            GitHubClient(serverBase.trim().trimEnd('/'), null, anonymousServer = true)
     }
 
     val isRelay: Boolean get() = apiBase != GITHUB_API
+
+    /** Whether requests carry a credential (the passphrase or a token). */
+    val sendsCredential: Boolean get() = authValue != null
 
     /** Words for the log: how this client reaches the release feed. Never a credential. */
     private val mode: String
         get() = when {
             apiBase == GITHUB_API -> "direct to GitHub" + if (authValue == null) " (no token)" else " (token)"
+            authValue == null && anonymousServer -> "through the download server (no passphrase)"
             authValue == null -> "local feed (no credential)"
             else -> "through the download server (passphrase)"
         }
@@ -157,7 +176,7 @@ class GitHubClient private constructor(
         try {
             when (val code = conn.responseCode.also { traced("latest release of $owner/$repo", conn, t0, it) }) {
                 200 -> Unit
-                401, 403 -> throw GitHubException.unauthorized()
+                401, 403 -> throw GitHubException.refused(sendsCredential)
                 404 -> throw GitHubException.noRelease()
                 else -> throw GitHubException.http(code)
             }
@@ -193,7 +212,7 @@ class GitHubClient private constructor(
                 throw e
             }) {
                 200 -> Unit
-                401 -> { traced("releases of $owner/$repo page $page", conn, t0, code); throw GitHubException.unauthorized() }
+                401 -> { traced("releases of $owner/$repo page $page", conn, t0, code); throw GitHubException.refused(sendsCredential) }
                 404 -> {
                     traced("releases of $owner/$repo page $page", conn, t0, code)
                     AppLog.current?.debug("github", "$owner/$repo: 404, this credential can't see the repository, so the app is hidden")
@@ -286,7 +305,7 @@ class GitHubClient private constructor(
                 }
                 when (code) {
                     200 -> Unit
-                    401, 403 -> throw GitHubException.unauthorized()
+                    401, 403 -> throw GitHubException.refused(sendsCredential)
                     404 -> throw GitHubException.assetNotFound("asset $assetId")
                     else -> throw GitHubException.http(code)
                 }

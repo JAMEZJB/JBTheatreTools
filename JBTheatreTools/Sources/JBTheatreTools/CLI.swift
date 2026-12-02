@@ -29,14 +29,18 @@ enum CLI {
     private static var serverBase: String?
     private static var serverPass: String?
 
-    /// True when server-relay auth is fully configured for this invocation.
-    private static var serverConfigured: Bool { serverBase != nil && serverPass != nil }
+    /// The download server without a passphrase (full releases only) for this invocation.
+    private static var serverAnonymous = false
 
-    /// The client for this invocation: the server relay when configured, else direct GitHub.
+    /// True when the download server is set up for this invocation, with or without the passphrase.
+    private static var serverConfigured: Bool { serverBase != nil && (serverPass != nil || serverAnonymous) }
+
+    /// The client for this invocation: the download server when configured, else direct GitHub.
     private static func makeClient(token: String?) -> GitHubClient {
         if let base = serverBase, let pass = serverPass {
             return GitHubClient(serverBase: base, passphrase: pass)
         }
+        if let base = serverBase, serverAnonymous { return GitHubClient(serverBase: base) }
         return GitHubClient(token: token)
     }
 
@@ -118,12 +122,15 @@ enum CLI {
             // Local verb — dispatch with no credentials resolved (and no Keychain access).
         } else if serverBase != nil || serverPass != nil {
             serverBase = serverBase ?? AppState.serverOverride ?? catalog.downloadServer
-            if serverPass == nil { serverPass = ServerAuthStore.load() }
+            if serverPass == nil, ServerAuthStore.exists() { serverPass = ServerAuthStore.load() }
+            serverAnonymous = serverPass == nil
         } else if token == nil, AppState.authMode == .server,
-                  let base = AppState.serverOverride ?? catalog.downloadServer,
-                  let pass = ServerAuthStore.load() {
+                  let base = AppState.serverOverride ?? catalog.downloadServer {
+            // The app's own setup: the saved passphrase if there is one, else the download server without it
+            // (full releases only).
             serverBase = base
-            serverPass = pass
+            if ServerAuthStore.exists() { serverPass = ServerAuthStore.load() }
+            serverAnonymous = serverPass == nil
         }
 
         switch cmd {
@@ -182,6 +189,7 @@ enum CLI {
                         } else { o["status"] = "no-release" }
                     } catch GitHubError.notAccessible { o["status"] = "no-access" }
                     catch GitHubError.unauthorized { o["status"] = "unauthorized" }
+                    catch GitHubError.needsPassphrase { o["status"] = "needs-passphrase" }
                     catch { o["status"] = "error"; o["error"] = error.localizedDescription }
                 }
                 apps.append(o)
@@ -220,7 +228,9 @@ enum CLI {
                     } catch GitHubError.notAccessible {
                         latest = "—"; note = "HIDDEN — token has no access to this repo"
                     } catch GitHubError.unauthorized {
-                        latest = "—"; note = "token invalid or expired"
+                        latest = "—"; note = "passphrase or token not accepted"
+                    } catch GitHubError.needsPassphrase {
+                        latest = "—"; note = "needs the suite passphrase (--server-pass)"
                     } catch {
                         latest = "error"; note = error.localizedDescription
                     }
@@ -392,7 +402,7 @@ enum CLI {
         case ReleaseDownload.Failure.badAssetName: return ExitCode.usage
         case is ReleaseDownload.Failure, is Minisign.VerifyError:
             return ExitCode.rejected
-        case GitHubError.unauthorized, GitHubError.notAccessible: return ExitCode.noAccess
+        case GitHubError.unauthorized, GitHubError.needsPassphrase, GitHubError.notAccessible: return ExitCode.noAccess
         case GitHubError.noRelease, GitHubError.assetNotFound: return ExitCode.notFound
         case is GitHubError, is URLError: return ExitCode.download
         default: return ExitCode.failed
@@ -608,7 +618,8 @@ enum CLI {
 
         Options: --token <pat>       GitHub PAT (else $GITHUB_TOKEN, else Keychain)
                  --server <url>      Download-server (relay) base URL — use instead of a token
-                 --server-pass <p>   Suite passphrase for --server (else the saved Keychain one)
+                 --server-pass <p>   Suite passphrase for --server (else the saved Keychain one; without one,
+                                     the download server gives full releases only)
                  --tag <vX.Y.Z>      Install a specific release (with --install)
                  --to-applications   Install into the Applications folder (with --install)
                  --edition <e>       An app's Light or Full edition (light / full; default: its first) — with
