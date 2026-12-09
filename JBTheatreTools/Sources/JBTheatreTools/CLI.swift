@@ -788,7 +788,11 @@ enum CLI {
                     lock is on · 2 the passphrase is wrong or needed · 4 the backup can't be opened · 5 an app was
                     open (close it, retry) · 64 no file given · 130 stopped by Ctrl+C: the app being restored
                     finishes, the rest are not touched; a second Ctrl+C while the backup is still being opened
-                    stops at once
+                    stops at once; a second Ctrl+C stops an app whose restore has run 30 s or more (its settings
+                    may be only partly restored)
+        Exit codes (--backup-all): 0 saved · 1 an app failed, or nothing could be saved · 64 no file given ·
+                    130 stopped by Ctrl+C: the app being backed up finishes, the rest are skipped and no backup
+                    file is written; a second Ctrl+C stops at once (the unfinished backup is removed)
         """)
     }
 

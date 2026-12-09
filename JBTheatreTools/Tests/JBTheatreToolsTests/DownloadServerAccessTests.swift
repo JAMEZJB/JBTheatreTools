@@ -241,7 +241,7 @@ final class DownloadServerAccessTests: XCTestCase {
     // MARK: - Scheduled checks and the global message
 
     func testScheduledChecksRunWithNoPassphraseSaved() {
-        // No passphrase saved: nothing to read from the Keychain, so a scheduled check may run.
+        // No passphrase saved: no secret to read (and no prompt), so a scheduled check may run.
         XCTAssertTrue(AppState.scheduledCheckReady(mode: .server, tokenInMemory: false, passphraseSaved: false, passphraseInMemory: false))
         // Saved and already read this session: may run.
         XCTAssertTrue(AppState.scheduledCheckReady(mode: .server, tokenInMemory: false, passphraseSaved: true, passphraseInMemory: true))
@@ -311,7 +311,7 @@ final class DownloadServerAccessTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: dest), Data("untrusted comment: placeholder".utf8))
     }
 
-    // MARK: - The window's self-update client (never a Keychain read)
+    // MARK: - The window's self-update client (never a secret read)
 
     func testTheSelfUpdateClientUsesTheServerWithoutAPassphraseWhenNoneIsSaved() {
         let base = "https://downloads.example.invalid/ghapi"
@@ -323,7 +323,7 @@ final class DownloadServerAccessTests: XCTestCase {
         XCTAssertEqual(AppState.cachedClientChoice(mode: .server, cachedToken: nil, serverBase: base,
                                                    passphraseSaved: true, cachedPassphrase: "placeholder phrase"),
                        .server(base, passphrase: "placeholder phrase"))
-        // Saved but not read yet: no Keychain read from here, so GitHub unauthenticated as before.
+        // Saved but not read yet: no secret read (and no prompt) from here, so GitHub unauthenticated as before.
         XCTAssertEqual(AppState.cachedClientChoice(mode: .server, cachedToken: nil, serverBase: base,
                                                    passphraseSaved: true, cachedPassphrase: nil),
                        .github(token: nil))
@@ -334,5 +334,111 @@ final class DownloadServerAccessTests: XCTestCase {
         XCTAssertEqual(AppState.cachedClientChoice(mode: .token, cachedToken: "placeholder-token", serverBase: base,
                                                    passphraseSaved: false, cachedPassphrase: nil),
                        .github(token: "placeholder-token"))
+    }
+
+    // MARK: - A saved passphrase that macOS won't hand over
+
+    /// A stand-in for the Keychain that answers "denied" (the person refused the prompt) until told otherwise, and counts
+    /// its reads. No test here touches the real Keychain.
+    private final class DeniedStore {
+        var answer: PassphraseRead = .denied(errSecUserCanceled)
+        private(set) var reads = 0
+        private var cache: String?
+        lazy var store = PassphraseStore(cached: { [unowned self] in cache }, read: { [unowned self] in
+            reads += 1
+            if case .passphrase(let p) = answer { cache = p }
+            return answer
+        })
+    }
+
+    func testADeniedReadKeepsScheduledChecksForFullReleasesWithoutAPassphraseAndNoSecondRead() async throws {
+        let keychain = DeniedStore()
+        var logged: [String] = []
+        let access = PassphraseAccess(store: keychain.store, log: { logged.append($0) })
+        let stand = try Stand(status: 200, body: "[]")
+        defer { stand.stop() }
+
+        // At start the passphrase is saved but not read: a scheduled check waits for the window's own check.
+        XCTAssertFalse(AppState.scheduledCheckReady(mode: .server, tokenInMemory: false, passphraseSaved: true,
+                                                    passphraseInMemory: false, passphraseDenied: access.denied))
+        // The window's check reads it once; macOS refuses. That check still asks, without a passphrase.
+        _ = try await AppState.serverClient(base: stand.base, saved: true, access: access)
+            .releasesPage(owner: "example", repo: "demo", page: 1)
+        XCTAssertEqual(keychain.reads, 1)
+        XCTAssertTrue(access.denied)
+        XCTAssertFalse(hasAuthorizationHeader(stand.request), stand.request)
+        XCTAssertEqual(logged.count, 1, "logged once")
+
+        // Scheduled checks keep running: ready, and they ask without a passphrase, with no second read (no dialog).
+        XCTAssertTrue(AppState.scheduledCheckReady(mode: .server, tokenInMemory: false, passphraseSaved: true,
+                                                   passphraseInMemory: false, passphraseDenied: access.denied))
+        for _ in 0..<3 {
+            _ = try await AppState.serverClient(base: stand.base, saved: true, access: access)
+                .releasesPage(owner: "example", repo: "demo", page: 1)
+            XCTAssertFalse(hasAuthorizationHeader(stand.request), stand.request)
+        }
+        XCTAssertEqual(keychain.reads, 1, "no second Keychain read until Try Again")
+        XCTAssertEqual(logged.count, 1, "logged once")
+        // The self-update client goes to the download server without one, too.
+        XCTAssertEqual(AppState.cachedClientChoice(mode: .server, cachedToken: nil, serverBase: stand.base, passphraseSaved: true,
+                                                   cachedPassphrase: nil, passphraseDenied: access.denied),
+                       .server(stand.base, passphrase: nil))
+        XCTAssertEqual(PassphraseAccess.deniedLine,
+                       "macOS didn't allow the launcher to read its saved passphrase, so development builds aren't checked.")
+    }
+
+    func testTryAgainReadsExactlyOnceAndAReadPassphraseIsSentAfterIt() async throws {
+        let keychain = DeniedStore()
+        let access = PassphraseAccess(store: keychain.store, log: { _ in })
+        XCTAssertNil(access.passphrase())
+        XCTAssertEqual(keychain.reads, 1)
+        // Try Again, still refused: one read, and the refusal stands again (nothing more is read by itself).
+        XCTAssertFalse(access.tryAgain())
+        XCTAssertEqual(keychain.reads, 2)
+        XCTAssertTrue(access.denied)
+        XCTAssertNil(access.passphrase())
+        XCTAssertEqual(keychain.reads, 2)
+        // Try Again, allowed this time: one read; from then on the passphrase is sent, with no further reads.
+        keychain.answer = .passphrase("placeholder phrase")
+        XCTAssertTrue(access.tryAgain())
+        XCTAssertEqual(keychain.reads, 3)
+        XCTAssertFalse(access.denied)
+        let stand = try Stand(status: 200, body: "[]")
+        defer { stand.stop() }
+        _ = try await AppState.serverClient(base: stand.base, saved: true, access: access)
+            .releasesPage(owner: "example", repo: "demo", page: 1)
+        XCTAssertTrue(hasAuthorizationHeader(stand.request))
+        XCTAssertEqual(keychain.reads, 3)
+    }
+
+    func testNothingSavedIsNoneNotDeniedAndIsNeverRead() {
+        let keychain = DeniedStore()
+        keychain.answer = .none
+        let access = PassphraseAccess(store: keychain.store, log: { _ in XCTFail("nothing to say") })
+        XCTAssertNil(access.passphrase())
+        XCTAssertFalse(access.denied, "none saved is not a refusal")
+        let unread = DeniedStore()
+        let quiet = PassphraseAccess(store: unread.store, log: { _ in })
+        _ = AppState.serverClient(base: "https://downloads.example.invalid/ghapi", saved: false, access: quiet)
+        XCTAssertEqual(unread.reads, 0, "no passphrase saved: the secret is never read")
+        // A new passphrase saved (or one restored) ends a refusal.
+        XCTAssertNil(quiet.passphrase())
+        XCTAssertTrue(quiet.denied)
+        quiet.reset()
+        XCTAssertFalse(quiet.denied)
+    }
+
+    /// The tests run without the Keychain: none of them reaches the real store (its reads, the window's default
+    /// access, or Security calls).
+    func testNoTestTouchesTheRealKeychain() throws {
+        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let banned = ["ServerAuthStore" + ".", "TokenStore" + ".", "WebTriggerStore" + ".exists", "WebTriggerStore" + ".load",
+                      "WebTriggerStore" + ".readForHiddenCopy", "WebTriggerStore" + ".save", "WebTriggerStore" + ".clear",
+                      "SecItem" + "Copy", "SecItem" + "Add", "SecItem" + "Update", "SecItem" + "Delete",
+                      "PassphraseStore" + ".keychain", "PassphraseAccess" + "()"]
+        for file in try FileManager.default.contentsOfDirectory(atPath: dir.path) where file.hasSuffix(".swift") {
+            let text = try String(contentsOf: dir.appendingPathComponent(file), encoding: .utf8)
+            for word in banned { XCTAssertFalse(text.contains(word), "\(file) uses \(word)") }
+        }
     }
 }

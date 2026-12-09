@@ -320,13 +320,16 @@ final class SharedShowLock: @unchecked Sendable {
     }
 
     /// The real claude.json (or a stand-in path, for tests): a patient write (2 s for claude.json.lock), a quick one for
-    /// activation (about 60 ms), its reader, its stamp, the damaged check and the replace.
-    static func claudeFile(at url: URL? = nil) -> SharedShowLock {
-        SharedShowLock(write: { ClaudeSettingsFile.setSuiteShowLock($0, at: url ?? ClaudeSettingsFile.url, onlyIfStamp: $1) },
+    /// activation (about 60 ms), its reader, its stamp, the damaged check and the replace. `clock` measures both waits
+    /// (a test's stand-in counts tries instead of timing them).
+    static func claudeFile(at url: URL? = nil, clock: SettingsFileLock.Clock = .real) -> SharedShowLock {
+        SharedShowLock(write: { ClaudeSettingsFile.setSuiteShowLock($0, at: url ?? ClaudeSettingsFile.url, onlyIfStamp: $1,
+                                                                     clock: clock) },
                        read: { ClaudeSettingsFile.suiteShowLock(at: url ?? ClaudeSettingsFile.url) },
                        stamp: { ClaudeSettingsFile.stamp(at: url ?? ClaudeSettingsFile.url) },
                        writeOnce: { ClaudeSettingsFile.setSuiteShowLock($0, at: url ?? ClaudeSettingsFile.url,
-                                                                        lockWait: SettingsFileLock.quickWait, onlyIfStamp: $1) },
+                                                                        lockWait: SettingsFileLock.quickWait, onlyIfStamp: $1,
+                                                                        clock: clock) },
                        isDamaged: { ClaudeSettingsFile.isDamaged(at: url ?? ClaudeSettingsFile.url) },
                        replace: { ClaudeSettingsFile.replaceDamaged(showLock: $0, at: url ?? ClaudeSettingsFile.url) })
     }
@@ -588,6 +591,13 @@ final class SharedShowLock: @unchecked Sendable {
             pending = nil
         }
         return ok
+    }
+
+    /// Runs `done` on the callback queue once every write already on its way has ended and its outcome has been
+    /// handed on (writes take turns on one queue, and each hands its outcome to the callback queue before it ends). The
+    /// hidden copy waits for this before it exits, so a write it started finishes or gives up first.
+    func afterWrites(_ done: @escaping () -> Void) {
+        writes.async { [callbacks] in callbacks.async(execute: done) }
     }
 
     /// The launcher's lock was set from claude.json itself: there is nothing left to write.

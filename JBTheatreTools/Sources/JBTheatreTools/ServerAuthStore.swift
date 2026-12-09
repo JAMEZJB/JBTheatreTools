@@ -24,7 +24,8 @@ enum ServerAuthStore {
         ]
     }
 
-    /// Whether a passphrase is saved — does NOT return the secret, so it never triggers the prompt.
+    /// Whether a passphrase is saved. It is still a Keychain query, but for the item's attributes only: no secret is
+    /// read, so no prompt appears.
     static func exists() -> Bool {
         if cachedPassphrase != nil { return true }
         var query = baseQuery
@@ -32,21 +33,28 @@ enum ServerAuthStore {
         return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
     }
 
-    /// Returns the passphrase, reading the Keychain at most once per launch. May trigger the OS
-    /// prompt on the first call after a version update (same cdhash behaviour as the PAT).
+    /// Returns the passphrase, reading the Keychain at most once per launch once read. May trigger the OS
+    /// prompt on the first call after a version update (same cdhash behaviour as the PAT). Nil when none is saved or
+    /// it couldn't be read (`read()` tells the two apart).
     static func load() -> String? {
-        if let cached = cachedPassphrase { return cached }
+        if case .passphrase(let pass) = read() { return pass }
+        return nil
+    }
+
+    /// Reads the secret (the cached copy once it has been read): may raise the macOS prompt. A saved item that macOS
+    /// wouldn't hand over (the person denied the prompt, or the read failed) is `.denied`, never "none saved".
+    static func read() -> PassphraseRead {
+        if let cached = cachedPassphrase { return .passphrase(cached) }
         var query = baseQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess,
-              let data = item as? Data,
-              let pass = String(data: data, encoding: .utf8),
-              !pass.isEmpty else { return nil }
+        if status == errSecItemNotFound { return .none }
+        guard status == errSecSuccess else { return .denied(status) }
+        guard let data = item as? Data, let pass = String(data: data, encoding: .utf8), !pass.isEmpty else { return .none }
         cachedPassphrase = pass
-        return pass
+        return .passphrase(pass)
     }
 
     @discardableResult
@@ -69,4 +77,70 @@ enum ServerAuthStore {
         SecItemDelete(baseQuery as CFDictionary)
         cachedPassphrase = nil
     }
+}
+
+/// What reading the saved passphrase's secret came to.
+enum PassphraseRead: Equatable {
+    case passphrase(String)
+    /// None is saved.
+    case none
+    /// One is saved, but macOS didn't hand it over: the person denied the Keychain prompt (or the read failed).
+    case denied(OSStatus)
+}
+
+/// Where the window's passphrase comes from: the Keychain, or a test's stand-in (tests never touch the Keychain).
+struct PassphraseStore {
+    /// Already read this session: no Keychain call.
+    var cached: () -> String?
+    /// The secret itself: may raise the macOS prompt.
+    var read: () -> PassphraseRead
+
+    static let keychain = PassphraseStore(cached: { ServerAuthStore.cachedPassphrase }, read: { ServerAuthStore.read() })
+}
+
+/// The saved passphrase as the window uses it in one session. The download server serves full releases without a
+/// passphrase; only development builds need it. So a read that macOS refuses (the person denied the Keychain prompt)
+/// isn't asked again by itself: checks, scheduled ones included, go on for full releases without the passphrase, no
+/// further Keychain dialog appears this session, the refusal is logged once, and Settings → Download access says so
+/// with Try Again, which reads once more on the person's click. Used on the main actor.
+final class PassphraseAccess {
+    static let deniedLine = "macOS didn't allow the launcher to read its saved passphrase, so development builds aren't checked."
+
+    private let store: PassphraseStore
+    private let log: (String) -> Void
+    /// The saved passphrase couldn't be read this session: nothing reads it again until Try Again (or a new one is saved).
+    private(set) var denied = false
+
+    init(store: PassphraseStore = .keychain, log: @escaping (String) -> Void = { AppLog.shared.warn("auth", $0) }) {
+        self.store = store
+        self.log = log
+    }
+
+    /// The passphrase for a check: the copy already read, else one read of the Keychain (a possible prompt), but none
+    /// at all after a refusal this session (nil: the check goes on without it, full releases only).
+    func passphrase() -> String? {
+        if let pass = store.cached() { return pass }
+        guard !denied else { return nil }
+        switch store.read() {
+        case .passphrase(let pass):
+            return pass
+        case .none:
+            return nil
+        case .denied(let status):
+            denied = true
+            log("macOS didn't allow the launcher to read its saved download passphrase (status \(status)): checks go on "
+                + "for full releases without it; development builds aren't checked until Try Again in Settings")
+            return nil
+        }
+    }
+
+    /// Settings' Try Again, on the person's click: exactly one more read. True when the passphrase was read.
+    @discardableResult
+    func tryAgain() -> Bool {
+        denied = false
+        return passphrase() != nil
+    }
+
+    /// A passphrase was saved, removed or restored: a refusal of the old one no longer stands.
+    func reset() { denied = false }
 }

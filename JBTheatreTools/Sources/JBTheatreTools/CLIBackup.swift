@@ -61,28 +61,54 @@ extension CLI {
             }
         }
         if cmd == "--backup-all" {
+            // The apps export into a staging folder under a scratch folder of this run's own. Ctrl+C is
+            // `BackupInterrupt`'s (the same on Windows): the app being backed up finishes, and no backup file is written.
+            let scratch = FileManager.default.temporaryDirectory
+                .appendingPathComponent("jbtt-backup-cli-\(UUID().uuidString)", isDirectory: true)
+            do { try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
+            catch {
+                fputs("error: The apps' settings couldn't be gathered in a temporary folder (\(error.localizedDescription)). No backup file was written.\n", stderr)
+                return 1
+            }
+            let interrupt = BackupInterrupt(folder: scratch)
+            interrupt.install()
+            defer { interrupt.finish() }
+            let total = targets.count + (noLauncher ? 0 : 1)
+            var stoppedMessage: String?
             runBlockingBackup {
                 var chosen: [(target: BackupTarget, slot: BackupSlot)] = []
                 var lines: [SuiteBackupLine] = []
-                for t in targets {
-                    let (slot, probe) = await SuiteBackup.probe(t)
-                    if let slot { chosen.append((t, slot)); continue }
-                    switch probe {
-                    case .failed(let m): lines.append(SuiteBackupLine(id: t.id, name: t.name, state: .failed, detail: [m]))
-                    default: lines.append(SuiteBackupLine(id: t.id, name: t.name, state: .unsupported,
-                                                          detail: [SettingsCLIClassify.unsupportedMessage]))
-                    }
-                }
                 do {
+                    for (index, t) in targets.enumerated() {
+                        if interrupt.flag.isCancelled {
+                            throw BackupStopped(lines: BackupInterrupt.notReached(targets.dropFirst(index).map { ($0.id, $0.name) },
+                                                                                  launcher: !noLauncher),
+                                                exported: 0)
+                        }
+                        let (slot, probe) = await SuiteBackup.probe(t, child: interrupt.child)
+                        if let slot { chosen.append((t, slot)); continue }
+                        switch probe {
+                        case .failed(let m): lines.append(SuiteBackupLine(id: t.id, name: t.name, state: .failed, detail: [m]))
+                        default: lines.append(SuiteBackupLine(id: t.id, name: t.name, state: .unsupported,
+                                                              detail: [SettingsCLIClassify.unsupportedMessage]))
+                        }
+                    }
                     lines += try await SuiteBackup.backUpAll(chosen, includeLauncher: !noLauncher, prefs: prefs, secrets: secrets,
                                                              launcherVersion: version, includeSecrets: includeSecrets,
-                                                             passphrase: pass, dest: url)
+                                                             passphrase: pass, dest: url, interrupt: interrupt)
                     print("Saved \(url.path)")
+                } catch let stop as BackupStopped {
+                    lines += stop.lines   // after the apps that couldn't take part: those reached, then those not
+                    stoppedMessage = BackupInterrupt.stoppedMessage(done: stop.exported, total: total)
                 } catch {
                     fputs("error: \(error.localizedDescription)\n", stderr)
                     code = 1
                 }
                 show(lines)
+            }
+            if let stoppedMessage {
+                fputs("\(stoppedMessage)\n", stderr)
+                return BackupInterrupt.exitCode
             }
             return code
         }
@@ -141,7 +167,8 @@ extension CLI {
                 }
             } }
             let done = await restoreParts(apps, opened: opened, targets: targets, interrupt: interrupt, restore: { app, t in
-                await SuiteBackup.restoreApp(file: opened.url(app.file), slots: t.slots, passphrase: pass, restoreSecrets: !noSecrets)
+                await SuiteBackup.restoreApp(file: opened.url(app.file), slots: t.slots, passphrase: pass, restoreSecrets: !noSecrets,
+                                             child: interrupt.child)
             }, launcher: launcher)
             show(done.lines)
             tally = done.tally
@@ -246,66 +273,103 @@ struct RestoreTally: Equatable {
     var stoppedMessage: String { "Stopped: restored \(handled) of \(total); the rest were not touched." }
 }
 
-/// Ctrl+C during `--restore-all`, the same on Windows (`RestoreInterrupt` in SuiteBackup.cs):
-/// - the first, while the backup is being opened, stops the opening (which removes what it unpacked) and the command
-///   ends with 130 and nothing changed;
-/// - the first, once apps are being restored, lets the app being restored now finish (never half-restored), skips the
-///   rest, removes the scratch folder and ends with 130: "Stopped: restored N of M; the rest were not touched.";
-/// - a second while opening removes the scratch folder (the unpacked copy) and ends with 130 at once;
-/// - a second once apps are being restored is noted, and the current app still finishes.
-/// `press()` is the decision, without the signal, so it can be tested; `install()` wires it to SIGINT.
-final class RestoreInterrupt: @unchecked Sendable {
+/// The app process a backup or restore is running now (the command line runs one at a time), so a Ctrl+C can stop it.
+/// The app runs in a process group of its own, so the terminal's Ctrl+C never reaches it: stopping it is the launcher's
+/// call (`CommandInterrupt`). The same on Windows (`RunningChild` in SuiteBackup.cs).
+final class RunningChild: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopper: (() -> Void)?
+    private var since: Date?
+
+    /// An app started; `stop` stops it (and waits for it to go).
+    func began(at: Date = Date(), stop: @escaping () -> Void) {
+        lock.lock(); stopper = stop; since = at; lock.unlock()
+    }
+
+    /// It has exited.
+    func ended() {
+        lock.lock(); stopper = nil; since = nil; lock.unlock()
+    }
+
+    /// How long the app running now has run; nil when none is.
+    func runningFor(now: Date = Date()) -> TimeInterval? {
+        lock.lock(); defer { lock.unlock() }
+        return since.map { now.timeIntervalSince($0) }
+    }
+
+    /// Stops the app running now. False when none is.
+    @discardableResult func stop() -> Bool {
+        lock.lock(); let s = stopper; lock.unlock()
+        guard let s else { return false }
+        s()
+        return true
+    }
+}
+
+/// Ctrl+C on the command line, shared by `--restore-all` (`RestoreInterrupt`) and `--backup-all` (`BackupInterrupt`);
+/// the same on Windows (SuiteBackup.cs). The first Ctrl+C always lets the app running now finish (`flag` is set and the
+/// work stops at its next safe point); what a second one does is each command's. `press()` is the decision, without the
+/// signal, and `act(_:)` what follows from it besides the notice, so both can be tested; `install()` wires them to SIGINT.
+class CommandInterrupt: @unchecked Sendable {
     enum Action: Equatable {
         /// Let the work stop by itself at the next point it may (`flag` is set).
         case stopSoon
-        /// Remove the folder and exit 130 now.
+        /// Stop the app running now, remove the folder and exit 130 now.
         case exitNow
         /// An app is being restored: it finishes first.
         case keepFinishing
+        /// An app is being restored, but it has run far longer than a restore takes: the launcher stops it.
+        case stopApp
     }
 
     static let exitCode: Int32 = 130
-    static let nothingChanged = "Stopped. Nothing was changed."
-    static let notReached = "Not restored: stopped (Ctrl+C)."
 
+    /// This run's scratch folder: everything the command unpacks or gathers goes under it.
     let folder: URL
     let flag = CancelFlag()
-    private let lock = NSLock()
+    /// The app (or ditto) running now.
+    let child = RunningChild()
+    let lock = NSLock()
     private var presses = 0
-    private var restoring = false
+    private var extra: [URL] = []
     private var source: DispatchSourceSignal?
     private var previous: sig_t?
 
     init(folder: URL) { self.folder = folder }
-
-    /// Apps are about to be restored: from now on a second Ctrl+C no longer ends the command at once. False when a
-    /// Ctrl+C already came (nothing is restored then).
-    func beginRestoring() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        if flag.isCancelled { return false }
-        restoring = true
-        return true
-    }
 
     /// One Ctrl+C: what to do about it.
     func press() -> Action {
         lock.lock(); defer { lock.unlock() }
         presses += 1
         flag.cancel()
-        if presses == 1 { return .stopSoon }
-        return restoring ? .keepFinishing : .exitNow
+        return decide(presses: presses)
     }
 
+    /// The command's rule (called with `lock` held).
+    func decide(presses: Int) -> Action { presses == 1 ? .stopSoon : .exitNow }
+
     /// What the command says on stderr for `action`.
-    func notice(_ action: Action) -> String {
-        lock.lock(); let restoring = restoring; lock.unlock()
+    func notice(_ action: Action) -> String { "" }
+
+    /// What `action` does besides its notice: `stopApp` stops the app running now; `exitNow` stops it too and removes
+    /// the folder (and `alsoRemove`'s files). True = the command must now exit 130.
+    func act(_ action: Action) -> Bool {
         switch action {
-        case .stopSoon:
-            return restoring ? "Stopping after the app being restored now\u{2026}"
-                             : "Stopping\u{2026} (Ctrl+C again to stop at once)"
-        case .exitNow: return "Stopped. The unpacked backup was removed. Nothing was changed."
-        case .keepFinishing: return "Still finishing the app being restored now; the command stops after it."
+        case .stopApp:
+            child.stop()
+            return false
+        case .exitNow:
+            child.stop()
+            cleanUp()
+            return true
+        case .stopSoon, .keepFinishing:
+            return false
         }
+    }
+
+    /// A file outside the folder that `cleanUp()` removes too (a backup's temporary file next to its destination).
+    func alsoRemove(_ url: URL) {
+        lock.lock(); extra.append(url); lock.unlock()
     }
 
     /// Catches SIGINT from now on.
@@ -316,21 +380,20 @@ final class RestoreInterrupt: @unchecked Sendable {
             guard let self else { return }
             let action = self.press()
             fputs("\n\(self.notice(action))\n", stderr)
-            if action == .exitNow {
-                self.cleanUp()
-                exit(Self.exitCode)
-            }
+            if self.act(action) { exit(Self.exitCode) }
         }
         s.resume()
         source = s
     }
 
-    /// Removes the folder. A file being written as it goes can make one removal miss it, so it is tried a few times.
+    /// Removes the folder (and `alsoRemove`'s files). A file being written as it goes can make one removal miss it, so
+    /// it is tried a few times.
     func cleanUp() {
         let fm = FileManager.default
+        lock.lock(); let all = [folder] + extra; lock.unlock()
         for _ in 0..<20 {
-            try? fm.removeItem(at: folder)
-            if !fm.fileExists(atPath: folder.path) { return }
+            for url in all { try? fm.removeItem(at: url) }
+            if !all.contains(where: { fm.fileExists(atPath: $0.path) }) { return }
             usleep(50_000)
         }
     }
@@ -343,4 +406,90 @@ final class RestoreInterrupt: @unchecked Sendable {
         previous = nil
         cleanUp()
     }
+}
+
+/// Ctrl+C during `--restore-all`, the same on Windows (`RestoreInterrupt` in SuiteBackup.cs):
+/// - the first, while the backup is being opened, stops the opening (which removes what it unpacked) and the command
+///   ends with 130 and nothing changed;
+/// - the first, once apps are being restored, lets the app being restored now finish (never half-restored), skips the
+///   rest, removes the scratch folder and ends with 130: "Stopped: restored N of M; the rest were not touched.";
+/// - a second while opening removes the scratch folder (the unpacked copy) and ends with 130 at once;
+/// - a second once apps are being restored is noted, and the current app still finishes, unless it has already run
+///   `patience` (far longer than a restore takes): then the launcher stops it, and its line says it may be only partly
+///   restored. Past `SuiteBackup.runTimeout` it is stopped anyway.
+final class RestoreInterrupt: CommandInterrupt, @unchecked Sendable {
+    static let nothingChanged = "Stopped. Nothing was changed."
+    static let notReached = "Not restored: stopped (Ctrl+C)."
+    /// How long an app's restore may run before a second Ctrl+C stops it.
+    static let patience: TimeInterval = 30
+
+    private var restoring = false
+
+    /// Apps are about to be restored: from now on a second Ctrl+C no longer ends the command at once. False when a
+    /// Ctrl+C already came (nothing is restored then).
+    func beginRestoring() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if flag.isCancelled { return false }
+        restoring = true
+        return true
+    }
+
+    override func decide(presses: Int) -> Action {
+        if presses == 1 { return .stopSoon }
+        guard restoring else { return .exitNow }
+        if let ran = child.runningFor(), ran >= Self.patience { return .stopApp }
+        return .keepFinishing
+    }
+
+    override func notice(_ action: Action) -> String {
+        lock.lock(); let restoring = restoring; lock.unlock()
+        switch action {
+        case .stopSoon:
+            return restoring ? "Stopping after the app being restored now\u{2026}"
+                             : "Stopping\u{2026} (Ctrl+C again to stop at once)"
+        case .exitNow: return "Stopped. The unpacked backup was removed. Nothing was changed."
+        case .keepFinishing:
+            let still = "Still finishing the app being restored now; the command stops after it."
+            return child.runningFor() == nil ? still
+                : still + " If it is still running after \(Int(Self.patience)) s, Ctrl+C again stops it."
+        case .stopApp:
+            return "Stopping the app being restored now: it was still running after \(Int(Self.patience)) s, so its settings may be only partly restored."
+        }
+    }
+}
+
+/// Ctrl+C during `--backup-all`, the same on Windows (`BackupInterrupt` in SuiteBackup.cs):
+/// - the first lets the app being backed up now finish, skips the rest, writes no backup file (nothing at the
+///   destination, no temporary file next to it), removes the staging folder and ends with 130:
+///   "Stopped: backed up N of M; no backup file was written.";
+/// - a second stops the app running now (an export only reads its settings), removes the staging folder and the
+///   temporary file, and ends with 130 at once.
+final class BackupInterrupt: CommandInterrupt, @unchecked Sendable {
+    static let notReached = "Not backed up: stopped (Ctrl+C)."
+
+    /// "Stopped: backed up N of M; …": N apps' exports ran before the stop; M is every part the run would back up (the
+    /// installed apps that take part, and the launcher's own settings).
+    static func stoppedMessage(done: Int, total: Int) -> String {
+        "Stopped: backed up \(done) of \(total); no backup file was written."
+    }
+
+    /// The lines for the parts a stop left out.
+    static func notReached(_ apps: [(id: String, name: String)], launcher: Bool) -> [SuiteBackupLine] {
+        apps.map { SuiteBackupLine(id: $0.id, name: $0.name, state: .skipped, detail: [notReached]) }
+            + (launcher ? [SuiteBackupLine(id: SuiteBackup.launcherId, name: SuiteBackup.launcherName, state: .skipped,
+                                           detail: [notReached])] : [])
+    }
+
+    override func notice(_ action: Action) -> String {
+        switch action {
+        case .exitNow: return "Stopped. The unfinished backup was removed; no backup file was written."
+        default: return "Stopping after the app being backed up now\u{2026} (Ctrl+C again to stop at once)"
+        }
+    }
+}
+
+/// `--backup-all` stopped by Ctrl+C: what each part came to, and how many apps' exports ran.
+struct BackupStopped: Error {
+    let lines: [SuiteBackupLine]
+    let exported: Int
 }

@@ -190,11 +190,23 @@ struct SettingsView: View {
                         .foregroundStyle(Color.jbText2)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text(state.hasServerAuth
-                         ? "Passphrase saved in your Keychain. Development builds are available: switch them on under Updates."
-                         : "Full releases download without a passphrase. Enter the suite passphrase to also get development builds.")
-                        .font(JBFont.body)
-                        .foregroundStyle(state.hasServerAuth ? Color.jbOk : Color.jbText2)
+                    if state.hasServerAuth && state.passphraseDenied {
+                        // macOS refused the Keychain read this session: full releases are still checked; one more read
+                        // only when the person asks for it.
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(PassphraseAccess.deniedLine)
+                                .font(JBFont.body)
+                                .foregroundStyle(Color.jbWarn)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button("Try Again") { state.retryPassphraseRead() }
+                        }
+                    } else {
+                        Text(state.hasServerAuth
+                             ? "Passphrase saved in your Keychain. Development builds are available: switch them on under Updates."
+                             : "Full releases download without a passphrase. Enter the suite passphrase to also get development builds.")
+                            .font(JBFont.body)
+                            .foregroundStyle(state.hasServerAuth ? Color.jbOk : Color.jbText2)
+                    }
 
                     SecureField("Suite passphrase…", text: $serverPassField)
                         .textFieldStyle(.roundedBorder)

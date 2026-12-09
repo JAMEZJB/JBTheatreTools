@@ -223,7 +223,9 @@ The apps' source code is private; their builds are not. By default the launcher 
 download server**, which serves every **full release** to anyone, with **no passphrase and no GitHub
 token**. **Development builds** (pre-releases, marked "dev") need the suite **passphrase**: enter it
 once in Settings → Download access (ask the suite owner), then switch on Development builds. Without
-it the launcher works normally and offers full releases only. A **GitHub token** mode (paste a
+it the launcher works normally and offers full releases only. On a Mac, if macOS doesn't let the launcher read its
+saved passphrase (the Keychain dialog was denied), checks go on for full releases, no further Keychain dialog appears
+in that session, and Settings → Download access says so with **Try Again**. A **GitHub token** mode (paste a
 fine-grained PAT, Contents: read) remains available in Settings → Download access, and machines
 that already have a token keep using it.
 

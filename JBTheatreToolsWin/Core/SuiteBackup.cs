@@ -110,12 +110,12 @@ public static class SuiteBackup
     // ── Back up all / Restore all ───────────────────────────────────────────────────────────────────
 
     /// <summary>Asks each installed edition in turn (Full first) until one answers; the one that did is used.</summary>
-    public static async Task<(BackupSlot? Slot, AppProbe Probe)> ProbeAsync(BackupTarget target)
+    public static async Task<(BackupSlot? Slot, AppProbe Probe)> ProbeAsync(BackupTarget target, RunningChild? child = null)
     {
         AppProbe last = AppProbe.Unsupported();
         foreach (var slot in target.Slots)
         {
-            var r = await SettingsCli.RunAsync(slot.Executable, new[] { "--settings-describe" }, null, DescribeTimeout).ConfigureAwait(false);
+            var r = await SettingsCli.RunAsync(slot.Executable, new[] { "--settings-describe" }, null, DescribeTimeout, child).ConfigureAwait(false);
             var p = SettingsCli.Describe(r);
             if (p.State == AppProbeState.Ready) return (slot, p);
             last = p;
@@ -124,30 +124,41 @@ public static class SuiteBackup
     }
 
     /// <summary>Runs every chosen app's export into one bundle at <paramref name="dest"/>, plus the launcher's own
-    /// settings when asked. A line per app; throws only when nothing at all could be saved.</summary>
+    /// settings when asked. A line per app; throws only when nothing at all could be saved.
+    /// <paramref name="interrupt"/> (the command line's Ctrl+C): the staging folder goes under its folder, each app runs
+    /// as its running child, and once it is cancelled the app being backed up finishes, nothing else runs, no backup
+    /// file is written and <see cref="BackupStoppedException"/> is thrown (the staging folder is removed either way).</summary>
     public static async Task<List<BackupLine>> BackUpAllAsync(IReadOnlyList<(BackupTarget Target, BackupSlot Slot)> chosen,
         bool includeLauncher, ILauncherPrefs prefs, ILauncherSecrets secrets, string launcherVersion, bool includeSecrets,
-        string? passphrase, string dest, Action<string, string>? progress = null, BundleLimits? limits = null)
+        string? passphrase, string dest, Action<string, string>? progress = null, BundleLimits? limits = null,
+        BackupInterrupt? interrupt = null)
     {
         limits ??= BundleLimits.Standard;
         // The same limits a restore applies; the manifest's room is kept first.
         var budget = new BundleBudget(limits);
         budget.Fits(limits.ManifestBytes, limits.ManifestBytes);
-        var staging = Path.Combine(Path.GetTempPath(), "jbtt-backup-" + Guid.NewGuid().ToString("N"));
+        var staging = Path.Combine(interrupt?.Folder ?? Path.GetTempPath(), "jbtt-backup-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(staging);
         try
         {
             var lines = new List<BackupLine>();
             var entries = new List<BundleApp>();
             var pass = string.IsNullOrEmpty(passphrase) ? null : passphrase;
-            foreach (var (target, slot) in chosen)
+            int exported = 0;
+            // A Ctrl+C came: the rest are listed as not backed up, and no file is written.
+            BackupStoppedException Stopped(int index) => new(lines.Concat(BackupInterrupt.NotReachedLines(
+                chosen.Skip(index).Select(c => (c.Target.Id, c.Target.Name)), includeLauncher)).ToList(), exported);
+            for (int index = 0; index < chosen.Count; index++)
             {
+                var (target, slot) = chosen[index];
+                if (interrupt?.IsCancelled == true) throw Stopped(index);
                 progress?.Invoke(target.Id, "Backing up…");
                 var file = $"{target.Id}.{SettingsExt}";
                 var path = Path.Combine(staging, file);
                 var args = new List<string> { "--settings-export", path };
                 if (includeSecrets) args.Add("--include-secrets");
-                var r = await SettingsCli.RunAsync(slot.Executable, args, includeSecrets ? pass ?? "" : null, RunTimeout).ConfigureAwait(false);
+                var r = await SettingsCli.RunAsync(slot.Executable, args, includeSecrets ? pass ?? "" : null, RunTimeout, interrupt?.Child).ConfigureAwait(false);
+                exported++;
                 var o = SettingsCli.Export(r);
                 if (o.State == ExportState.Ok && o.Secrets > 0 && pass != null && !o.Protected)
                 {
@@ -177,6 +188,7 @@ public static class SuiteBackup
                         : new BackupLine(target.Id, target.Name, LineState.Failed, new() { o.Message ?? "It stopped with an error." }));
                 }
             }
+            if (interrupt?.IsCancelled == true) throw Stopped(chosen.Count);
             string? launcherFile = null;
             if (includeLauncher)
             {
@@ -205,7 +217,12 @@ public static class SuiteBackup
                 throw new Failure(FailureKind.Other, "The backup's list of apps is too long to save, so no file was saved.");
             AtomicWrite(Path.Combine(staging, ManifestFile), manifestData);
             progress?.Invoke("", "Saving the backup…");
-            SuiteBundle.Write(staging, dest);
+            try { SuiteBundle.Write(staging, dest, interrupt); }
+            catch (OperationCanceledException) when (interrupt?.IsCancelled == true)
+            {
+                // Stopped while the file was being written: the launcher's part was done, nothing was saved.
+                throw new BackupStoppedException(lines, exported);
+            }
             return lines;
         }
         finally { try { Directory.Delete(staging, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
@@ -221,14 +238,17 @@ public static class SuiteBackup
     }
 
     /// <summary>Restores one app from its file in an opened bundle, trying each installed edition until one answers.</summary>
-    public static async Task<ImportOutcome> RestoreAppAsync(string file, IReadOnlyList<BackupSlot> slots, string? passphrase, bool restoreSecrets)
+    /// <paramref name="child"/>: the command line's (see <see cref="CommandInterrupt"/>), so a Ctrl+C can stop an app
+    /// that is still running long past the time a restore takes.
+    public static async Task<ImportOutcome> RestoreAppAsync(string file, IReadOnlyList<BackupSlot> slots, string? passphrase, bool restoreSecrets,
+                                                            RunningChild? child = null)
     {
         ImportOutcome last = ImportOutcome.Unsupported();
         foreach (var slot in slots)
         {
             var args = new List<string> { "--settings-import", file };
             if (!restoreSecrets) args.Add("--no-secrets");
-            var r = await SettingsCli.RunAsync(slot.Executable, args, passphrase ?? "", RunTimeout).ConfigureAwait(false);
+            var r = await SettingsCli.RunAsync(slot.Executable, args, passphrase ?? "", RunTimeout, child).ConfigureAwait(false);
             var o = SettingsCli.Import(r);
             if (o.State != ImportState.Unsupported) return o;
             last = o;
@@ -361,6 +381,142 @@ public sealed class RestoreTally
     public string StoppedMessage => $"Stopped: restored {Handled} of {Total}; the rest were not touched.";
 }
 
+/// <summary>The app process a backup or restore is running now (the command line runs one at a time), so a Ctrl+C can
+/// stop it. The app runs in a process group of its own with Ctrl+C off, so the console's Ctrl+C never reaches it:
+/// stopping it is the launcher's call (<see cref="CommandInterrupt"/>). The same on the Mac (<c>RunningChild</c> in
+/// CLIBackup.swift).</summary>
+public sealed class RunningChild
+{
+    private readonly object _lock = new();
+    private Action? _stop;
+    private DateTime? _since;
+
+    /// <summary>An app started; <paramref name="stop"/> stops it (and waits for it to go).</summary>
+    public void Began(Action stop, DateTime? at = null)
+    {
+        lock (_lock) { _stop = stop; _since = at ?? DateTime.UtcNow; }
+    }
+
+    /// <summary>It has exited.</summary>
+    public void Ended()
+    {
+        lock (_lock) { _stop = null; _since = null; }
+    }
+
+    /// <summary>How long the app running now has run; null when none is.</summary>
+    public TimeSpan? RunningFor(DateTime? now = null)
+    {
+        lock (_lock) return _since is { } since ? (now ?? DateTime.UtcNow) - since : null;
+    }
+
+    /// <summary>Stops the app running now. False when none is.</summary>
+    public bool Stop()
+    {
+        Action? stop;
+        lock (_lock) stop = _stop;
+        if (stop == null) return false;
+        stop();
+        return true;
+    }
+}
+
+/// <summary>Ctrl+C on the command line, shared by <c>--restore-all</c> (<see cref="RestoreInterrupt"/>) and
+/// <c>--backup-all</c> (<see cref="BackupInterrupt"/>); the same on the Mac (CLIBackup.swift). The first Ctrl+C always
+/// lets the app running now finish (<see cref="Token"/> is cancelled and the work stops at its next safe point); what a
+/// second one does is each command's. <see cref="Press"/> is the decision, without the console event, and
+/// <see cref="Act"/> what follows from it besides the notice, so both can be tested.</summary>
+public abstract class CommandInterrupt : IDisposable
+{
+    public enum Action
+    {
+        /// <summary>Let the work stop by itself at the next point it may (<see cref="Token"/> is cancelled).</summary>
+        StopSoon,
+        /// <summary>Stop the app running now, remove the folder and exit 130 now.</summary>
+        ExitNow,
+        /// <summary>An app is being restored: it finishes first.</summary>
+        KeepFinishing,
+        /// <summary>An app is being restored, but it has run far longer than a restore takes: the launcher stops it.</summary>
+        StopApp,
+    }
+
+    public const int ExitCode = 130;
+
+    protected readonly object Lock = new();
+    private readonly CancellationTokenSource _stop = new();
+    private readonly List<string> _extra = new();
+    private int _presses;
+
+    protected CommandInterrupt(string folder) { Folder = folder; }
+
+    /// <summary>This run's scratch folder: everything the command unpacks or gathers goes under it.</summary>
+    public string Folder { get; }
+    public CancellationToken Token => _stop.Token;
+    public bool IsCancelled => _stop.IsCancellationRequested;
+    /// <summary>The app running now.</summary>
+    public RunningChild Child { get; } = new();
+
+    /// <summary>One Ctrl+C: what to do about it.</summary>
+    public Action Press()
+    {
+        lock (Lock)
+        {
+            _presses++;
+            _stop.Cancel();
+            return Decide(_presses);
+        }
+    }
+
+    /// <summary>The command's rule (called with <see cref="Lock"/> held).</summary>
+    protected virtual Action Decide(int presses) => presses == 1 ? Action.StopSoon : Action.ExitNow;
+
+    /// <summary>What the command says on stderr for <paramref name="action"/>.</summary>
+    public abstract string Notice(Action action);
+
+    /// <summary>What <paramref name="action"/> does besides its notice: <see cref="Action.StopApp"/> stops the app running
+    /// now; <see cref="Action.ExitNow"/> stops it too and removes the folder (and <see cref="AlsoRemove"/>'s files).
+    /// True = the command must now exit 130.</summary>
+    public bool Act(Action action)
+    {
+        switch (action)
+        {
+            case Action.StopApp:
+                Child.Stop();
+                return false;
+            case Action.ExitNow:
+                Child.Stop();
+                CleanUp();
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>A file outside the folder that <see cref="CleanUp"/> removes too (a backup's temporary file next to its
+    /// destination).</summary>
+    public void AlsoRemove(string path)
+    {
+        lock (Lock) _extra.Add(path);
+    }
+
+    /// <summary>Removes the folder (and <see cref="AlsoRemove"/>'s files). A file still being written can make one removal
+    /// miss, so it is tried a few times.</summary>
+    public void CleanUp()
+    {
+        List<string> extra;
+        lock (Lock) extra = _extra.ToList();
+        for (int i = 0; i < 20; i++)
+        {
+            try { if (Directory.Exists(Folder)) Directory.Delete(Folder, true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            foreach (var f in extra) SuiteBackup.TryDelete(f);
+            if (!Directory.Exists(Folder) && !extra.Any(File.Exists)) return;
+            Thread.Sleep(50);
+        }
+    }
+
+    public void Dispose() => _stop.Dispose();
+}
+
 /// <summary>Ctrl+C during <c>--restore-all</c>, the same on the Mac (<c>RestoreInterrupt</c> in CLIBackup.swift):
 /// <list type="bullet">
 /// <item>the first, while the backup is being opened, stops the opening (which removes what it unpacked) and the
@@ -368,87 +524,96 @@ public sealed class RestoreTally
 /// <item>the first, once apps are being restored, lets the app being restored now finish (never half-restored), skips
 /// the rest, removes the scratch folder and ends with 130: "Stopped: restored N of M; the rest were not touched.";</item>
 /// <item>a second while opening removes the scratch folder (the unpacked copy) and ends with 130 at once;</item>
-/// <item>a second once apps are being restored is noted, and the current app still finishes.</item>
-/// </list>
-/// <see cref="Press"/> is the decision, without the console event, so it can be tested.</summary>
-public sealed class RestoreInterrupt : IDisposable
+/// <item>a second once apps are being restored is noted, and the current app still finishes, unless it has already run
+/// <see cref="Patience"/> (far longer than a restore takes): then the launcher stops it, and its line says it may be
+/// only partly restored. Past <see cref="SuiteBackup.RunTimeout"/> it is stopped anyway.</item>
+/// </list></summary>
+public sealed class RestoreInterrupt : CommandInterrupt
 {
-    public enum Action
-    {
-        /// <summary>Let the work stop by itself at the next point it may (<see cref="Token"/> is cancelled).</summary>
-        StopSoon,
-        /// <summary>Remove the folder and exit 130 now.</summary>
-        ExitNow,
-        /// <summary>An app is being restored: it finishes first.</summary>
-        KeepFinishing,
-    }
-
-    public const int ExitCode = 130;
     public const string NothingChanged = "Stopped. Nothing was changed.";
     public const string NotReached = "Not restored: stopped (Ctrl+C).";
+    /// <summary>How long an app's restore may run before a second Ctrl+C stops it.</summary>
+    public static readonly TimeSpan Patience = TimeSpan.FromSeconds(30);
 
-    private readonly object _lock = new();
-    private readonly CancellationTokenSource _stop = new();
-    private int _presses;
     private bool _restoring;
 
-    public RestoreInterrupt(string folder) { Folder = folder; }
-
-    /// <summary>This run's scratch folder: everything the backup unpacks goes under it.</summary>
-    public string Folder { get; }
-    public CancellationToken Token => _stop.Token;
-    public bool IsCancelled => _stop.IsCancellationRequested;
+    public RestoreInterrupt(string folder) : base(folder) { }
 
     /// <summary>Apps are about to be restored: from now on a second Ctrl+C no longer ends the command at once. False
     /// when a Ctrl+C already came (nothing is restored then).</summary>
     public bool BeginRestoring()
     {
-        lock (_lock)
+        lock (Lock)
         {
-            if (_stop.IsCancellationRequested) return false;
+            if (IsCancelled) return false;
             _restoring = true;
             return true;
         }
     }
 
-    /// <summary>One Ctrl+C: what to do about it.</summary>
-    public Action Press()
+    protected override Action Decide(int presses)
     {
-        lock (_lock)
-        {
-            _presses++;
-            _stop.Cancel();
-            if (_presses == 1) return Action.StopSoon;
-            return _restoring ? Action.KeepFinishing : Action.ExitNow;
-        }
+        if (presses == 1) return Action.StopSoon;
+        if (!_restoring) return Action.ExitNow;
+        return Child.RunningFor() is { } ran && ran >= Patience ? Action.StopApp : Action.KeepFinishing;
     }
 
-    /// <summary>What the command says on stderr for <paramref name="action"/>.</summary>
-    public string Notice(Action action)
+    public override string Notice(Action action)
     {
         bool restoring;
-        lock (_lock) restoring = _restoring;
+        lock (Lock) restoring = _restoring;
+        const string still = "Still finishing the app being restored now; the command stops after it.";
         return action switch
         {
             Action.StopSoon => restoring ? "Stopping after the app being restored now…" : "Stopping… (Ctrl+C again to stop at once)",
             Action.ExitNow => "Stopped. The unpacked backup was removed. Nothing was changed.",
-            _ => "Still finishing the app being restored now; the command stops after it.",
+            Action.StopApp => $"Stopping the app being restored now: it was still running after {(int)Patience.TotalSeconds} s, so its settings may be only partly restored.",
+            _ => Child.RunningFor() == null ? still
+                : still + $" If it is still running after {(int)Patience.TotalSeconds} s, Ctrl+C again stops it.",
         };
     }
+}
 
-    /// <summary>Removes the folder. A file still being written can make one removal miss, so it is tried a few times.</summary>
-    public void CleanUp()
+/// <summary>Ctrl+C during <c>--backup-all</c>, the same on the Mac (<c>BackupInterrupt</c> in CLIBackup.swift):
+/// <list type="bullet">
+/// <item>the first lets the app being backed up now finish, skips the rest, writes no backup file (nothing at the
+/// destination, no temporary file next to it), removes the staging folder and ends with 130:
+/// "Stopped: backed up N of M; no backup file was written.";</item>
+/// <item>a second stops the app running now (an export only reads its settings), removes the staging folder and the
+/// temporary file, and ends with 130 at once.</item>
+/// </list></summary>
+public sealed class BackupInterrupt : CommandInterrupt
+{
+    public const string NotReached = "Not backed up: stopped (Ctrl+C).";
+
+    public BackupInterrupt(string folder) : base(folder) { }
+
+    /// <summary>"Stopped: backed up N of M; …": N apps' exports ran before the stop; M is every part the run would back
+    /// up (the installed apps that take part, and the launcher's own settings).</summary>
+    public static string StoppedMessage(int done, int total) => $"Stopped: backed up {done} of {total}; no backup file was written.";
+
+    /// <summary>The lines for the parts a stop left out.</summary>
+    public static IEnumerable<BackupLine> NotReachedLines(IEnumerable<(string Id, string Name)> apps, bool launcher) =>
+        apps.Select(a => new BackupLine(a.Id, a.Name, LineState.Skipped, new() { NotReached }))
+            .Concat(launcher ? new[] { new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName, LineState.Skipped, new() { NotReached }) }
+                             : Array.Empty<BackupLine>());
+
+    public override string Notice(Action action) => action == Action.ExitNow
+        ? "Stopped. The unfinished backup was removed; no backup file was written."
+        : "Stopping after the app being backed up now… (Ctrl+C again to stop at once)";
+}
+
+/// <summary><c>--backup-all</c> stopped by Ctrl+C: what each part came to, and how many apps' exports ran.</summary>
+public sealed class BackupStoppedException : OperationCanceledException
+{
+    public BackupStoppedException(List<BackupLine> lines, int exported) : base("Stopped (Ctrl+C).")
     {
-        for (int i = 0; i < 20; i++)
-        {
-            try { if (Directory.Exists(Folder)) Directory.Delete(Folder, true); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-            if (!Directory.Exists(Folder)) return;
-            Thread.Sleep(50);
-        }
+        Lines = lines;
+        Exported = exported;
     }
 
-    public void Dispose() => _stop.Dispose();
+    public List<BackupLine> Lines { get; }
+    public int Exported { get; }
 }
 
 // ── The launcher's own settings (launcher.jbtt-settings) ─────────────────────────────────────────────
@@ -1020,16 +1185,25 @@ public static class Crc32
 public static class SuiteBundle
 {
     /// <summary>Zips the files at the top level of <paramref name="staging"/> into <paramref name="dest"/>.</summary>
-    public static void Write(string staging, string dest)
+    /// <para><paramref name="interrupt"/> (the command line's Ctrl+C): the temporary file is one it removes on a second
+    /// Ctrl+C (it is open with delete sharing, so that works while it is being written), and once it is cancelled the
+    /// temporary file is removed instead of taking <paramref name="dest"/>'s name (<see cref="OperationCanceledException"/>).</para>
+    public static void Write(string staging, string dest, CommandInterrupt? interrupt = null)
     {
         var dir = Path.GetDirectoryName(Path.GetFullPath(dest))!;
         Directory.CreateDirectory(dir);
         var tmp = Path.Combine(dir, "." + Path.GetFileName(dest) + "." + Guid.NewGuid().ToString("N") + ".tmp");
+        interrupt?.AlsoRemove(tmp);
         try
         {
-            using (var zip = ZipFile.Open(tmp, ZipArchiveMode.Create))
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.Read | FileShare.Delete))
+            using (var zip = new ZipArchive(fs, ZipArchiveMode.Create))
                 foreach (var f in Directory.EnumerateFiles(staging).OrderBy(f => f, StringComparer.Ordinal))
+                {
+                    interrupt?.Token.ThrowIfCancellationRequested();
                     zip.CreateEntryFromFile(f, Path.GetFileName(f), CompressionLevel.Optimal);
+                }
+            interrupt?.Token.ThrowIfCancellationRequested();
             File.Move(tmp, dest, overwrite: true);
         }
         finally { SuiteBackup.TryDelete(tmp); }
@@ -1275,7 +1449,9 @@ public static class SuiteBundle
 
 // ── Running an app's settings command line ─────────────────────────────────────────────────────────
 
-public sealed record CliRun(int? ExitCode, JsonObject? Result, bool TimedOut, string? LaunchError)
+/// <param name="Stopped">The launcher stopped it itself (a Ctrl+C on the command line, see
+/// <see cref="CommandInterrupt"/>), before it had finished.</param>
+public sealed record CliRun(int? ExitCode, JsonObject? Result, bool TimedOut, string? LaunchError, bool Stopped = false)
 {
     public bool Ok => ExitCode == 0 && SuiteBackup.Bool(Result?["ok"]) == true;
     public string? Message => SuiteBackup.Str(Result?["error"]);
@@ -1303,8 +1479,16 @@ public static class SettingsCli
     /// <summary>Runs <paramref name="exe"/> with <paramref name="args"/> + <c>--result &lt;tmp&gt;</c> (and
     /// <c>--passphrase-stdin</c>, the passphrase on one stdin line, when <paramref name="passphrase"/> isn't null) with no
     /// window. An app too old for these flags opens its window instead of answering, so the run is bounded: past the
-    /// timeout the process tree started here is stopped and reported as timed out.</summary>
-    public static async Task<CliRun> RunAsync(string exe, IEnumerable<string> args, string? passphrase, TimeSpan timeout)
+    /// timeout the process tree started here is stopped and reported as timed out.
+    /// <para>The app starts in a process group of its own (CREATE_NEW_PROCESS_GROUP, which also turns Ctrl+C off in it)
+    /// and, as before, with no console window of its own to show (CREATE_NO_WINDOW), so a Ctrl+C typed in the console
+    /// during <c>--backup-all</c> / <c>--restore-all</c> reaches only the launcher, never an app half-way through its
+    /// own export or import, even one that attaches to the launcher's console. Output is still read and the exit code
+    /// still returned. The launcher stops the app itself when it must: past the timeout, or through
+    /// <paramref name="child"/> (the command line's Ctrl+C, see <see cref="CommandInterrupt"/>), which this run
+    /// registers while the app is running.</para></summary>
+    public static async Task<CliRun> RunAsync(string exe, IEnumerable<string> args, string? passphrase, TimeSpan timeout,
+                                              RunningChild? child = null)
     {
         var result = Path.Combine(Path.GetTempPath(), "jbtt-result-" + Guid.NewGuid().ToString("N") + ".json");
         var psi = new ProcessStartInfo
@@ -1313,6 +1497,7 @@ public static class SettingsCli
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             WorkingDirectory = Path.GetTempPath(),
         };
+        if (OperatingSystem.IsWindows()) psi.CreateNewProcessGroup = true;
         foreach (var a in args) psi.ArgumentList.Add(a);
         if (passphrase != null) psi.ArgumentList.Add("--passphrase-stdin");
         psi.ArgumentList.Add("--result");
@@ -1324,7 +1509,14 @@ public static class SettingsCli
         Process p;
         try { p = Process.Start(psi) ?? throw new InvalidOperationException("It didn't start."); }
         catch (Exception ex) { return new CliRun(null, null, false, ex.Message); }
+        var stoppedByLauncher = false;
+        child?.Began(() =>
+        {
+            stoppedByLauncher = true;
+            try { p.Kill(entireProcessTree: true); p.WaitForExit(5000); } catch (Exception) { /* gone already */ }
+        });
         using (p)
+        try
         {
             p.OutputDataReceived += (_, _) => { };
             p.ErrorDataReceived += (_, _) => { };
@@ -1351,9 +1543,13 @@ public static class SettingsCli
             try { if (File.Exists(result)) json = SuiteBackup.ParseObject(File.ReadAllBytes(result)); }
             catch (IOException) { }
             finally { SuiteBackup.TryDelete(result); }
-            return new CliRun(timedOut ? null : p.ExitCode, json, timedOut, null);
+            return new CliRun(timedOut ? null : p.ExitCode, json, timedOut, null, Stopped: stoppedByLauncher);
         }
+        finally { child?.Ended(); }
     }
+
+    public const string StoppedExport = "Stopped (Ctrl+C) while it was still running.";
+    public const string StoppedImport = "Stopped (Ctrl+C) while it was still running: its settings may be only partly restored. Restore it again.";
 
     /// <summary>No answer, one that isn't the suite's result, or "bad usage": the app is too old for the command line.</summary>
     private static bool LooksUnsupported(CliRun r) => r.LaunchError == null && (r.Result == null || r.ExitCode == 64 || r.Code == "usage");
@@ -1377,6 +1573,7 @@ public static class SettingsCli
         if (r.Ok) return new ExportOutcome(ExportState.Ok, SuiteBackup.Int(r.Result?["secrets"]) ?? 0, SuiteBackup.Bool(r.Result?["protected"]) == true, null,
                                            Empty: r.Result?["items"] is JsonArray { Count: 0 });
         if (r.LaunchError != null) return new ExportOutcome(ExportState.Failed, 0, false, $"It couldn't be started ({r.LaunchError}).");
+        if (r.Stopped) return new ExportOutcome(ExportState.Failed, 0, false, StoppedExport);
         if ((r.TimedOut && r.Result == null) || LooksUnsupported(r)) return new ExportOutcome(ExportState.Unsupported, 0, false, null);
         return new ExportOutcome(ExportState.Failed, 0, false, Err(r));
     }
@@ -1405,6 +1602,7 @@ public static class SettingsCli
                 SuiteBackup.Bool(r.Result?["restart_needed"]) == true, false, null);
         if (r.LaunchError != null)
             return new ImportOutcome(ImportState.Failed, new(), new(), false, false, $"It couldn't be started ({r.LaunchError}).");
+        if (r.Stopped) return new ImportOutcome(ImportState.Failed, new(), new(), false, false, StoppedImport);
         if (r.ExitCode == 2)
             return new ImportOutcome(ImportState.Passphrase, new(), new(), false, r.Code == "wrong_passphrase",
                 r.Message ?? "This backup's passwords are protected. Enter its passphrase.");

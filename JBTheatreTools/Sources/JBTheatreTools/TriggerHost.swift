@@ -351,6 +351,53 @@ final class TriggerHostRunner {
     }
 }
 
+/// The hidden copy's "show lock on", answered at once (the same rules as the window's ⌘L). The launcher's own lock is
+/// saved first, whatever happens next (fail closed). claude.json then gets one quick try, the window's budget
+/// (`SettingsFileLock.quickWait`); if another writer holds claude.json.lock, the patient write finishes in the background
+/// under `SharedShowLock`'s stamp and generation rules (`publishInBackground`), and the press is answered meanwhile with
+/// "still writing" (`SharedShowLock.onWriting`). A write that gives up sets `SharedShowLock.waitingKey`, so the press
+/// after it, and the window's banner and Retry, say so. The hidden copy waits for a write on its way before it exits
+/// (`settled`).
+///
+/// Used on the main thread: presses run on the main actor, and `SharedShowLock`'s outcomes arrive on the main queue.
+final class HeadlessShowLock: @unchecked Sendable {
+    let shared: SharedShowLock
+    private let defaults: UserDefaults
+    private let log: (String) -> Void
+
+    init(shared: SharedShowLock, defaults: UserDefaults, log: @escaping (String) -> Void) {
+        self.shared = shared
+        self.defaults = defaults
+        self.log = log
+    }
+
+    /// A write to claude.json is on its way: the apps don't see show lock on yet, and it hasn't given up either.
+    var writing: Bool { shared.writing == true }
+
+    func turnOn(source: String) {
+        defaults.set(true, forKey: AppState.showLockKey)
+        // A press while the last one's write is still on its way: that write stands (one patient write at a time).
+        if writing { return log("show lock on (\(source)): sharing with apps is still pending") }
+        let landed = shared.publishInBackground(true) { [defaults, log] outcome in
+            if outcome == .inStep {
+                defaults.removeObject(forKey: SharedShowLock.waitingKey)
+                log("show lock on (\(source)): shared with apps")
+            } else {
+                // Recorded, so the next press and the window's banner (with Retry) tell a failed write from a choice
+                // made in Stagehand.
+                defaults.set(true, forKey: SharedShowLock.waitingKey)
+                log("show lock on for the launcher only (\(source)): claude.json couldn't be written")
+            }
+        }
+        if !landed { log("show lock on (\(source)): sharing with apps is pending (another program is writing claude.json)") }
+    }
+
+    /// Returns once every write already on its way has finished or given up, and its outcome is recorded.
+    func settled() async {
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in shared.afterWrites { c.resume() } }
+    }
+}
+
 /// What the actions see of the launcher in the hidden copy: no window, no model — the saved settings, the install
 /// manifest and the catalog, read again on every press. Opening an app launches it exactly as the window's Open does;
 /// show lock on is the shared lock (this launcher's setting + claude.json, which the window and every app follow).
@@ -376,25 +423,21 @@ enum HeadlessTriggerHost {
         }
     }
 
-    static func make(catalog: Catalog, deps: Deps = Deps(), log: @escaping (String) -> Void) -> LauncherActionHost {
-        make(apps: apps(catalog), deps: deps, log: log)
+    static func make(catalog: Catalog, deps: Deps = Deps(), lock: HeadlessShowLock? = nil,
+                     log: @escaping (String) -> Void) -> LauncherActionHost {
+        make(apps: apps(catalog), deps: deps, lock: lock, log: log)
     }
 
-    static func make(apps: [LauncherActions.App], deps: Deps, log: @escaping (String) -> Void) -> LauncherActionHost {
+    /// `lock`: the show lock writer the hidden copy waits for before it exits; nil = one on `deps.claudeURL`.
+    static func make(apps: [LauncherActions.App], deps: Deps, lock: HeadlessShowLock? = nil,
+                     log: @escaping (String) -> Void) -> LauncherActionHost {
         let d = deps.defaults, installs = deps.installs, claude = deps.claudeURL
+        let shared = lock ?? HeadlessShowLock(shared: .claudeFile(at: claude), defaults: d, log: log)
         func lockOn() -> Bool { d.bool(forKey: AppState.showLockKey) || ClaudeSettingsFile.suiteShowLock(at: claude) == true }
         return LauncherActionHost(
             showLock: lockOn,
             turnShowLockOn: { source in
-                d.set(true, forKey: AppState.showLockKey)
-                // Recorded either way, so the warning below tells a failed write from a choice made in Stagehand.
-                if ClaudeSettingsFile.setSuiteShowLock(true, at: claude) {
-                    d.removeObject(forKey: SharedShowLock.waitingKey)
-                    log("show lock on (\(source))")
-                } else {
-                    d.set(true, forKey: SharedShowLock.waitingKey)
-                    log("show lock on for the launcher only (\(source)): claude.json couldn't be written")
-                }
+                shared.turnOn(source: source)
                 return 0   // the hidden copy runs no downloads
             },
             apps: { apps },
@@ -409,13 +452,16 @@ enum HeadlessTriggerHost {
             },
             log: log,
             // From the files as they are now, whoever wrote them: the launcher's settings have show lock on but
-            // claude.json doesn't. "Couldn't turn on" only when a write failed (this copy's, or the window's earlier);
-            // otherwise it was turned off in Stagehand, and the warning says just that.
+            // claude.json doesn't. While this copy's write is still on its way, "still writing"; "Couldn't turn on"
+            // only when a write failed (this copy's, or the window's earlier); otherwise it was turned off in
+            // Stagehand, and the warning says just that. A damaged claude.json is said as such.
             showLockWarning: {
-                SharedShowLock.warningFor(launcherLock: d.bool(forKey: AppState.showLockKey),
-                                          shared: ClaudeSettingsFile.suiteShowLock(at: claude),
-                                          waiting: d.object(forKey: SharedShowLock.waitingKey) as? Bool,
-                                          damaged: ClaudeSettingsFile.isDamaged(at: claude))
+                let damaged = ClaudeSettingsFile.isDamaged(at: claude)
+                let warning = SharedShowLock.warningFor(launcherLock: d.bool(forKey: AppState.showLockKey),
+                                                        shared: ClaudeSettingsFile.suiteShowLock(at: claude),
+                                                        waiting: d.object(forKey: SharedShowLock.waitingKey) as? Bool,
+                                                        damaged: damaged)
+                return warning != nil && !damaged && shared.writing ? SharedShowLock.onWriting : warning
             },
             appsShowLock: { ClaudeSettingsFile.suiteShowLock(at: claude) == true })
     }
@@ -457,7 +503,8 @@ enum TriggerHostMain {
             exit(1)
         }
         Task { @MainActor in
-            let host = HeadlessTriggerHost.make(catalog: catalog, log: log)
+            let lock = HeadlessShowLock(shared: .claudeFile(), defaults: .standard, log: log)
+            let host = HeadlessTriggerHost.make(catalog: catalog, lock: lock, log: log)
             let server = WebTriggerServer(
                 run: HeadlessTriggerHost.runner(host: host, enabled: { TriggerSettings.current().enabled },
                                                 reload: { InstallManager.shared.reloadFromDisk() }),
@@ -472,12 +519,23 @@ enum TriggerHostMain {
                                            stateDir: TriggerRegistration.stateDir(),
                                            windowOpen: { TriggerRegistration.windowRunning(stateDir: TriggerRegistration.stateDir()) },
                                            log: log)
-            let code = await runner.run(every: WebTriggerContract.retrySeconds)
+            let code = await runThenSettle({ await runner.run(every: WebTriggerContract.retrySeconds) }, lock: lock, log: log)
             exit(code)
         }
         // The main RUN LOOP, not dispatchMain(): NSWorkspace's list of running apps (behind "already open") only updates
         // while the main run loop runs — under dispatchMain() it stays as it was at the first press.
         RunLoop.main.run()
         exit(0)
+    }
+
+    /// The loop, then any show lock write still on its way: the process never ends before that write has finished or
+    /// given up (and a give-up is recorded for the window). The exit code is the loop's.
+    @MainActor
+    static func runThenSettle(_ run: @MainActor () async -> Int32, lock: HeadlessShowLock,
+                              log: (String) -> Void) async -> Int32 {
+        let code = await run()
+        if lock.writing { log("waiting for the show lock write to claude.json to finish before stopping") }
+        await lock.settled()
+        return code
     }
 }

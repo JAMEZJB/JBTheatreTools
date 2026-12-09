@@ -70,27 +70,7 @@ public static partial class Cli
             }
         }
         var file = Path.GetFullPath(path);
-        if (cmd == "--backup-all")
-        {
-            var chosen = new List<(BackupTarget, BackupSlot)>();
-            var lines = new List<BackupLine>();
-            foreach (var t in targets)
-            {
-                var (slot, probe) = await SuiteBackup.ProbeAsync(t);
-                if (slot != null) { chosen.Add((t, slot)); continue; }
-                lines.Add(probe.State == AppProbeState.Failed
-                    ? new BackupLine(t.Id, t.Name, LineState.Failed, new() { probe.Message ?? "It couldn't be checked." })
-                    : new BackupLine(t.Id, t.Name, LineState.Unsupported, new() { SuiteBackup.UnsupportedMessage }));
-            }
-            try
-            {
-                lines.AddRange(await SuiteBackup.BackUpAllAsync(chosen, !noLauncher, prefs, secrets, version, includeSecrets, pass, file));
-                Console.WriteLine($"Saved {file}");
-            }
-            catch (Exception ex) { Console.Error.WriteLine($"error: {ex.Message}"); code = 1; }
-            Show(lines);
-            return code;
-        }
+        if (cmd == "--backup-all") return await BackUpAllCommandAsync();
         // --restore-all. The backup is unpacked under a scratch folder of this run's own. Ctrl+C is RestoreInterrupt's
         // (the same on the Mac): an app is never stopped half-way through its own settings.
         var scratch = Path.Combine(Path.GetTempPath(), "jbtt-restore-cli-" + Guid.NewGuid().ToString("N"));
@@ -101,20 +81,12 @@ public static partial class Cli
             return 1;
         }
         using var interrupt = new RestoreInterrupt(scratch);
-        void OnCancel(object? sender, ConsoleCancelEventArgs e)
-        {
-            e.Cancel = true;   // the command decides when it ends
-            var action = interrupt.Press();
-            Console.Error.WriteLine(interrupt.Notice(action));
-            if (action != RestoreInterrupt.Action.ExitNow) return;
-            interrupt.CleanUp();
-            Environment.Exit(RestoreInterrupt.ExitCode);
-        }
-        Console.CancelKeyPress += OnCancel;
+        var onCancel = CtrlC(interrupt);
+        Console.CancelKeyPress += onCancel;
         try { return await RestoreFromAsync(); }
         finally
         {
-            Console.CancelKeyPress -= OnCancel;
+            Console.CancelKeyPress -= onCancel;
             interrupt.CleanUp();
         }
 
@@ -163,10 +135,71 @@ public static partial class Cli
                 }
             };
             var (lines, tally) = await SuiteBackup.RestorePartsAsync(apps, opened, targets, interrupt,
-                (app, t) => SuiteBackup.RestoreAppAsync(opened.PathOf(app.File), t.Slots, pass, !noSecrets), restoreLauncher);
+                (app, t) => SuiteBackup.RestoreAppAsync(opened.PathOf(app.File), t.Slots, pass, !noSecrets, interrupt.Child), restoreLauncher);
             Show(lines);
             if (tally.Stopped) Console.Error.WriteLine(tally.StoppedMessage);
             return tally.ExitCode;
         }
+
+        // --backup-all. The apps export into a staging folder under a scratch folder of this run's own. Ctrl+C is
+        // BackupInterrupt's (the same on the Mac): the app being backed up finishes, and no backup file is written.
+        async Task<int> BackUpAllCommandAsync()
+        {
+            var scratch = Path.Combine(Path.GetTempPath(), "jbtt-backup-cli-" + Guid.NewGuid().ToString("N"));
+            try { Directory.CreateDirectory(scratch); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"error: The apps' settings couldn't be gathered in a temporary folder ({ex.Message}). No backup file was written.");
+                return 1;
+            }
+            using var interrupt = new BackupInterrupt(scratch);
+            var onCancel = CtrlC(interrupt);
+            Console.CancelKeyPress += onCancel;
+            var total = targets.Count + (noLauncher ? 0 : 1);
+            var lines = new List<BackupLine>();
+            try
+            {
+                var chosen = new List<(BackupTarget, BackupSlot)>();
+                for (int index = 0; index < targets.Count; index++)
+                {
+                    var t = targets[index];
+                    if (interrupt.IsCancelled)
+                        throw new BackupStoppedException(BackupInterrupt.NotReachedLines(targets.Skip(index).Select(x => (x.Id, x.Name)), !noLauncher).ToList(), 0);
+                    var (slot, probe) = await SuiteBackup.ProbeAsync(t, interrupt.Child);
+                    if (slot != null) { chosen.Add((t, slot)); continue; }
+                    lines.Add(probe.State == AppProbeState.Failed
+                        ? new BackupLine(t.Id, t.Name, LineState.Failed, new() { probe.Message ?? "It couldn't be checked." })
+                        : new BackupLine(t.Id, t.Name, LineState.Unsupported, new() { SuiteBackup.UnsupportedMessage }));
+                }
+                lines.AddRange(await SuiteBackup.BackUpAllAsync(chosen, !noLauncher, prefs, secrets, version, includeSecrets, pass, file,
+                                                                interrupt: interrupt));
+                Console.WriteLine($"Saved {file}");
+            }
+            catch (BackupStoppedException stop)
+            {
+                lines.AddRange(stop.Lines);   // after the apps that couldn't take part: those reached, then those not
+                Show(lines);
+                Console.Error.WriteLine(BackupInterrupt.StoppedMessage(stop.Exported, total));
+                return BackupInterrupt.ExitCode;
+            }
+            catch (Exception ex) { Console.Error.WriteLine($"error: {ex.Message}"); code = 1; }
+            finally
+            {
+                Console.CancelKeyPress -= onCancel;
+                interrupt.CleanUp();
+            }
+            Show(lines);
+            return code;
+        }
     }
+
+    /// <summary>Ctrl+C for <c>--backup-all</c> and <c>--restore-all</c>: the command decides when it ends
+    /// (<see cref="CommandInterrupt.Press"/>), says so on stderr, and exits 130 itself when it must.</summary>
+    private static ConsoleCancelEventHandler CtrlC(CommandInterrupt interrupt) => (_, e) =>
+    {
+        e.Cancel = true;   // the command decides when it ends
+        var action = interrupt.Press();
+        Console.Error.WriteLine(interrupt.Notice(action));
+        if (interrupt.Act(action)) Environment.Exit(RestoreInterrupt.ExitCode);
+    };
 }

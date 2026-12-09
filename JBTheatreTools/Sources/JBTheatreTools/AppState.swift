@@ -476,11 +476,20 @@ final class AppState: ObservableObject {
             return GitHubClient(token: token)
         case .server:
             guard let base = serverBase else { return nil }
-            // Read the Keychain only when a passphrase is saved: without one, the server's no-passphrase tier
-            // serves full releases, and a new machine never sees a Keychain prompt.
-            if hasServerAuth, let pass = currentServerPass() { return GitHubClient(serverBase: base, passphrase: pass) }
-            return GitHubClient(serverBase: base)
+            let client = Self.serverClient(base: base, saved: hasServerAuth, access: passphraseAccess)
+            syncPassphraseDenied()
+            if ServerAuthStore.cachedPassphrase != nil { stampCodeIdentity() }
+            return client
         }
+    }
+
+    /// The download server's client for a check. The secret is read only when a passphrase is saved (whether one is
+    /// saved is an attributes-only Keychain query: no secret, no prompt), so a new machine never sees a Keychain prompt.
+    /// Without one, the server's no-passphrase tier serves full releases; so too after macOS refused the read this
+    /// session, which is not asked again (see `PassphraseAccess`).
+    nonisolated static func serverClient(base: String, saved: Bool, access: PassphraseAccess) -> GitHubClient {
+        if saved, let pass = access.passphrase() { return GitHubClient(serverBase: base, passphrase: pass) }
+        return GitHubClient(serverBase: base)
     }
 
     /// Where a client that must never force a Keychain read goes.
@@ -492,18 +501,19 @@ final class AppState: ObservableObject {
     }
 
     /// Token mode: the token in memory (or none). Download server: the passphrase in memory; with no passphrase saved,
-    /// the server without one, like every other download since 1.40.0. A passphrase that is saved but not read yet
-    /// would need a Keychain read (a possible prompt from a background check), so that case goes straight to GitHub
-    /// unauthenticated — fine for the launcher's own repo, which is public.
+    /// or one macOS refused to hand over this session, the server without one, like every other download since 1.40.0.
+    /// A passphrase that is saved but not read yet would need a secret read (a possible prompt from a background check),
+    /// so that case goes straight to GitHub unauthenticated — fine for the launcher's own repo, which is public.
     nonisolated static func cachedClientChoice(mode: AuthMode, cachedToken: String?, serverBase: String?,
-                                               passphraseSaved: Bool, cachedPassphrase: String?) -> CachedClientChoice {
+                                               passphraseSaved: Bool, cachedPassphrase: String?,
+                                               passphraseDenied: Bool = false) -> CachedClientChoice {
         switch mode {
         case .token:
             return .github(token: cachedToken)
         case .server:
             guard let base = serverBase else { return .github(token: nil) }
             if let pass = cachedPassphrase { return .server(base, passphrase: pass) }
-            if !passphraseSaved { return .server(base, passphrase: nil) }
+            if !passphraseSaved || passphraseDenied { return .server(base, passphrase: nil) }
             return .github(token: nil)
         }
     }
@@ -511,7 +521,8 @@ final class AppState: ObservableObject {
     /// A client that must never force a Keychain read (used by the self-update paths); see `cachedClientChoice`.
     private func cachedOnlyClient() -> GitHubClient {
         switch Self.cachedClientChoice(mode: Self.authMode, cachedToken: TokenStore.cachedToken, serverBase: serverBase,
-                                       passphraseSaved: hasServerAuth, cachedPassphrase: ServerAuthStore.cachedPassphrase) {
+                                       passphraseSaved: hasServerAuth, cachedPassphrase: ServerAuthStore.cachedPassphrase,
+                                       passphraseDenied: passphraseAccess.denied) {
         case .github(let token): return GitHubClient(token: token)
         case .server(let base, let pass?): return GitHubClient(serverBase: base, passphrase: pass)
         case .server(let base, nil): return GitHubClient(serverBase: base)
@@ -543,12 +554,16 @@ final class AppState: ObservableObject {
         // Nothing left after normalising (spaces or punctuation only) is no passphrase: never saved, never sent.
         guard Passphrase.usable(trimmed) != nil else { return }
         ServerAuthStore.save(trimmed)
+        passphraseAccess.reset()
+        syncPassphraseDenied()
         hasServerAuth = serverBase != nil
         stampCodeIdentity()   // this build just wrote the item — no prompt until the next update
     }
 
     func clearServerAuth() {
         ServerAuthStore.clear()
+        passphraseAccess.reset()
+        syncPassphraseDenied()
         hasServerAuth = false
         resetRowsUnchecked()
     }
@@ -580,11 +595,25 @@ final class AppState: ObservableObject {
         return token
     }
 
-    /// Server-mode twin of `currentToken()` — reads the passphrase (same Keychain-prompt behaviour).
-    private func currentServerPass() -> String? {
-        let pass = ServerAuthStore.load()
-        if pass != nil { stampCodeIdentity() }
-        return pass
+    /// The saved passphrase as this session uses it: read at most once (a possible prompt); a refusal isn't asked
+    /// again until Settings' Try Again.
+    let passphraseAccess = PassphraseAccess()
+    /// macOS refused to hand over the saved passphrase this session: Settings → Download access says so, with Try Again.
+    @Published private(set) var passphraseDenied = false
+
+    private func syncPassphraseDenied() {
+        if passphraseDenied != passphraseAccess.denied { passphraseDenied = passphraseAccess.denied }
+    }
+
+    /// Settings' Try Again: one more read of the saved passphrase, on the person's click (macOS may ask again). Read →
+    /// development builds are checked again, at once.
+    func retryPassphraseRead() {
+        let read = passphraseAccess.tryAgain()
+        syncPassphraseDenied()
+        guard read else { return }
+        stampCodeIdentity()
+        AppLog.shared.log("download access: the saved passphrase was read (Try Again)")
+        Task { await refreshAll() }
     }
 
     private func stampCodeIdentity() {
@@ -604,10 +633,11 @@ final class AppState: ObservableObject {
         switch Self.authMode {
         case .token:
             guard TokenStore.cachedToken == nil else { return }    // already read → no prompt coming
-            guard TokenStore.exists() else { return }              // nothing saved → no read → no prompt
+            guard TokenStore.exists() else { return }              // nothing saved → no secret read → no prompt
         case .server:
             guard ServerAuthStore.cachedPassphrase == nil else { return }
-            guard ServerAuthStore.exists() else { return }
+            guard !passphraseAccess.denied else { return }        // refused this session → no read until Try Again
+            guard ServerAuthStore.exists() else { return }        // nothing saved → no secret read → no prompt
         }
         let last = UserDefaults.standard.string(forKey: Self.codeIDKey)
         guard last != CodeIdentity.current() else { return }  // same build → OS won't prompt
@@ -1076,6 +1106,8 @@ final class AppState: ObservableObject {
         hiddenIds = Set(UserDefaults.standard.stringArray(forKey: Self.hiddenKey) ?? []).intersection(known)
         heldIds = Set(UserDefaults.standard.stringArray(forKey: Self.heldKey) ?? []).intersection(known)
         hasServerAuth = serverBase != nil && ServerAuthStore.exists()
+        passphraseAccess.reset()
+        syncPassphraseDenied()
         hasToken = TokenStore.exists()
         bumpRows()
         AppLog.shared.log("launcher settings restored from a backup")
@@ -2674,13 +2706,14 @@ final class AppState: ObservableObject {
     }
 
     /// A scheduled check can't raise a Keychain prompt: token mode needs the token already read this session; the
-    /// download server needs nothing read when no passphrase is saved (it serves full releases without one), and
-    /// otherwise the passphrase already read.
+    /// download server needs no secret read when no passphrase is saved (it serves full releases without one), and
+    /// otherwise the passphrase already read, or a read macOS refused this session (it isn't asked again: the check
+    /// goes on without it, full releases only).
     nonisolated static func scheduledCheckReady(mode: AuthMode, tokenInMemory: Bool, passphraseSaved: Bool,
-                                                passphraseInMemory: Bool) -> Bool {
+                                                passphraseInMemory: Bool, passphraseDenied: Bool = false) -> Bool {
         switch mode {
         case .token:  return tokenInMemory
-        case .server: return !passphraseSaved || passphraseInMemory
+        case .server: return !passphraseSaved || passphraseInMemory || passphraseDenied
         }
     }
 
@@ -2689,7 +2722,8 @@ final class AppState: ObservableObject {
     /// prompt).
     private var credentialsInMemory: Bool {
         Self.scheduledCheckReady(mode: Self.authMode, tokenInMemory: TokenStore.cachedToken != nil,
-                                 passphraseSaved: hasServerAuth, passphraseInMemory: ServerAuthStore.cachedPassphrase != nil)
+                                 passphraseSaved: hasServerAuth, passphraseInMemory: ServerAuthStore.cachedPassphrase != nil,
+                                 passphraseDenied: passphraseAccess.denied)
     }
 
     private func scheduledTick() async {

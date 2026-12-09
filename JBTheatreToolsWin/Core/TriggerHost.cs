@@ -395,6 +395,98 @@ public sealed class HeadlessActionHost(
     public void Log(string line) => log(line);
 }
 
+/// <summary>The hidden copy's "show lock on", answered at once (the same rules as the window's Ctrl+L; macOS:
+/// HeadlessShowLock). The launcher's own lock is saved first, whatever happens next (fail closed). claude.json then gets
+/// one quick try, the window's budget (<see cref="SettingsFileLock.QuickWait"/>); if another writer holds
+/// claude.json.lock, the patient write finishes in the background under <see cref="SharedShowLock"/>'s stamp and
+/// generation rules (<see cref="SharedShowLock.PublishAsync"/>), and the press is answered meanwhile with "still writing"
+/// (<see cref="SharedShowLock.OnWriting"/>). A write that gives up sets the settings' SharedShowLockWaiting, so the press
+/// after it, and the window's banner and Retry, say so. The hidden copy waits for a write on its way before it exits
+/// (<see cref="RunThenSettle"/>).</summary>
+/// <param name="lockLauncher">Saves the launcher's own show lock as on.</param>
+/// <param name="saveWaiting">Saves SharedShowLockWaiting: true = a write gave up, null = in step.</param>
+public sealed class HeadlessShowLock(SharedShowLock shared, Action lockLauncher, Action<bool?> saveWaiting, Action<string> log)
+{
+    /// <summary>Settings writes from a press and from a write's outcome take turns.</summary>
+    private readonly object _sync = new();
+    private Task _writes = Task.CompletedTask;
+    private int _writing;
+
+    public SharedShowLock Shared => shared;
+
+    /// <summary>A write to claude.json is on its way: the apps don't see show lock on yet, and it hasn't given up either.</summary>
+    public bool Writing => Volatile.Read(ref _writing) > 0;
+
+    public void TurnOn()
+    {
+        lock (_sync) lockLauncher();
+        // A press while the last one's write is still on its way: that write stands (one patient write at a time).
+        if (Writing) { log("show lock: sharing with apps is still pending"); return; }
+        Interlocked.Increment(ref _writing);
+        Task<SharedShowLock.RetryOutcome?> publish;
+        try { publish = shared.PublishAsync(true); }
+        catch (Exception) { Interlocked.Decrement(ref _writing); throw; }
+        if (publish.IsCompleted)
+        {
+            Interlocked.Decrement(ref _writing);
+            Record(publish.Result);
+            return;
+        }
+        log("show lock: sharing with apps is pending (another program is writing claude.json)");
+        var finish = Finish(publish);
+        lock (_sync) _writes = Task.WhenAll(_writes, finish);
+    }
+
+    private async Task Finish(Task<SharedShowLock.RetryOutcome?> publish)
+    {
+        try { Record(await publish.ConfigureAwait(false)); }
+        catch (Exception ex) { log($"show lock: the write to claude.json ended with an error ({ex.Message})"); }
+        finally { Interlocked.Decrement(ref _writing); }
+    }
+
+    private void Record(SharedShowLock.RetryOutcome? outcome)
+    {
+        if (outcome == null) return;   // a newer switch came first: that one reports
+        try
+        {
+            if (outcome == SharedShowLock.RetryOutcome.InStep)
+            {
+                lock (_sync) saveWaiting(null);
+                log("show lock: shared with apps");
+            }
+            else
+            {
+                // Recorded, so the next press and the window's banner (with Retry) tell a failed write from a choice
+                // made in Stagehand.
+                lock (_sync) saveWaiting(true);
+                log("show lock on for the launcher only: claude.json couldn't be written");
+            }
+        }
+        catch (Exception ex) { log($"show lock: couldn't save whether claude.json waits ({ex.Message})"); }
+    }
+
+    /// <summary>The warning for the reply, from the files as they are now (<see cref="SharedShowLock.WarningFor"/>), but
+    /// "still writing" while this copy's write is on its way (a damaged file is said as such).</summary>
+    public string? Warning(bool launcherLock, bool? sharedLock, bool? waiting, bool damaged)
+    {
+        var warning = SharedShowLock.WarningFor(launcherLock, sharedLock, waiting, damaged);
+        return warning != null && !damaged && Writing ? SharedShowLock.OnWriting : warning;
+    }
+
+    /// <summary>Completes once every write already on its way has finished or given up, and its outcome is saved.</summary>
+    public Task Settled() { lock (_sync) return _writes; }
+
+    /// <summary>The loop, then any show lock write still on its way: the process never ends before that write has
+    /// finished or given up (and a give-up is saved for the window). The exit code is the loop's.</summary>
+    public static int RunThenSettle(Func<int> run, HeadlessShowLock showLock, Action<string> log)
+    {
+        int code = run();
+        if (showLock.Writing) log("waiting for the show lock write to claude.json to finish before stopping");
+        showLock.Settled().GetAwaiter().GetResult();
+        return code;
+    }
+}
+
 /// <summary>The hidden copy's press gate, used as <see cref="LauncherTrigger"/>'s onWindow: switched off in the window →
 /// 503 from the very next press (the loop lets go within 3 s); otherwise the manifest is read again (the window may have
 /// installed or removed apps) and the action runs.</summary>

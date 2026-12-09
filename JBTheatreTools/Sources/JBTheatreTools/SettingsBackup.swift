@@ -476,18 +476,34 @@ struct SuiteBundleManifest {
 }
 
 enum SuiteBundle {
+    /// The temporary file `write` builds next to `dest` before it takes `dest`'s name.
+    static func temporaryURL(for dest: URL) -> URL {
+        dest.deletingLastPathComponent().appendingPathComponent(".\(dest.lastPathComponent).\(ProcessInfo.processInfo.processIdentifier).tmp")
+    }
+
     /// Zips `staging` (manifest.json + the .jbtt-settings files at its top level) into `dest`.
-    static func write(staging: URL, to dest: URL) throws {
-        let tmp = dest.deletingLastPathComponent().appendingPathComponent(".\(dest.lastPathComponent).\(ProcessInfo.processInfo.processIdentifier).tmp")
+    /// `interrupt` (the command line's Ctrl+C): the temporary file is one it removes on a second Ctrl+C, ditto is its
+    /// running child, and once it is cancelled the temporary file is removed instead of taking `dest`'s name
+    /// (`CancellationError`).
+    static func write(staging: URL, to dest: URL, interrupt: CommandInterrupt? = nil) throws {
+        let tmp = temporaryURL(for: dest)
+        interrupt?.alsoRemove(tmp)
         try? FileManager.default.removeItem(at: tmp)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         p.arguments = ["-c", "-k", "--norsrc", "--noextattr", "--noacl", staging.path, tmp.path]
         try p.run()
+        interrupt?.child.began { SettingsCLI.stop(p) }
         p.waitUntilExit()
+        interrupt?.child.ended()
         guard p.terminationStatus == 0 else {
             try? FileManager.default.removeItem(at: tmp)
+            if interrupt?.flag.isCancelled == true { throw CancellationError() }
             throw SuiteBackup.Failure.other("Couldn't write the backup file (ditto exit \(p.terminationStatus)).")
+        }
+        if interrupt?.flag.isCancelled == true {
+            try? FileManager.default.removeItem(at: tmp)
+            throw CancellationError()
         }
         if FileManager.default.fileExists(atPath: dest.path) { _ = try FileManager.default.replaceItemAt(dest, withItemAt: tmp) }
         else { try FileManager.default.moveItem(at: tmp, to: dest) }
@@ -643,6 +659,8 @@ struct SettingsCLIRun {
     var result: [String: Any]?
     var timedOut = false
     var launchError: String?
+    /// The launcher stopped it itself (a Ctrl+C on the command line, see `CommandInterrupt`), before it had finished.
+    var stopped = false
 
     var ok: Bool { exitCode == 0 && result?["ok"] as? Bool == true }
     var message: String? { result?["error"] as? String }
@@ -653,15 +671,23 @@ enum SettingsCLI {
     /// Runs `executable` with `arguments` + `--result <tmp>` (and `--passphrase-stdin`, the passphrase on one line of
     /// stdin, when `passphrase` isn't nil). An app too old for these flags opens its window instead of answering, so the
     /// run is bounded: past `timeout` it is stopped (only the process started here) and reported as timed out.
-    static func run(_ executable: URL, _ arguments: [String], passphrase: String?, timeout: TimeInterval) async -> SettingsCLIRun {
+    ///
+    /// The app runs in a process group of its own (Foundation's `Process` starts every child that way on macOS; the
+    /// test `testTheAppRunsInItsOwnProcessGroup` pins it), so a Ctrl+C typed at the terminal during `--backup-all` /
+    /// `--restore-all` reaches only the launcher, never an app half-way through its own export or import. The launcher
+    /// stops the app itself when it must: past `timeout`, or through `child` (the command line's Ctrl+C, see
+    /// `CommandInterrupt`), which this run registers while the app is running.
+    static func run(_ executable: URL, _ arguments: [String], passphrase: String?, timeout: TimeInterval,
+                    child: RunningChild? = nil) async -> SettingsCLIRun {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
-                cont.resume(returning: runBlocking(executable, arguments, passphrase: passphrase, timeout: timeout))
+                cont.resume(returning: runBlocking(executable, arguments, passphrase: passphrase, timeout: timeout, child: child))
             }
         }
     }
 
-    static func runBlocking(_ executable: URL, _ arguments: [String], passphrase: String?, timeout: TimeInterval) -> SettingsCLIRun {
+    static func runBlocking(_ executable: URL, _ arguments: [String], passphrase: String?, timeout: TimeInterval,
+                            child: RunningChild? = nil) -> SettingsCLIRun {
         let resultURL = FileManager.default.temporaryDirectory.appendingPathComponent("jbtt-result-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: resultURL) }
         let p = Process()
@@ -680,6 +706,9 @@ enum SettingsCLI {
         do { try p.run() } catch {
             return SettingsCLIRun(exitCode: nil, result: nil, timedOut: false, launchError: error.localizedDescription)
         }
+        let stoppedByLauncher = CancelFlag()
+        child?.began { stoppedByLauncher.cancel(); stop(p) }
+        defer { child?.ended() }
         // An app that exits without reading (too old for the flags) closes the pipe: never let that raise SIGPIPE here.
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         if let passphrase { try? input.fileHandleForWriting.write(contentsOf: Data((passphrase + "\n").utf8)) }
@@ -695,8 +724,21 @@ enum SettingsCLI {
         } else {
             run.exitCode = p.terminationStatus
         }
+        run.stopped = stoppedByLauncher.isCancelled
         if let data = try? Data(contentsOf: resultURL) { run.result = SuiteBackup.jsonObject(data) }
         return run
+    }
+
+    /// Stops `p` and, when it leads a process group of its own (as every app started here does), the rest of that group
+    /// (as Windows stops the process tree): TERM, then KILL after `grace`. Nothing happens once it has exited.
+    static func stop(_ p: Process, grace: TimeInterval = 3) {
+        guard p.isRunning else { return }
+        let pid = p.processIdentifier
+        let target = getpgid(pid) == pid ? -pid : pid
+        kill(target, SIGTERM)
+        let end = Date().addingTimeInterval(grace)
+        while p.isRunning, Date() < end { usleep(50_000) }
+        if p.isRunning { kill(target, SIGKILL) }
     }
 }
 
@@ -724,6 +766,8 @@ enum AppExportOutcome: Equatable {
 
 enum SettingsCLIClassify {
     static let unsupportedMessage = "This app's version can't back up its settings yet \u{2014} update it."
+    static let stoppedExport = "Stopped (Ctrl+C) while it was still running."
+    static let stoppedImport = "Stopped (Ctrl+C) while it was still running: its settings may be only partly restored. Restore it again."
 
     /// No answer, an answer that isn't the suite's result, or "bad usage": the app is too old for the command line.
     private static func looksUnsupported(_ r: SettingsCLIRun) -> Bool {
@@ -748,6 +792,7 @@ enum SettingsCLIClassify {
                        empty: (r.result?["items"] as? [Any])?.isEmpty == true)
         }
         if let e = r.launchError { return .failed("It couldn't be started (\(e)).") }
+        if r.stopped { return .failed(stoppedExport) }
         if r.timedOut && r.result == nil { return .unsupported }
         if looksUnsupported(r) { return .unsupported }
         return .failed(r.message ?? "It stopped with an error (\(r.exitCode.map(String.init) ?? "?")).")
@@ -771,6 +816,7 @@ enum SettingsCLIClassify {
                        restartNeeded: r.result?["restart_needed"] as? Bool == true)
         }
         if let e = r.launchError { return .failed("It couldn't be started (\(e)).") }
+        if r.stopped { return .failed(stoppedImport) }
         switch r.exitCode {
         case 2: return .passphrase(wrong: r.code == "wrong_passphrase",
                                    message: r.message ?? "This backup's passwords are protected. Enter its passphrase.")
@@ -823,10 +869,11 @@ extension SuiteBackup {
     }
 
     /// Asks each installed edition in turn (Full first) until one answers; the one that did is the one used.
-    static func probe(_ target: BackupTarget) async -> (slot: BackupSlot?, probe: AppBackupProbe) {
+    static func probe(_ target: BackupTarget, child: RunningChild? = nil) async -> (slot: BackupSlot?, probe: AppBackupProbe) {
         var last: AppBackupProbe = .unsupported
         for slot in target.slots {
-            let r = await SettingsCLI.run(slot.executable, ["--settings-describe"], passphrase: nil, timeout: describeTimeout)
+            let r = await SettingsCLI.run(slot.executable, ["--settings-describe"], passphrase: nil, timeout: describeTimeout,
+                                          child: child)
             let p = SettingsCLIClassify.describe(r)
             if case .ready = p { return (slot, p) }
             last = p
@@ -849,27 +896,41 @@ struct SuiteBackupLine: Identifiable, Equatable {
 extension SuiteBackup {
     /// Runs every chosen app's export into one bundle at `dest`, plus the launcher's own settings when asked.
     /// Returns a line per app; throws only when nothing at all could be saved or the file can't be written.
+    /// `interrupt` (the command line's Ctrl+C): the staging folder goes under its folder, each app runs as its running
+    /// child, and once it is cancelled the app being backed up finishes, nothing else runs, no backup file is written
+    /// and `BackupStopped` is thrown (the staging folder is removed either way).
     static func backUpAll(_ chosen: [(target: BackupTarget, slot: BackupSlot)], includeLauncher: Bool,
                           prefs: LauncherPrefs, secrets: LauncherSecrets, launcherVersion: String,
                           includeSecrets: Bool, passphrase: String?, dest: URL, limits: BundleLimits = .standard,
+                          interrupt: BackupInterrupt? = nil,
                           progress: @escaping (_ id: String, _ message: String) -> Void = { _, _ in }) async throws -> [SuiteBackupLine] {
         // The same limits a restore applies; the manifest's room is kept first.
         let budget = BundleBudget(limits)
         _ = budget.fits(limits.manifestBytes, fileLimit: limits.manifestBytes)
         let fm = FileManager.default
-        let staging = fm.temporaryDirectory.appendingPathComponent("jbtt-backup-\(UUID().uuidString)", isDirectory: true)
+        let staging = (interrupt?.folder ?? fm.temporaryDirectory)
+            .appendingPathComponent("jbtt-backup-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: staging) }
         var lines: [SuiteBackupLine] = []
         var entries: [SuiteBundleApp] = []
         let pass = (passphrase?.isEmpty == false) ? passphrase : nil
-        for (target, slot) in chosen {
+        var exported = 0
+        /// A Ctrl+C came: the rest are listed as not backed up, and no file is written.
+        func stopped(after index: Int) -> BackupStopped {
+            BackupStopped(lines: lines + BackupInterrupt.notReached(chosen.dropFirst(index).map { ($0.target.id, $0.target.name) },
+                                                                    launcher: includeLauncher),
+                          exported: exported)
+        }
+        for (index, (target, slot)) in chosen.enumerated() {
+            if interrupt?.flag.isCancelled == true { throw stopped(after: index) }
             progress(target.id, "Backing up\u{2026}")
             let file = "\(target.id).\(settingsExt)"
             var args = ["--settings-export", staging.appendingPathComponent(file).path]
             if includeSecrets { args.append("--include-secrets") }
             let line: String? = includeSecrets ? (pass ?? "") : nil   // the stdin line (empty = no passphrase)
-            let r = await SettingsCLI.run(slot.executable, args, passphrase: line, timeout: runTimeout)
+            let r = await SettingsCLI.run(slot.executable, args, passphrase: line, timeout: runTimeout, child: interrupt?.child)
+            exported += 1
             switch SettingsCLIClassify.export(r) {
             case .ok(let n, let prot, _) where n > 0 && pass != nil && !prot:
                 // Asked for a passphrase but the app wrote its passwords in plain text: never keep that file.
@@ -895,6 +956,7 @@ extension SuiteBackup {
                 lines.append(SuiteBackupLine(id: target.id, name: target.name, state: .failed, detail: [m]))
             }
         }
+        if interrupt?.flag.isCancelled == true { throw stopped(after: chosen.count) }
         var launcherFileName: String?
         if includeLauncher {
             progress(launcherId, "Backing up\u{2026}")
@@ -924,7 +986,10 @@ extension SuiteBackup {
         }
         try atomicWrite(manifestData, to: staging.appendingPathComponent(manifestFile))
         progress("", "Saving the backup\u{2026}")
-        try SuiteBundle.write(staging: staging, to: dest)
+        do { try SuiteBundle.write(staging: staging, to: dest, interrupt: interrupt) } catch is CancellationError {
+            // Stopped while the file was being written: the launcher's part was done, nothing was saved.
+            throw BackupStopped(lines: lines, exported: exported)
+        }
         return lines
     }
 
@@ -937,12 +1002,15 @@ extension SuiteBackup {
     }
 
     /// Restores one app from its file in an opened bundle, trying each installed edition until one answers.
-    static func restoreApp(file: URL, slots: [BackupSlot], passphrase: String?, restoreSecrets: Bool) async -> AppImportOutcome {
+    /// `child`: the command line's (see `CommandInterrupt`), so a Ctrl+C can stop an app that is still running long past
+    /// the time a restore takes.
+    static func restoreApp(file: URL, slots: [BackupSlot], passphrase: String?, restoreSecrets: Bool,
+                           child: RunningChild? = nil) async -> AppImportOutcome {
         var last: AppImportOutcome = .unsupported
         for slot in slots {
             var args = ["--settings-import", file.path]
             if !restoreSecrets { args.append("--no-secrets") }
-            let r = await SettingsCLI.run(slot.executable, args, passphrase: passphrase ?? "", timeout: runTimeout)
+            let r = await SettingsCLI.run(slot.executable, args, passphrase: passphrase ?? "", timeout: runTimeout, child: child)
             let outcome = SettingsCLIClassify.importResult(r)
             if outcome != .unsupported { return outcome }
             last = outcome

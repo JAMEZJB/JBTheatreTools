@@ -25,19 +25,15 @@ internal static class TriggerHostMain
             .Select(a => new LauncherActions.App(a.Id, a.Name,
                 a.SlotsFullFirst().Select(s => new LauncherActions.Slot(s.Key, a.VariantSuffix(s.Edition))).ToList()))
             .ToList();
+        // Show lock on is answered at once: the launcher's own lock, one quick try at claude.json, and the patient
+        // write in the background when another program is writing it (waited for before this copy exits).
+        var showLock = new HeadlessShowLock(SharedShowLock.ClaudeFile(),
+            lockLauncher: () => { var s = AppSettings.Load(); s.ShowLock = true; s.Save(); },
+            saveWaiting: waiting => { var s = AppSettings.Load(); s.SharedShowLockWaiting = waiting; s.Save(); },
+            log: L);
         var host = new HeadlessActionHost(apps,
             showLock: () => AppSettings.Load().ShowLock || ClaudeSettingsFile.SuiteShowLock() == true,
-            turnShowLockOn: () =>
-            {
-                var s = AppSettings.Load();
-                s.ShowLock = true;
-                s.Save();
-                // Recorded either way, so the warning below tells a failed write from a choice made in Stagehand.
-                bool written = ClaudeSettingsFile.SetSuiteShowLock(true);
-                s.SharedShowLockWaiting = written ? null : true;
-                s.Save();
-                if (!written) L("show lock on for the launcher only: claude.json couldn't be written");
-            },
+            turnShowLockOn: showLock.TurnOn,
             tickedApps: () => AppSettings.Load().WebTriggerApps,
             installedVersion: k => InstallManager.Shared.InstalledVersion(k),
             isOpen: k =>
@@ -50,13 +46,14 @@ internal static class TriggerHostMain
             version: Version(),
             log: L,
             // From the two files as they are now, whoever wrote them: the launcher's settings have show lock on but
-            // claude.json doesn't. "Couldn't turn on" only when a write failed (this copy's, or the window's earlier);
-            // otherwise it was turned off in Stagehand, and the warning says just that.
+            // claude.json doesn't. While this copy's write is on its way, "still writing"; "Couldn't turn on" only when
+            // a write failed (this copy's, or the window's earlier); otherwise it was turned off in Stagehand, and the
+            // warning says just that.
             showLockWarning: () =>
             {
                 var s = AppSettings.Load();
-                return SharedShowLock.WarningFor(s.ShowLock, ClaudeSettingsFile.SuiteShowLock(), s.SharedShowLockWaiting,
-                                                 ClaudeSettingsFile.IsDamaged());
+                return showLock.Warning(s.ShowLock, ClaudeSettingsFile.SuiteShowLock(), s.SharedShowLockWaiting,
+                                        ClaudeSettingsFile.IsDamaged());
             },
             appsShowLock: () => ClaudeSettingsFile.SuiteShowLock() == true);
         // The token is read again on every pass (a change made in the window applies at once).
@@ -72,7 +69,7 @@ internal static class TriggerHostMain
             windowOpen: () => TriggerRegistration.WindowRunning(TriggerRegistration.StateDir(), Environment.ProcessId, pid =>
                 TriggerRegistration.PidAlive(pid) && ProcessInfo.ImagePath(pid) is { } image && Environment.ProcessPath is { } self &&
                 string.Equals(Path.GetFullPath(image), Path.GetFullPath(self), StringComparison.OrdinalIgnoreCase)));
-        return runner.Run(TimeSpan.FromSeconds(WebTriggerContract.RetrySeconds));
+        return HeadlessShowLock.RunThenSettle(() => runner.Run(TimeSpan.FromSeconds(WebTriggerContract.RetrySeconds)), showLock, L);
     }
 
     /// <summary>The launcher's version, as the window shows it (a dev build's full tag).</summary>

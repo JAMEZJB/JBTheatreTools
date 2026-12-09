@@ -78,12 +78,13 @@ public sealed class SharedShowLock
         _replace = replace;
     }
 
-    /// <summary>The real claude.json (or a stand-in path, for tests).</summary>
-    public static SharedShowLock ClaudeFile(string? path = null) => new(
-        (on, stamp) => ClaudeSettingsFile.SetSuiteShowLock(on, path, onlyIfStamp: stamp),
+    /// <summary>The real claude.json (or a stand-in path, for tests). <paramref name="clock"/> measures both waits (a
+    /// test's stand-in counts tries instead of timing them); null = real time.</summary>
+    public static SharedShowLock ClaudeFile(string? path = null, SettingsFileLock.IClock? clock = null) => new(
+        (on, stamp) => ClaudeSettingsFile.SetSuiteShowLock(on, path, onlyIfStamp: stamp, clock: clock),
         () => ClaudeSettingsFile.SuiteShowLock(path),
         () => ClaudeSettingsFile.Stamp(path),
-        (on, stamp) => ClaudeSettingsFile.SetSuiteShowLock(on, path, quick: true, onlyIfStamp: stamp),
+        (on, stamp) => ClaudeSettingsFile.SetSuiteShowLock(on, path, quick: true, onlyIfStamp: stamp, clock: clock),
         () => ClaudeSettingsFile.IsDamaged(path),
         on => ClaudeSettingsFile.ReplaceDamaged(on, path));
 

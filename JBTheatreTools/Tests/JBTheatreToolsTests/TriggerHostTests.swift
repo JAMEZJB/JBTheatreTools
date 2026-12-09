@@ -352,23 +352,33 @@ final class HeadlessTriggerHostTests: XCTestCase {
         let claude = ro.appendingPathComponent("claude.json")
         let deps = HeadlessTriggerHost.Deps(defaults: defaults, claudeURL: claude, installs: installs,
                                             isOpen: { _ in false }, launch: { _ in }, version: "1.37.0")
-        let host = HeadlessTriggerHost.make(apps: apps, deps: deps, log: { _ in })
+        let lock = HeadlessShowLock(shared: .claudeFile(at: claude), defaults: defaults, log: { _ in })
+        let host = HeadlessTriggerHost.make(apps: apps, deps: deps, lock: lock, log: { _ in })
         let run = HeadlessTriggerHost.runner(host: host, enabled: { true }, reload: { installs.reloadFromDisk() })
 
+        // The quick try fails, so the press is answered while the patient one is still to come; then it fails too.
         var (status, reply) = await press(run, "show-lock-on")
         XCTAssertEqual(status, 502)
-        XCTAssertEqual(reply["error"] as? String, SharedShowLock.onFailed)
+        XCTAssertEqual(reply["error"] as? String, SharedShowLock.onWriting)
         XCTAssertEqual(reply["apps_show_lock"] as? Bool, false)
         XCTAssertTrue(defaults.bool(forKey: AppState.showLockKey), "the launcher's own lock holds")
+        await lock.settled()
+        XCTAssertEqual(defaults.object(forKey: SharedShowLock.waitingKey) as? Bool, true)
+        (status, reply) = await press(run, "show-lock-on")
+        XCTAssertEqual(status, 502)
+        XCTAssertEqual(reply["error"] as? String, SharedShowLock.onWriting)
+        await lock.settled()
         (status, reply) = await press(run, "status")
+        XCTAssertTrue((reply["summary"] as? String ?? "").contains("Couldn't turn on show lock for apps"), "\(reply)")
         XCTAssertEqual(reply["show_lock"] as? Bool, true)
         XCTAssertEqual(reply["apps_show_lock"] as? Bool, false)
 
-        // Writable again: the next press gets it to the apps.
+        // Writable again: the next press gets it to the apps (the quick try lands: answered at once, in step).
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ro.path)
         (status, reply) = await press(run, "show-lock-on")
         XCTAssertEqual(status, 200)
         XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: claude), true)
+        XCTAssertNil(defaults.object(forKey: SharedShowLock.waitingKey))
         (status, reply) = await press(run, "status")
         XCTAssertEqual(reply["apps_show_lock"] as? Bool, true)
     }
@@ -399,6 +409,142 @@ final class HeadlessTriggerHostTests: XCTestCase {
         (status, reply) = await press(run, "show-lock-on")
         XCTAssertEqual(status, 200)
         XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: claude), true)
+    }
+
+    // MARK: - show lock on while another writer holds claude.json.lock
+
+    /// A clock that moves only when a waiter sleeps on it, shared by the quick try and the patient write (they take
+    /// turns). A sleep that starts once the quick budget is spent is the patient write's: the first one waits for `go`,
+    /// so the test decides when the background write goes on, and nothing is timed.
+    final class GatedClock: @unchecked Sendable {
+        private let gate = NSLock()
+        private var t: TimeInterval = 0
+        private var n = 0
+        private var opened = false
+        let go = DispatchSemaphore(value: 0)
+        private(set) var clock: SettingsFileLock.Clock!
+
+        init() {
+            clock = SettingsFileLock.Clock(now: { [unowned self] in now }, sleep: { [unowned self] d in
+                let patient = locked { t >= SettingsFileLock.quickWait - 1e-9 && !opened }
+                if patient {
+                    _ = go.wait(timeout: .now() + 10)   // a bound, never an assertion: a press that waited fails below
+                    locked { opened = true }
+                }
+                locked { t += d; n += 1 }
+            })
+        }
+
+        private func locked<T>(_ body: () -> T) -> T { gate.lock(); defer { gate.unlock() }; return body() }
+        var now: TimeInterval { locked { t } }
+        var sleeps: Int { locked { n } }
+        var released: Bool { locked { opened } }
+    }
+
+    final class Lines: @unchecked Sendable {
+        private let gate = NSLock()
+        private var all: [String] = []
+        func add(_ line: String) { gate.lock(); all.append(line); gate.unlock() }
+        var lines: [String] { gate.lock(); defer { gate.unlock() }; return all }
+    }
+
+    /// The hidden copy as TriggerHostMain composes it (HeadlessShowLock on the real claude.json writers, on a temp
+    /// path), with claude.json.lock held by another writer and the gated clock.
+    private func lockedHost() throws -> (run: WebTriggerServer.Runner, lock: HeadlessShowLock, held: SettingsFileLock.Held,
+                                         clock: GatedClock, lines: Lines, claude: URL) {
+        let support = root.appendingPathComponent("support-busy", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let installs = InstallManager(supportDir: support)
+        let claude = root.appendingPathComponent("claude.json")
+        XCTAssertTrue(ClaudeSettingsFile.setSuiteShowLock(false, at: claude))
+        let held = try XCTUnwrap(SettingsFileLock.acquire(claude, wait: 0, warn: { _ in }))   // another writer
+        let clock = GatedClock(), lines = Lines()
+        let lock = HeadlessShowLock(shared: .claudeFile(at: claude, clock: clock.clock), defaults: defaults, log: lines.add)
+        let deps = HeadlessTriggerHost.Deps(defaults: defaults, claudeURL: claude, installs: installs,
+                                            isOpen: { _ in false }, launch: { _ in }, version: "1.42.1")
+        let host = HeadlessTriggerHost.make(apps: apps, deps: deps, lock: lock, log: lines.add)
+        let run = HeadlessTriggerHost.runner(host: host, enabled: { true }, reload: { installs.reloadFromDisk() })
+        return (run, lock, held, clock, lines, claude)
+    }
+
+    /// The press is answered after the quick try alone: on, with sharing still pending — and the patient write is still
+    /// waiting for `go`, so nothing waited for it.
+    private func assertAnsweredAtOnce(_ status: Int, _ reply: [String: Any], _ h: (run: WebTriggerServer.Runner, lock: HeadlessShowLock,
+                                      held: SettingsFileLock.Held, clock: GatedClock, lines: Lines, claude: URL)) {
+        XCTAssertFalse(h.clock.released, "answered before the background write went on")
+        XCTAssertEqual(h.clock.sleeps, 3, "the quick try only: 60 ms in 20 ms tries, the window's budget")
+        XCTAssertGreaterThanOrEqual(h.clock.now, SettingsFileLock.quickWait - 1e-9)
+        XCTAssertEqual(status, 502)
+        XCTAssertEqual(reply["error"] as? String, SharedShowLock.onWriting, "on; sharing with apps is pending")
+        XCTAssertEqual(reply["show_lock"] as? Bool, true)
+        XCTAssertEqual(reply["apps_show_lock"] as? Bool, false)
+        XCTAssertTrue(defaults.bool(forKey: AppState.showLockKey), "the launcher's own lock is on at once")
+        XCTAssertTrue(h.lock.writing)
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: h.claude), false)
+        XCTAssertNil(defaults.object(forKey: SharedShowLock.waitingKey))
+    }
+
+    func testAShowLockPressUnderABusyClaudeJsonIsAnsweredAtOnceAndTheWriteLandsLater() async throws {
+        let h = try lockedHost()
+        let (status, reply) = await press(h.run, "show-lock-on")
+        assertAnsweredAtOnce(status, reply, h)
+        // Another press meanwhile: still pending, and no second patient write is queued behind the first.
+        let (again, againReply) = await press(h.run, "show-lock-on")
+        XCTAssertEqual(again, 502)
+        XCTAssertEqual(againReply["error"] as? String, SharedShowLock.onWriting)
+        let (_, status1) = await press(h.run, "status")
+        XCTAssertTrue((status1["summary"] as? String ?? "").contains("Still writing"), "\(status1)")
+
+        // The other writer lets go; the background write goes on and lands.
+        SettingsFileLock.release(h.held)
+        h.clock.go.signal()
+        await h.lock.settled()
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: h.claude), true)
+        XCTAssertFalse(h.lock.writing)
+        XCTAssertNil(defaults.object(forKey: SharedShowLock.waitingKey))
+        XCTAssertEqual(h.lines.lines.filter { $0.contains("sharing with apps is pending") }.count, 1)
+        XCTAssertEqual(h.lines.lines.filter { $0.hasSuffix("shared with apps") }.count, 1)
+        let (status2, reply2) = await press(h.run, "status")
+        XCTAssertEqual(status2, 200)
+        XCTAssertEqual(reply2["apps_show_lock"] as? Bool, true)
+        let (onAgain, onReply) = await press(h.run, "show-lock-on")
+        XCTAssertEqual(onAgain, 200)
+        XCTAssertEqual(onReply["changed"] as? Bool, false, "on; shared with apps")
+    }
+
+    func testAShowLockWriteThatGivesUpSetsTheWaitingFlagForTheWindow() async throws {
+        let h = try lockedHost()
+        defer { SettingsFileLock.release(h.held) }
+        let (status, reply) = await press(h.run, "show-lock-on")
+        assertAnsweredAtOnce(status, reply, h)
+        // The other writer keeps it for all of the patient write's 2 s (counted in tries): it gives up.
+        h.clock.go.signal()
+        await h.lock.settled()
+        XCTAssertEqual(h.clock.now, SettingsFileLock.quickWait + SettingsFileLock.defaultWait, accuracy: 0.03)
+        XCTAssertEqual(defaults.object(forKey: SharedShowLock.waitingKey) as? Bool, true, "the window's banner and Retry pick it up")
+        XCTAssertTrue(defaults.bool(forKey: AppState.showLockKey), "fail closed: the launcher's own lock stays on")
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: h.claude), false)
+        XCTAssertFalse(h.lock.writing)
+        XCTAssertEqual(h.lines.lines.filter { $0.contains("claude.json couldn't be written") }.count, 1, "said once")
+        let (_, after) = await press(h.run, "status")
+        XCTAssertEqual(after["apps_show_lock"] as? Bool, false)
+        XCTAssertTrue((after["summary"] as? String ?? "").contains("Couldn't turn on show lock for apps"), "\(after)")
+    }
+
+    /// The process ends only after a write on its way has finished or given up: the loop's end lets the write go on
+    /// (`go`), and the waiting flag is already set when the exit code comes back (checked on the main actor, where the
+    /// write's outcome is recorded, before anything else can run there).
+    @MainActor
+    func testTheHiddenCopyDoesNotExitBeforeAPendingWriteEnds() async throws {
+        let h = try lockedHost()
+        defer { SettingsFileLock.release(h.held) }
+        let (status, reply) = await press(h.run, "show-lock-on")
+        assertAnsweredAtOnce(status, reply, h)
+        let code = await TriggerHostMain.runThenSettle({ h.clock.go.signal(); return 0 }, lock: h.lock, log: h.lines.add)
+        XCTAssertEqual(code, 0)
+        XCTAssertEqual(defaults.object(forKey: SharedShowLock.waitingKey) as? Bool, true)
+        XCTAssertFalse(h.lock.writing)
+        XCTAssertTrue(h.lines.lines.contains { $0.hasPrefix("waiting for the show lock write") })
     }
 
     func testHiddenCopyTokenWord() {
