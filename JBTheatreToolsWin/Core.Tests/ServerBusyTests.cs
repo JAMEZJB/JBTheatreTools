@@ -52,8 +52,95 @@ public class ServerBusyTests
         Assert.DoesNotContain("-", ServerBusy.Message(retryAfter));
     }
 
+    // ---- --list and --list --json at a busy server (Cli.ListingAsync, the listing both commands print) ----
+
+    private static List<CatalogApp> Apps(int n) => Enumerable.Range(0, n).Select(i => new CatalogApp
+    {
+        Id = $"demo{i}", Name = $"Demo {i}", Owner = "placeholder", Repo = $"demo{i}",
+        Assets = new() { ["windows-x64"] = $"Demo{i}-Windows-x64.exe" },
+    }).ToList();
+
+    /// <summary>A stand-in for the client's release list: answer <paramref name="answers"/>[n] to the n-th question (a
+    /// list, or an exception to throw), counting the questions.</summary>
+    private sealed class Releases(params object[] answers)
+    {
+        public int Asked { get; private set; }
+        public Task<List<ReleaseInfo>> For(CatalogApp app)
+        {
+            var answer = answers[Asked++];
+            return answer is Exception e ? Task.FromException<List<ReleaseInfo>>(e) : Task.FromResult((List<ReleaseInfo>)answer);
+        }
+    }
+
+    private static readonly string Line30 = ServerBusy.Message("30");
+
+    private static List<string?> JsonStatuses(Cli.ListResult r) =>
+        r.Rows.Select(row => (string?)Cli.ListJsonEntry(row, null, $"{row.App.Name}.exe", l => l.FirstOrDefault(), true, false)["status"]).ToList();
+
     [Fact]
-    public void ListJsonCallsItBusyAsTheMacDoes() => Assert.Equal("busy", ServerBusy.ListStatus);
+    public async Task ABusyServerStopsTheListMarksTheRestBusyAndExits5()
+    {
+        var ask = new Releases(new GitHubException(GitHubErrorKind.Busy, Line30));
+        var r = await Cli.ListingAsync(Apps(4), ask.For);
+        Assert.Equal(1, ask.Asked);                                   // no app after the busy answer is asked
+        Assert.Equal(new[] { "busy", "busy", "busy", "busy" }, JsonStatuses(r));
+        Assert.Equal(Line30, r.Busy);
+        Assert.Equal(5, r.Exit);
+        Assert.Equal(Cli.ExitCode.Download, r.Exit);
+        // Only the app that got the answer carries its line as its "error".
+        var errors = r.Rows.Select(row => (string?)Cli.ListJsonEntry(row, null, null, l => l.FirstOrDefault(), true, false)["error"]);
+        Assert.Equal(new[] { Line30, null, null, null }, errors);
+    }
+
+    [Fact]
+    public async Task ABusyAnswerPartWayKeepsWhatWasAlreadyAnsweredInBothListings()
+    {
+        var release = new ReleaseInfo { TagName = "v1.2.0", Assets = { new ReleaseAsset { Name = "Demo 0.exe", Size = 2048 } } };
+        var ask = new Releases(new List<ReleaseInfo> { release }, new GitHubException(GitHubErrorKind.Busy, Line30));
+        var r = await Cli.ListingAsync(Apps(3), ask.For);
+        Assert.Equal(2, ask.Asked);
+        Assert.Equal(new[] { "ok", "busy", "busy" }, JsonStatuses(r));
+        Assert.Equal(5, r.Exit);
+        // Plain --list: "busy" as the latest version; the app that got the answer says why, the one after it wasn't started.
+        var lines = r.Rows.Select(row => Cli.ListTextLine(row, "v1.0.0", $"{row.App.Name}.exe", l => l.FirstOrDefault(), true, false)).ToList();
+        Assert.Contains("latest=v1.2.0", lines[0]);
+        Assert.Contains("Demo 0.exe (2 KB)", lines[0]);
+        Assert.Contains("installed=v1.0.0", lines[0]);
+        Assert.Contains("latest=busy", lines[1]);
+        Assert.EndsWith(Line30, lines[1]);
+        Assert.Contains("latest=busy", lines[2]);
+        Assert.EndsWith(ServerBusy.NotStarted, lines[2]);
+    }
+
+    [Fact]
+    public async Task AListThatIsNeverBusyAsksEveryAppAndExits0()
+    {
+        var ask = new Releases(new List<ReleaseInfo>(), new HttpRequestException("placeholder failure"), new List<ReleaseInfo>());
+        var r = await Cli.ListingAsync(Apps(3), ask.For);
+        Assert.Equal(3, ask.Asked);
+        Assert.Equal(new[] { "no-release", "error", "no-release" }, JsonStatuses(r));
+        Assert.Null(r.Busy);
+        Assert.Equal(0, r.Exit);
+        // No credentials at all: nothing is asked, nothing is busy.
+        var none = await Cli.ListingAsync(Apps(3), null);
+        Assert.Equal(new[] { "no-auth", "no-auth", "no-auth" }, JsonStatuses(none));
+        Assert.Equal(0, none.Exit);
+    }
+
+    /// <summary>The Mac's --list --json gives a busy server's apps the status this listing gives them: read from the Mac's
+    /// own CLI.swift, so a change on either side fails here.</summary>
+    [Fact]
+    public async Task ListJsonCallsItBusyAsTheMacDoes()
+    {
+        var swift = File.ReadAllText(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile())))!,
+                                                  "JBTheatreTools", "Sources", "JBTheatreTools", "CLI.swift"));
+        var m = System.Text.RegularExpressions.Regex.Match(swift, @"where\s+e\.isBusy\s*\{\s*o\[""status""\]\s*=\s*""([^""]+)""");
+        Assert.True(m.Success, "the Mac's busy status is no longer set where this test looks for it");
+        var r = await Cli.ListingAsync(Apps(2), new Releases(new GitHubException(GitHubErrorKind.Busy, Line30)).For);
+        Assert.All(JsonStatuses(r), status => Assert.Equal(m.Groups[1].Value, status));
+    }
+
+    private static string ThisFile([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;
 
     [Fact]
     public void Only429And503AndGitHubsRateLimit403AreBusy()

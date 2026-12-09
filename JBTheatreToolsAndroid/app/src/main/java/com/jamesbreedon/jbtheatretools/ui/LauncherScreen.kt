@@ -79,6 +79,7 @@ import com.jamesbreedon.jbtheatretools.core.PreviousVersion
 import com.jamesbreedon.jbtheatretools.core.AppLayout
 import com.jamesbreedon.jbtheatretools.core.SetupProfile
 import com.jamesbreedon.jbtheatretools.core.StatusFilter
+import com.jamesbreedon.jbtheatretools.core.KeptLedger
 import com.jamesbreedon.jbtheatretools.core.VersionCompare
 import java.time.Instant
 import java.time.LocalDate
@@ -508,6 +509,33 @@ fun LauncherScreen(vm: LauncherViewModel, widthClass: WindowWidthSizeClass) {
         }
     }
 
+    // Rule 8: deleting a kept build whose removal may still be answered warns about Android's remove dialog first.
+    state.confirmDeleteKept?.let { retry ->
+        val name = retry.request.app.name
+        val kept = VersionCompare.display(retry.plan.tag)
+        ModalBottomSheet(
+            onDismissRequest = vm::cancelDeleteKept,
+            containerColor = c.raised,
+            shape = RoundedCornerShape(topStart = Radii.window, topEnd = Radii.window),
+            sheetState = rememberModalBottomSheetState(),
+        ) {
+            Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+                TitleText("Delete the kept $kept?", maxLines = 3)
+                VSpace(6.dp)
+                BodyText(
+                    KeptLedger.deleteWarning(name) + "\n\n" +
+                        "With the dialog gone, $name stays at ${VersionCompare.display(retry.plan.from)} and a new change of version can start.",
+                    maxLines = Int.MAX_VALUE,
+                )
+                VSpace(16.dp)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SecondaryButton("Keep it", Modifier.weight(1f), onClick = vm::cancelDeleteKept)
+                    DangerButton("Delete", Modifier.weight(1f)) { vm.confirmDeleteKept() }
+                }
+            }
+        }
+    }
+
     // An older version didn't install after Android removed the app: the app is gone, the checked build is kept.
     state.retrySheet?.let { retry ->
         val name = retry.request.app.name
@@ -827,7 +855,7 @@ private fun TileGrid(
             }
             if (!collapsed) {
                 items(rows, key = { it.app.id }) { status ->
-                    AppTile(status, state.progress[status.app.id], vm)
+                    AppTile(status, state.progress[status.app.id], vm, state.keptWaiting[status.app.id])
                 }
             }
         }
@@ -836,7 +864,7 @@ private fun TileGrid(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AppTile(status: AppStatus, progress: InstallProgress?, vm: LauncherViewModel) {
+private fun AppTile(status: AppStatus, progress: InstallProgress?, vm: LauncherViewModel, keptHint: String?) {
     val c = House.colors
     Column(
         Modifier
@@ -874,6 +902,10 @@ private fun AppTile(status: AppStatus, progress: InstallProgress?, vm: LauncherV
         } else {
             SmallText(status.note ?: "", color = c.text3, weight = FontWeight.Normal, align = TextAlign.Center, maxLines = 2)
         }
+        if (keptHint != null) {
+            // A kept build waits with nothing on its way: Update all leaves the app alone until it's dealt with.
+            SmallText(keptHint, color = c.text2, weight = FontWeight.Medium, align = TextAlign.Center, maxLines = 3)
+        }
         if (progress != null && progress.isActive) {
             VSpace(4.dp)
             HouseProgress(progress.fraction.toFloat(), Modifier.fillMaxWidth().padding(horizontal = 6.dp))
@@ -907,7 +939,7 @@ private fun GroupedList(vm: LauncherViewModel, state: LauncherUiState, gutter: a
             }
             if (!collapsed) {
                 items(rows, key = { it.app.id }) { status ->
-                    AppRow(status, state.progress[status.app.id], vm, state.showLock)
+                    AppRow(status, state.progress[status.app.id], vm, state.showLock, state.keptWaiting[status.app.id])
                 }
             }
         }
@@ -916,7 +948,7 @@ private fun GroupedList(vm: LauncherViewModel, state: LauncherUiState, gutter: a
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AppRow(status: AppStatus, progress: InstallProgress?, vm: LauncherViewModel, locked: Boolean) {
+private fun AppRow(status: AppStatus, progress: InstallProgress?, vm: LauncherViewModel, locked: Boolean, keptHint: String?) {
     val c = House.colors
     Column(
         Modifier.fillMaxWidth().padding(vertical = 4.dp)
@@ -948,6 +980,8 @@ private fun AppRow(status: AppStatus, progress: InstallProgress?, vm: LauncherVi
                         color = c.text3, weight = FontWeight.Normal, maxLines = 1,
                     )
                 }
+                // A kept build waits with nothing on its way: Update all leaves the app alone until it's dealt with.
+                keptHint?.let { SmallText(it, color = c.text2, weight = FontWeight.Medium, maxLines = 2) }
             }
             HSpace(12.dp)
             Column(horizontalAlignment = Alignment.End, modifier = Modifier.widthIn(min = 120.dp)) {
@@ -1050,15 +1084,15 @@ private fun UpdatesList(vm: LauncherViewModel, state: LauncherUiState, gutter: a
             }
         } else if (pending.isNotEmpty()) {
             item { SectionHeader("Updates available") }
-            items(pending, key = { it.app.id }) { AppRow(it, state.progress[it.app.id], vm, state.showLock) }
+            items(pending, key = { it.app.id }) { AppRow(it, state.progress[it.app.id], vm, state.showLock, state.keptWaiting[it.app.id]) }
         }
         if (held.isNotEmpty()) {
             item { SectionHeader("Held at their version") }
-            items(held, key = { "held-" + it.app.id }) { AppRow(it, state.progress[it.app.id], vm, state.showLock) }
+            items(held, key = { "held-" + it.app.id }) { AppRow(it, state.progress[it.app.id], vm, state.showLock, state.keptWaiting[it.app.id]) }
         }
         if (notInstalled.isNotEmpty()) {
             item { SectionHeader("Not installed") }
-            items(notInstalled, key = { it.app.id }) { AppRow(it, state.progress[it.app.id], vm, state.showLock) }
+            items(notInstalled, key = { it.app.id }) { AppRow(it, state.progress[it.app.id], vm, state.showLock, state.keptWaiting[it.app.id]) }
         }
     }
 }

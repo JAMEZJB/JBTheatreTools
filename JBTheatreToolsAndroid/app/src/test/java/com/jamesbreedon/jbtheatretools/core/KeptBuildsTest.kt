@@ -133,4 +133,30 @@ class KeptBuildsTest {
         )
         assertEquals(emptyList<KeptBuild>(), KeptBuildStore(dir).load())
     }
+
+    @Test fun aRecordThatCantBeReplacedLeavesTheOldOneAsItWas() {
+        val dir = tmp.newFolder("staged")
+        val staged = build(dir)
+        val first = KeptBuild.of(plan, staged, "PICKED", "Android was asked to remove it (placeholder)", awaitingRemoval = true, now = 1_000)
+        KeptBuildStore(dir).save(first)
+        // The file system refuses every rename (a full disk, a read-only folder).
+        val refusing = KeptBuildStore(dir) { _, _ -> false }
+        try {
+            refusing.save(first.copy(reason = "the install hadn't finished (placeholder)", awaitingRemoval = false, savedAt = 2_000))
+            fail("expected the save to fail")
+        } catch (_: IllegalStateException) {
+        }
+        assertEquals("the earlier record is untouched", first, KeptBuildStore(dir).load().single())
+        assertTrue(staged.file.isFile)
+        assertFalse("no temporary file left", File(dir, "${staged.file.name}${KeptBuildStore.SUFFIX}.tmp").exists())
+    }
+
+    @Test fun aRecordReplacesTheOldOneInOneStep() {
+        val dir = tmp.newFolder("staged")
+        val staged = build(dir)
+        val store = KeptBuildStore(dir)
+        store.save(KeptBuild.of(plan, staged, "PICKED", "first (placeholder)", awaitingRemoval = true, now = 1_000))
+        store.save(KeptBuild.of(plan, staged, "PICKED", "second (placeholder)", awaitingRemoval = false, now = 2_000))
+        assertEquals("second (placeholder)", store.load().single().reason)
+    }
 }

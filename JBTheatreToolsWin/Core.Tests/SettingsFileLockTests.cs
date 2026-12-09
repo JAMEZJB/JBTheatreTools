@@ -32,6 +32,15 @@ public sealed class SettingsFileLockTests : IDisposable
         return File.ReadAllBytes(File_);
     }
 
+    /// <summary>A clock that moves only when a waiter sleeps on it: a wait is counted in tries, never timed, so a loaded
+    /// machine can't make it flaky.</summary>
+    private sealed class StepClock : SettingsFileLock.IClock
+    {
+        public TimeSpan Now { get; private set; }
+        public int Sleeps { get; private set; }
+        public void Sleep(TimeSpan d) { Now += d; Sleeps++; }
+    }
+
     private SettingsFileLock.Held Hold()
     {
         var held = SettingsFileLock.Acquire(File_, TimeSpan.Zero, Warn);
@@ -116,11 +125,16 @@ public sealed class SettingsFileLockTests : IDisposable
         var before = Seed();
         using (Hold())   // another open of the lock file: another writer
         {
-            var sw = Stopwatch.StartNew();
-            Assert.False(ClaudeSettingsFile.SetSuiteShowLock(true, File_, warn: Warn));
-            Assert.True(sw.Elapsed >= SettingsFileLock.DefaultWait - TimeSpan.FromMilliseconds(50), $"{sw.ElapsedMilliseconds} ms");
-            Assert.True(sw.Elapsed < SettingsFileLock.DefaultWait + TimeSpan.FromSeconds(1), $"{sw.ElapsedMilliseconds} ms");
-            Assert.False(ClaudeSettingsFile.SetAppShowLock("placeholder-app", true, File_, TimeSpan.FromMilliseconds(200), Warn));
+            // Counted on a clock that moves only by the waiter's own sleeps: it tried every 20 ms for the whole 2 s, then
+            // gave up (never sooner, never later).
+            var c = new StepClock();
+            Assert.False(ClaudeSettingsFile.SetSuiteShowLock(true, File_, warn: Warn, clock: c));
+            Assert.True(c.Now >= SettingsFileLock.DefaultWait, $"{c.Now}");
+            Assert.True(c.Now < SettingsFileLock.DefaultWait + SettingsFileLock.RetryEvery, $"{c.Now}");
+            Assert.Equal(100, c.Sleeps);
+            var c2 = new StepClock();
+            Assert.False(ClaudeSettingsFile.SetAppShowLock("placeholder-app", true, File_, TimeSpan.FromMilliseconds(200), Warn, c2));
+            Assert.Equal(10, c2.Sleeps);
         }
         Assert.Equal(before, File.ReadAllBytes(File_));   // nothing was written
         Assert.Equal(new[] { "claude.json.lock" }, Leftovers());
@@ -152,7 +166,8 @@ public sealed class SettingsFileLockTests : IDisposable
         Assert.Null(SettingsFileLock.Acquire(File_, TimeSpan.FromMilliseconds(100), Warn));   // held by the child
         child.Kill();   // no clean-up runs in the holder
         Assert.True(child.WaitForExit(TimeSpan.FromSeconds(10)));
-        Assert.True(ClaudeSettingsFile.SetSuiteShowLock(true, File_, warn: Warn));   // within the wait: nothing stale to clean up
+        using (var again = SettingsFileLock.Acquire(File_, TimeSpan.Zero, Warn)) Assert.NotNull(again);   // had at the first try: nothing stale
+        Assert.True(ClaudeSettingsFile.SetSuiteShowLock(true, File_, warn: Warn));
         Assert.True(ClaudeSettingsFile.SuiteShowLock(File_));
         Assert.DoesNotContain(warnings, w => !w.Contains("held by another writer"));
     }
@@ -163,9 +178,11 @@ public sealed class SettingsFileLockTests : IDisposable
         var before = Seed();
         using (Hold())
         {
-            var sw = Stopwatch.StartNew();
-            Assert.False(ClaudeSettingsFile.SetSuiteShowLock(true, File_, quick: true, warn: Warn));
-            Assert.True(sw.ElapsedMilliseconds < 150, $"the UI thread waited {sw.ElapsedMilliseconds} ms");
+            // About 60 ms on the UI thread (3 tries 20 ms apart), never the 2 s wait: counted, not timed.
+            var c = new StepClock();
+            Assert.False(ClaudeSettingsFile.SetSuiteShowLock(true, File_, quick: true, warn: Warn, clock: c));
+            Assert.True(c.Now >= SettingsFileLock.QuickWait && c.Now < SettingsFileLock.QuickWait + SettingsFileLock.RetryEvery, $"{c.Now}");
+            Assert.Equal(3, c.Sleeps);
         }
         Assert.Equal(before, File.ReadAllBytes(File_));
         Assert.Single(warnings);
@@ -184,13 +201,77 @@ public sealed class SettingsFileLockTests : IDisposable
         Assert.Empty(warnings);
     }
 
-    [Fact]
-    public void TheReplaceRetriesFitInsideAWaitersBudget()
+    /// <summary>Time that moves only when the holder sleeps in its replace retries: the waiter's sleeps wait for it (or
+    /// for the holder to finish). Both measure their waits on it, so the test counts what happens, not how long it takes.</summary>
+    private sealed class HolderTime
     {
-        // A holder stuck in its replace retries lets go well before a waiter's 2 s are up.
-        var longestHold = ClaudeSettingsFile.ReplaceEvery * ClaudeSettingsFile.ReplaceTries;
-        Assert.True(longestHold <= SettingsFileLock.DefaultWait / 3, $"{longestHold}");
-        Assert.True(SettingsFileLock.QuickWait <= TimeSpan.FromMilliseconds(100));
+        private readonly object _g = new();
+        private TimeSpan _now;
+        private bool _done;
+        public readonly ManualResetEventSlim WaiterWaiting = new();
+        public TimeSpan Now { get { lock (_g) return _now; } }
+        public void Advance(TimeSpan d) { lock (_g) { _now += d; Monitor.PulseAll(_g); } }
+        public void Done() { lock (_g) { _done = true; Monitor.PulseAll(_g); } }
+        public void WaitFor(TimeSpan d)
+        {
+            WaiterWaiting.Set();
+            lock (_g)
+            {
+                var until = _now + d;
+                while (_now < until && !_done) Monitor.Wait(_g, TimeSpan.FromSeconds(1));
+            }
+        }
+        public sealed class Holder(HolderTime t) : SettingsFileLock.IClock
+        {
+            public TimeSpan Now => t.Now;
+            public void Sleep(TimeSpan d) => t.Advance(d);
+        }
+        public sealed class Waiter(HolderTime t) : SettingsFileLock.IClock
+        {
+            public TimeSpan Now => t.Now;
+            public void Sleep(TimeSpan d) => t.WaitFor(d);
+        }
+    }
+
+    /// <summary>A holder stuck in its replace retries (a reader keeps refusing the replace until the last try) holds the
+    /// lock through every retry and then lets go; a writer waiting meanwhile, on the same clock, gets the lock within its
+    /// 2 s and writes. Counted, not timed.</summary>
+    [Fact]
+    public async Task TheReplaceRetriesFitInsideAWaitersBudget()
+    {
+        Seed();
+        var time = new HolderTime();
+        int replaces = 0;
+        using var holding = new ManualResetEventSlim();
+        var holder = Task.Run(() =>
+        {
+            try
+            {
+                return ClaudeSettingsFile.SetSuiteShowLock(true, File_, warn: Warn, clock: new HolderTime.Holder(time), replace: (p, bytes) =>
+                {
+                    if (Interlocked.Increment(ref replaces) == 1)
+                    {
+                        holding.Set();
+                        Assert.True(time.WaiterWaiting.Wait(TimeSpan.FromSeconds(10)), "the waiter never waited");
+                    }
+                    if (Volatile.Read(ref replaces) < ClaudeSettingsFile.ReplaceTries)
+                        throw new IOException("placeholder: a reader has the file open");
+                    SuiteBackup.AtomicWrite(p, bytes);
+                });
+            }
+            finally { time.Done(); }
+        });
+        Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
+        var waiter = Task.Run(() => ClaudeSettingsFile.SetAppShowLock("placeholder-waiter", true, File_, warn: Warn,
+                                                                     clock: new HolderTime.Waiter(time)));
+        Assert.True(await holder);
+        Assert.True(await waiter, string.Join(" | ", warnings));   // had the lock within its budget, and wrote
+        Assert.Equal(ClaudeSettingsFile.ReplaceTries, replaces);
+        Assert.Equal(ClaudeSettingsFile.ReplaceEvery * (ClaudeSettingsFile.ReplaceTries - 1), time.Now);   // the holder's longest hold
+        Assert.True(time.Now < SettingsFileLock.DefaultWait);
+        Assert.True(ClaudeSettingsFile.SuiteShowLock(File_));
+        Assert.Contains("placeholder-waiter", ClaudeSettingsFile.AppShowLocks(File_));
+        Assert.Empty(warnings);
     }
 
     // ── an unreadable claude.json is never replaced
@@ -242,10 +323,10 @@ public sealed class SettingsFileLockTests : IDisposable
         var blocked = Path.Combine(dir, "not-a-folder");
         File.WriteAllText(blocked, "a file where the folder should be");
         var path = Path.Combine(blocked, "claude.json");
-        var sw = Stopwatch.StartNew();
-        Assert.False(ClaudeSettingsFile.SetSuiteShowLock(true, path, warn: Warn));
-        Assert.False(ClaudeSettingsFile.SetAppShowLock("placeholder-app", true, path, warn: Warn));
-        Assert.True(sw.ElapsedMilliseconds < 1000, $"{sw.ElapsedMilliseconds} ms");
+        var c = new StepClock();
+        Assert.False(ClaudeSettingsFile.SetSuiteShowLock(true, path, warn: Warn, clock: c));
+        Assert.False(ClaudeSettingsFile.SetAppShowLock("placeholder-app", true, path, warn: Warn, clock: c));
+        Assert.Equal(0, c.Sleeps);   // not waited on
         Assert.Equal(new[] { "not-a-folder" }, Leftovers());
         Assert.Equal(2, warnings.Count);
         Assert.All(warnings, w => Assert.Contains("not written", w));
@@ -256,11 +337,176 @@ public sealed class SettingsFileLockTests : IDisposable
     {
         var before = Seed();
         Directory.CreateDirectory(Lock_);
-        var sw = Stopwatch.StartNew();
-        Assert.False(ClaudeSettingsFile.SetSuiteShowLock(true, File_, warn: Warn));
-        Assert.True(sw.ElapsedMilliseconds < 1000, $"{sw.ElapsedMilliseconds} ms");
+        var c = new StepClock();
+        Assert.False(ClaudeSettingsFile.SetSuiteShowLock(true, File_, warn: Warn, clock: c));
+        Assert.Equal(0, c.Sleeps);   // not waited on
         Assert.Equal(before, File.ReadAllBytes(File_));
         Assert.Single(warnings);
+    }
+
+    [LinkFact]
+    public void ALinkWhereTheLockFileShouldBeIsRefusedNeverFollowed()
+    {
+        var before = Seed();
+        var elsewhere = Directory.CreateDirectory(Path.Combine(dir, "elsewhere")).FullName;
+        var target = Path.Combine(elsewhere, "placeholder-target");
+        File.CreateSymbolicLink(Lock_, target);
+        var c = new StepClock();
+        Assert.False(ClaudeSettingsFile.SetSuiteShowLock(true, File_, warn: Warn, clock: c));
+        Assert.False(File.Exists(target));   // the link was not followed to make a file
+        Assert.Equal(0, c.Sleeps);
+        Assert.Equal(before, File.ReadAllBytes(File_));
+        Assert.Single(warnings);
+        Assert.Contains("not written", warnings.Single());
+    }
+
+    // ── schema 1 is exactly the integer 1
+
+    [Theory]
+    [InlineData("1", true)]
+    [InlineData("1.0", false)]
+    [InlineData("1.5", false)]
+    [InlineData("1e0", false)]
+    [InlineData("10e-1", false)]
+    [InlineData("true", false)]
+    [InlineData("\"1\"", false)]
+    [InlineData("2", false)]
+    [InlineData("null", false)]
+    public void SchemaOneIsExactlyTheInteger1(string schema, bool readable)
+    {
+        Seed("{\"schema\": " + schema + ", \"showLock\": true, \"apps\": {}}");
+        Assert.Equal(readable, ClaudeSettingsFile.Load(File_).State == ClaudeSettingsFile.State.Document);
+        Assert.Equal(!readable, ClaudeSettingsFile.IsDamaged(File_));
+    }
+
+    [Fact]
+    public void ASchemaMadeInCodeIsSchemaOneToo() =>
+        Assert.True(ClaudeSettingsFile.IsSchemaOne(System.Text.Json.Nodes.JsonValue.Create(1)));
+
+    /// <summary>The doc's Python reference, run as a second process, reads the same files the same way.</summary>
+    [PythonFact]
+    public void ThePythonReferenceReadsSchemaExactlyAsTheLauncherDoes()
+    {
+        var texts = new[] { "1", "1.0", "1.5", "1e0", "true", "\"1\"", "2" };
+        var paths = texts.Select((t, i) =>
+        {
+            var p = Path.Combine(dir, $"schema-{i}.json");
+            File.WriteAllText(p, "{\"schema\": " + t + ", \"apps\": {}}");
+            return p;
+        }).ToArray();
+        using var child = PythonChild.Start(dir, new[] { "schema" }.Concat(paths).ToArray());
+        Assert.True(child.WaitForExit(TimeSpan.FromSeconds(30)));
+        var said = child.Output().Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Assert.True(child.ExitCode == 0, string.Join("\n", said));
+        var launcher = paths.Select(p => ClaudeSettingsFile.Load(p).State == ClaudeSettingsFile.State.Document ? "ok" : "unreadable").ToArray();
+        Assert.Equal(launcher, said);
+        Assert.Equal(new[] { "ok", "unreadable", "unreadable", "unreadable", "unreadable", "unreadable", "unreadable" }, launcher);
+    }
+
+    // ── a stamped write
+
+    [Fact]
+    public void AStampedWriteOverANewerCopyThatAlreadySaysItCountsAsSavedAndWritesNothing()
+    {
+        Seed("""{"schema": 1, "enabled": true, "showLock": true, "apps": {}}""");
+        var stamp = ClaudeSettingsFile.Stamp(File_);
+        Thread.Sleep(20);
+        var newer = Seed("""{"schema": 1, "enabled": true, "showLock": false, "apps": {"placeholder-other": {}}}""");
+        Assert.NotEqual(stamp, ClaudeSettingsFile.Stamp(File_));
+        Assert.True(ClaudeSettingsFile.SetSuiteShowLock(false, File_, onlyIfStamp: stamp, warn: Warn));   // already off: in step
+        Assert.Equal(newer, File.ReadAllBytes(File_));                                                     // not written over
+        Assert.False(ClaudeSettingsFile.SetSuiteShowLock(true, File_, onlyIfStamp: stamp, warn: Warn));
+        Assert.Equal(newer, File.ReadAllBytes(File_));
+    }
+
+    // ── replacing a damaged claude.json (a person asked)
+
+    private static readonly DateTime FixedNow = new(2026, 12, 9, 15, 52, 21, DateTimeKind.Utc);
+
+    [Fact]
+    public void ReplacingADamagedFileKeepsItAndWritesAFreshOneWithClaudeOff()
+    {
+        var damaged = Seed("{ damaged (placeholder)");
+        Assert.Equal("claude.json.damaged-20261209T155221Z", ClaudeSettingsFile.DamagedName(File_, FixedNow));
+        var (result, kept) = ClaudeSettingsFile.ReplaceDamaged(true, File_, FixedNow, Warn);
+        Assert.Equal(ClaudeSettingsFile.DamagedReplace.Replaced, result);
+        Assert.Equal("claude.json.damaged-20261209T155221Z", kept);
+        Assert.Equal(damaged, File.ReadAllBytes(Path.Combine(dir, kept!)));   // the damaged copy is kept as it was
+        var (state, loaded, _) = ClaudeSettingsFile.Load(File_);
+        var d = loaded!;
+        Assert.Equal(ClaudeSettingsFile.State.Document, state);
+        Assert.Equal(new[] { "apps", "enabled", "schema", "showLock" }, d.Select(kv => kv.Key).OrderBy(k => k, StringComparer.Ordinal));
+        Assert.False(d["enabled"]!.GetValue<bool>());   // Claude stays off
+        Assert.True(d["showLock"]!.GetValue<bool>());
+        Assert.Empty(d["apps"]!.AsObject());            // no app entries
+        // Damaged again in the same second: the first copy is never overwritten.
+        Seed("{ damaged again (placeholder)");
+        Assert.Equal((ClaudeSettingsFile.DamagedReplace.Replaced, "claude.json.damaged-20261209T155221Z-2"),
+                     ClaudeSettingsFile.ReplaceDamaged(false, File_, FixedNow, Warn));
+        Assert.Equal(damaged, File.ReadAllBytes(Path.Combine(dir, kept!)));
+        Assert.False(ClaudeSettingsFile.SuiteShowLock(File_));
+        Assert.Equal(new[] { "claude.json.damaged-20261209T155221Z", "claude.json.damaged-20261209T155221Z-2", "claude.json.lock" }, Leftovers());
+        Assert.Empty(warnings);
+    }
+
+    [Fact]
+    public void AReadableOrMissingFileIsNeverReplaced()
+    {
+        var readable = Seed();
+        Assert.Equal(ClaudeSettingsFile.DamagedReplace.NotDamaged, ClaudeSettingsFile.ReplaceDamaged(true, File_, warn: Warn).Result);
+        Assert.Equal(readable, File.ReadAllBytes(File_));
+        File.Delete(File_);
+        Assert.Equal(ClaudeSettingsFile.DamagedReplace.NotDamaged, ClaudeSettingsFile.ReplaceDamaged(true, File_, warn: Warn).Result);
+        Assert.False(File.Exists(File_));
+        Assert.Equal(new[] { "claude.json.lock" }, Leftovers());
+    }
+
+    [Fact]
+    public void AFolderWhereClaudeJsonShouldBeIsMovedAsideWhenReplaced()
+    {
+        Directory.CreateDirectory(File_);
+        File.WriteAllText(Path.Combine(File_, "placeholder"), "x");
+        var (result, kept) = ClaudeSettingsFile.ReplaceDamaged(true, File_, FixedNow, Warn);
+        Assert.Equal(ClaudeSettingsFile.DamagedReplace.Replaced, result);
+        Assert.True(File.Exists(Path.Combine(dir, kept!, "placeholder")));   // kept, with what was in it
+        Assert.True(ClaudeSettingsFile.SuiteShowLock(File_));
+    }
+
+    /// <summary>The doc's replace step, run by the Python reference as a second process, does what the launcher does.</summary>
+    [PythonFact]
+    public void ThePythonReferenceReplacesADamagedFileAsTheLauncherDoes()
+    {
+        var damaged = Seed("{ damaged (placeholder)");
+        using var child = PythonChild.Start(dir, "replace", Path.GetFullPath(File_), "on", "20261209T155221Z");
+        Assert.True(child.WaitForExit(TimeSpan.FromSeconds(30)));
+        var said = child.Output();
+        Assert.True(child.ExitCode == 0, said);
+        Assert.Contains("kept claude.json.damaged-20261209T155221Z", said);
+        Assert.Equal(damaged, File.ReadAllBytes(Path.Combine(dir, "claude.json.damaged-20261209T155221Z")));
+        var (state, d, _) = ClaudeSettingsFile.Load(File_);
+        Assert.Equal(ClaudeSettingsFile.State.Document, state);
+        Assert.False(d!["enabled"]!.GetValue<bool>());
+        Assert.True(d["showLock"]!.GetValue<bool>());
+        Assert.Empty(d["apps"]!.AsObject());
+        Assert.DoesNotContain("\r\n", File.ReadAllText(File_));   // written in binary mode (O_BINARY on Windows)
+        // And the launcher, on the next damage in the same second, takes the next name.
+        Seed("{ damaged again (placeholder)");
+        Assert.Equal("claude.json.damaged-20261209T155221Z-2", ClaudeSettingsFile.ReplaceDamaged(true, File_, FixedNow, Warn).KeptAs);
+    }
+
+    // ── the write itself
+
+    [Fact]
+    public void AWriteLeavesNoTemporaryFileEvenWhenTheReplaceFails()
+    {
+        SuiteBackup.AtomicWrite(File_, "placeholder one"u8.ToArray());
+        SuiteBackup.AtomicWrite(File_, "placeholder two"u8.ToArray());
+        Assert.Equal("placeholder two", File.ReadAllText(File_));
+        var blocked = Path.Combine(dir, "blocked.json");
+        Directory.CreateDirectory(blocked);
+        File.WriteAllText(Path.Combine(blocked, "placeholder"), "x");
+        Assert.ThrowsAny<Exception>(() => SuiteBackup.AtomicWrite(blocked, "placeholder"u8.ToArray()));
+        Assert.Equal(new[] { "blocked.json" }, Leftovers());
     }
 
     [Fact]
@@ -287,6 +533,73 @@ public sealed class SettingsFileLockTests : IDisposable
         Assert.Contains("fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)", reference);
         Assert.Contains("REPLACE_TRIES = 10", reference);
         Assert.DoesNotContain("unlink(lock", reference);   // the lock file is never deleted
+        Assert.Contains("return type(value) is int and value == 1", reference);           // schema 1 exactly
+        Assert.Contains("os.O_RDWR | os.O_CREAT | _NOFOLLOW | _BINARY", reference);       // the lock file: no links, binary
+        Assert.Contains("os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY", reference);     // the temporary file: binary
+        Assert.Contains("os.fsync(f.fileno())", reference);                               // flushed before the replace
+        Assert.Contains("def replace_damaged(", reference);
+    }
+
+    // ── Windows only: the LockFile branch, and the Python msvcrt branch against it
+
+    /// <summary>On Windows the lock is LockFile on byte 0 of a lock file every writer can open: another handle opens it
+    /// (shared), but can't lock byte 0 while it is held; any other byte is free. A raw handle standing in for another
+    /// program that locks byte 0 makes the launcher's write wait it out and write nothing.</summary>
+    [WindowsFact]
+    public void OnWindowsTheLockIsLockFileOnByte0OfASharedOpenFile()
+    {
+        var before = Seed();
+        using (var held = SettingsFileLock.Acquire(File_, TimeSpan.Zero, Warn))
+        {
+            Assert.NotNull(held);
+            using var other = new FileStream(Lock_, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+            Assert.Throws<IOException>(() => other.Lock(0, 1));   // byte 0 is held
+            other.Lock(1, 1);                                     // only byte 0
+            other.Unlock(1, 1);
+            Assert.Null(SettingsFileLock.Acquire(File_, TimeSpan.Zero, _ => { }));   // a second handle in this process too
+        }
+        using (var stand = new FileStream(Lock_, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+        {
+            stand.Lock(0, 1);   // had once the launcher let go
+            var c = new StepClock();
+            Assert.False(ClaudeSettingsFile.SetSuiteShowLock(true, File_, warn: Warn, clock: c));
+            Assert.Equal(100, c.Sleeps);                          // waited the whole 2 s for byte 0
+            Assert.Equal(before, File.ReadAllBytes(File_));       // and wrote nothing
+            stand.Unlock(0, 1);
+        }
+        Assert.True(ClaudeSettingsFile.SetSuiteShowLock(true, File_, warn: Warn));
+        Assert.Equal(0, new FileInfo(Lock_).Length);              // nothing is ever written in the lock file
+    }
+
+    /// <summary>On Windows the doc's Python reference takes the msvcrt branch (os.name "nt"), and its
+    /// <c>msvcrt.locking(LK_NBLCK)</c> on byte 0 and .NET's <c>FileStream.Lock(0, 1)</c> exclude each other both ways.</summary>
+    [WindowsPythonFact]
+    public void OnWindowsPythonsMsvcrtLockAndDotNetsLockFileExcludeEachOther()
+    {
+        Seed();
+        string Probe()
+        {
+            using var probe = PythonChild.Start(dir, "probe", Path.GetFullPath(File_));
+            Assert.True(probe.WaitForExit(TimeSpan.FromSeconds(30)), probe.Output());
+            Assert.True(probe.ExitCode == 0, probe.Output());
+            return probe.Output().Trim();
+        }
+        using (var held = SettingsFileLock.Acquire(File_, TimeSpan.Zero, Warn))
+        {
+            Assert.NotNull(held);
+            Assert.Equal("os nt refused", Probe());   // .NET holds it: Python's msvcrt.locking is refused
+        }
+        Assert.Equal("os nt got", Probe());           // let go: Python has it
+
+        var ready = Path.Combine(dir, "python-holding");
+        using var child = PythonChild.Start(dir, "hold", Path.GetFullPath(File_), ready, "30");
+        Assert.True(child.WaitFor(ready, TimeSpan.FromSeconds(20)), child.Output());
+        Assert.Null(SettingsFileLock.Acquire(File_, TimeSpan.Zero, _ => { }));   // Python holds it: .NET's LockFile is refused
+        using (var other = new FileStream(Lock_, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+            Assert.Throws<IOException>(() => other.Lock(0, 1));                   // byte 0, though the file opens (shared)
+        child.Kill();
+        Assert.True(child.WaitForExit(TimeSpan.FromSeconds(10)));
+        using (var again = SettingsFileLock.Acquire(File_, TimeSpan.Zero, Warn)) Assert.NotNull(again);
     }
 }
 
@@ -297,6 +610,47 @@ public sealed class PythonFactAttribute : FactAttribute
     {
         if (PythonChild.Python == null)
             Skip = "No Python here that runs without installing anything: the second-process lock test is skipped.";
+    }
+}
+
+/// <summary>Runs only on Windows (the LockFile branch); shown as skipped elsewhere.</summary>
+public sealed class WindowsFactAttribute : FactAttribute
+{
+    public WindowsFactAttribute()
+    {
+        if (!OperatingSystem.IsWindows()) Skip = "Windows only: the LockFile branch runs on a Windows machine.";
+    }
+}
+
+/// <summary>Runs only on Windows with a Python (the doc's msvcrt branch against .NET's LockFile); shown as skipped
+/// elsewhere, and where there's no Python.</summary>
+public sealed class WindowsPythonFactAttribute : FactAttribute
+{
+    public WindowsPythonFactAttribute()
+    {
+        if (!OperatingSystem.IsWindows()) Skip = "Windows only: the Python msvcrt branch runs on a Windows machine.";
+        else if (PythonChild.Python == null) Skip = "No Python on this Windows machine: the msvcrt lock test is skipped.";
+    }
+}
+
+/// <summary>Skipped, and shown as skipped, where this account can't make a symbolic link (Windows without Developer
+/// Mode or an elevated prompt).</summary>
+public sealed class LinkFactAttribute : FactAttribute
+{
+    private static readonly bool CanLink = Probe();
+
+    private static bool Probe()
+    {
+        if (!OperatingSystem.IsWindows()) return true;
+        var link = Path.Combine(Path.GetTempPath(), "jbtt-link-probe-" + Guid.NewGuid().ToString("N"));
+        try { File.CreateSymbolicLink(link, link + ".target"); return true; }
+        catch (Exception) { return false; }
+        finally { try { File.Delete(link); } catch (Exception) { } }
+    }
+
+    public LinkFactAttribute()
+    {
+        if (!CanLink) Skip = "This account can't make a symbolic link: the link test is skipped.";
     }
 }
 
@@ -367,6 +721,25 @@ public sealed class PythonChild : IDisposable
                 open(ready, "w").close()
                 time.sleep(seconds)
             print("released", flush=True)
+        elif mode == "schema":
+            for p in sys.argv[2:]:
+                try:
+                    print("ok" if load(p) is not None else "missing", flush=True)
+                except Unreadable:
+                    print("unreadable", flush=True)
+        elif mode == "replace":
+            on = sys.argv[3] == "on"
+            now = datetime.datetime.strptime(sys.argv[4], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+            print("kept", replace_damaged(path, on, now=now), flush=True)
+        elif mode == "probe":
+            fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT | _NOFOLLOW | _BINARY, 0o600)
+            try:
+                got = _try_lock(fd)
+                if got:
+                    _unlock(fd)
+            finally:
+                os.close(fd)
+            print("os", os.name, "got" if got else "refused", flush=True)
 
         """;
 

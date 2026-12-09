@@ -783,6 +783,12 @@ enum CLI {
                     computer), 5 when the download server is busy (--list stops asking and marks the
                     rest "busy"), 6 when a file is bigger than its release lists (--install,
                     --self-download, --self-update, --download). Errors are one line on stderr, "error: ".
+        Exit codes (--restore-all): 0 done (an app not installed here is SKIPPED, whatever its part of the backup
+                    holds) · 1 an installed app failed (its part can't be read, or its restore failed), or show
+                    lock is on · 2 the passphrase is wrong or needed · 4 the backup can't be opened · 5 an app was
+                    open (close it, retry) · 64 no file given · 130 stopped by Ctrl+C: the app being restored
+                    finishes, the rest are not touched; a second Ctrl+C while the backup is still being opened
+                    stops at once
         """)
     }
 

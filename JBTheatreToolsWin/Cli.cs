@@ -50,12 +50,6 @@ public static partial class Cli
     private static GitHubClient MakeClient(string? token) =>
         ServerConfigured ? new GitHubClient(_serverBase!, _serverPass) : new GitHubClient(token);
 
-    /// <summary>What to do when this invocation has no way to download (token mode with no token, or a build without a
-    /// download server).</summary>
-    private const string NoAccessHelp =
-        "no access: save a token in the app, set %GITHUB_TOKEN% or pass --token, or use the download server (--server <url>). " +
-        "Full releases need no passphrase; --server-pass adds development builds.";
-
     /// <summary>Whether this invocation can download: a token, or the download server (passphrase optional).</summary>
     private static bool HasAuth(string? token) => token != null || ServerConfigured;
 
@@ -183,54 +177,22 @@ public static partial class Cli
         };
     }
 
+    /// <summary>--list: one line per app. The download server said it's busy: nothing more is asked (asking again now only
+    /// adds to its load), and the command exits 5 once every row is printed (see <see cref="ListingAsync"/>).</summary>
     private static async Task<int> ListAsync(Catalog catalog, string? token)
     {
         Console.WriteLine($"JBTheatreTools — {catalog.Apps.Count} apps (platform: {Platform.NativeKey})\n");
         using var client = HasAuth(token) ? MakeClient(token) : null;
-        // The download server said it's busy: nothing more is asked (asking again now only adds to its load), and the
-        // command exits 5 once every row is printed.
-        string? busy = null;
-        foreach (var app in catalog.Apps)
+        var run = await ListingAsync(catalog.Apps, client == null ? null : app => client.ReleasesAsync(app.Owner, app.Repo));
+        foreach (var row in run.Rows)
+            Console.WriteLine(ListTextLine(row, InstallManager.Shared.InstalledVersion(row.App.Id), AssetName(row.App), Versions.Latest,
+                                           ServerConfigured, client?.SendsCredential == true));
+        if (run.Busy != null)
         {
-            var installed = InstallManager.Shared.InstalledVersion(app.Id) ?? "—";
-            string latest = "?", note = "";
-            if (client != null && busy != null) { latest = ServerBusy.ListStatus; note = ServerBusy.NotStarted; }
-            else if (client != null)
-            {
-                try
-                {
-                    // Use the releases LIST endpoint (like the GUI and the macOS CLI) so we can tell
-                    // "no access" (404 → hidden) apart from "accessible but no release yet" (200 []).
-                    var all = await client.ReleasesAsync(app.Owner, app.Repo);
-                    var info = Versions.Latest(all);
-                    if (info == null) { latest = "none"; note = "accessible, no release yet"; }
-                    else
-                    {
-                        latest = info.TagName;
-                        var name = AssetName(app);
-                        var asset = info.Assets.FirstOrDefault(a => a.Name == name);
-                        note = asset != null
-                            ? $"{asset.Name} ({ByteString(asset.Size)})"
-                            : $"⚠ no Windows asset ({name})";
-                    }
-                }
-                catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.NotAccessible) { latest = "—"; note = "HIDDEN — token has no access to this repo"; }
-                catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Unauthorized)
-                    { latest = "—"; note = !client.SendsCredential ? ge.Message
-                                         : ServerConfigured ? "the download server refused the passphrase" : "token invalid or expired"; }
-                catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Busy) { busy = ge.Message; latest = ServerBusy.ListStatus; note = ge.Message; }
-                catch (Exception ex) { latest = "error"; note = ex.Message; }
-            }
-            else note = NoAccessHelp;
-
-            Console.WriteLine($"  {Pad(app.Name, 20)}  installed={Pad(installed, 8)}  latest={Pad(latest, 10)}  {note}");
+            Log.Write($"cli: --list stopped: the download server is busy ({run.Busy})");
+            return Fail(run.Exit, run.Busy);
         }
-        if (busy != null)
-        {
-            Log.Write($"cli: --list stopped: the download server is busy ({busy})");
-            return Fail(ExitCode.Download, busy);
-        }
-        return 0;
+        return run.Exit;
     }
 
     private static int Installed(Catalog catalog)
@@ -500,23 +462,21 @@ public static partial class Cli
         Exit codes: 0 ok · 1 failed · 2 usage · 3 no access · 4 not found · 5 download failed (retry; also
                     when the download server is busy: --list and --list --json then stop asking, and
                     the apps not asked show "busy")
-                    6 verification failed / wrong file · 7 show lock on · 8 busy (another install) — retry
+                    6 verification failed / wrong file · 7 show lock on · 8 busy (another install, or another
+                    --download into the same folder) — retry
                     9 the app is open (install / install-file / uninstall never close it) — close it, retry
-                    Errors are one line on stderr, starting "error: ".
+                    Errors are one line on stderr, starting "error: "; a --download that leaves an earlier
+                    interrupted download's files where they are says where on a stderr line starting "warning: ".
+        Exit codes (--restore-all): 0 done (an app not installed here is SKIPPED, whatever its part of the backup
+                    holds) · 1 an installed app failed (its part can't be read, or its restore failed), or show
+                    lock is on · 2 the passphrase is wrong or needed · 4 the backup can't be opened · 5 an app was
+                    open (close it, retry) · 64 no file given · 130 stopped by Ctrl+C: the app being restored
+                    finishes, the rest are not touched; a second Ctrl+C while the backup is still being opened
+                    stops at once
 
         Note: a secret passed via --token / --server-pass is visible to other local users (process
               list / shell history). Prefer %GITHUB_TOKEN% or the saved Credential Manager values.
         """);
 
     private static int PrintHelpReturn() { PrintHelp(); return 0; }
-
-    private static string Pad(string s, int width) => s.Length >= width ? s : s + new string(' ', width - s.Length);
-
-    private static string ByteString(long bytes)
-    {
-        string[] u = { "B", "KB", "MB", "GB" };
-        double b = bytes; int i = 0;
-        while (b >= 1024 && i < u.Length - 1) { b /= 1024; i++; }
-        return $"{b:0.#} {u[i]}";
-    }
 }

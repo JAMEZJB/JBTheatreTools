@@ -91,97 +91,82 @@ public static partial class Cli
             Show(lines);
             return code;
         }
-        // Ctrl+C: the first stops the restore after the app being restored now (an app is never stopped half-way through
-        // its own settings) and removes the unpacked copy; a second removes it at once and ends the command.
-        using var stop = new CancellationTokenSource();
-        string? scratch = null;
+        // --restore-all. The backup is unpacked under a scratch folder of this run's own. Ctrl+C is RestoreInterrupt's
+        // (the same on the Mac): an app is never stopped half-way through its own settings.
+        var scratch = Path.Combine(Path.GetTempPath(), "jbtt-restore-cli-" + Guid.NewGuid().ToString("N"));
+        try { Directory.CreateDirectory(scratch); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"error: The backup couldn't be unpacked into a temporary folder ({ex.Message}). Nothing was changed.");
+            return 1;
+        }
+        using var interrupt = new RestoreInterrupt(scratch);
         void OnCancel(object? sender, ConsoleCancelEventArgs e)
         {
-            if (!stop.IsCancellationRequested)
-            {
-                e.Cancel = true;
-                stop.Cancel();
-                Console.Error.WriteLine("Stopping after the app being restored now…");
-                return;
-            }
-            if (Volatile.Read(ref scratch) is { } now) { try { Directory.Delete(now, true); } catch (Exception) { } }
+            e.Cancel = true;   // the command decides when it ends
+            var action = interrupt.Press();
+            Console.Error.WriteLine(interrupt.Notice(action));
+            if (action != RestoreInterrupt.Action.ExitNow) return;
+            interrupt.CleanUp();
+            Environment.Exit(RestoreInterrupt.ExitCode);
         }
         Console.CancelKeyPress += OnCancel;
         try { return await RestoreFromAsync(); }
-        finally { Console.CancelKeyPress -= OnCancel; }
+        finally
+        {
+            Console.CancelKeyPress -= OnCancel;
+            interrupt.CleanUp();
+        }
 
         async Task<int> RestoreFromAsync()
         {
             SuiteBundle.Opened opened;
-            try { opened = SuiteBundle.Open(file, token: stop.Token); }
-            catch (OperationCanceledException) { Console.Error.WriteLine("error: stopped. Nothing was changed."); return 1; }
-            catch (Exception ex) { Console.Error.WriteLine($"error: {ex.Message}"); return 4; }
-            Volatile.Write(ref scratch, opened.Folder);
-            try
+            try { opened = SuiteBundle.Open(file, scratchRoot: scratch, token: interrupt.Token); }
+            catch (OperationCanceledException) { Console.Error.WriteLine(RestoreInterrupt.NothingChanged); return RestoreInterrupt.ExitCode; }
+            catch (Exception ex)
             {
-                var m = opened.Manifest;
-                Console.WriteLine($"Backup from {SuiteBackup.Str(m.Source["machine"]) ?? "another computer"} ({SuiteBackup.Str(m.Source["os"]) ?? "?"}), {m.Created}");
-                byte[]? launcher = !noLauncher && m.LauncherFile != null && File.Exists(opened.PathOf(m.LauncherFile))
-                    ? File.ReadAllBytes(opened.PathOf(m.LauncherFile)) : null;
-                // A wrong passphrase stops here, before any app's settings change.
-                if (launcher != null)
-                {
-                    try { LauncherSettings.VerifyPassphrase(launcher, pass, !noSecrets); }
-                    catch (SuiteBackup.Failure ex) when (ex.Kind is SuiteBackup.FailureKind.WrongPassphrase or SuiteBackup.FailureKind.PassphraseNeeded)
-                    { Console.Error.WriteLine($"error: {ex.Message} Nothing was changed."); return 2; }
-                    catch (SuiteBackup.Failure) { }
-                }
-                var lines = new List<BackupLine>();
-                foreach (var app in m.Apps.Where(a => only?.Contains(a.Id) ?? true))
-                {
-                    if (stop.IsCancellationRequested)
-                    {
-                        lines.Add(new BackupLine(app.Id, app.Name, LineState.Skipped, new() { "Not restored: stopped (Ctrl+C)." }));
-                        if (code == 0) code = 1;
-                        continue;
-                    }
-                    var t = targets.FirstOrDefault(x => x.Id == app.Id);
-                    if (t == null)
-                    {
-                        lines.Add(new BackupLine(app.Id, app.Name, LineState.Skipped, new() { "Not installed on this PC — install it, then restore again." }));
-                        continue;
-                    }
-                    // The same check as the window: the file must read as a settings file for this very app.
-                    var info = SuiteBundle.Info(opened.PathOf(app.File));
-                    if (!info.Readable || info.AppId != app.Id)
-                    {
-                        lines.Add(new BackupLine(app.Id, t.Name, LineState.Failed, new() { "This part of the backup can't be read." }));
-                        continue;   // a failed line: exit 1 (see Show)
-                    }
-                    var o = await SuiteBackup.RestoreAppAsync(opened.PathOf(app.File), t.Slots, pass, !noSecrets);
-                    if (o.State == ImportState.Passphrase) code = 2;
-                    if (o.State == ImportState.AppOpen && code == 0) code = 5;
-                    lines.Add(SuiteBackup.Line(app.Id, t.Name, o));
-                }
-                if (launcher != null && stop.IsCancellationRequested)
-                {
-                    lines.Add(new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName, LineState.Skipped, new() { "Not restored: stopped (Ctrl+C)." }));
-                    if (code == 0) code = 1;
-                }
-                else if (launcher != null)
-                {
-                    try
-                    {
-                        var o = LauncherSettings.Restore(launcher, prefs, secrets, pass, !noSecrets);
-                        settings?.Save();
-                        var detail = SettingsCli.Lines(new System.Text.Json.Nodes.JsonArray(o.Attention.Select(a => (System.Text.Json.Nodes.JsonNode?)a.DeepClone()).ToArray()));
-                        lines.Add(new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName, o.Attention.Count == 0 ? LineState.Ok : LineState.Attention,
-                                                 detail.Concat(o.Warnings).ToList()));
-                    }
-                    catch (Exception ex)
-                    {
-                        lines.Add(new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName, LineState.Failed, new() { ex.Message }));
-                    }
-                }
-                Show(lines);
-                return code;
+                if (interrupt.IsCancelled) { Console.Error.WriteLine(RestoreInterrupt.NothingChanged); return RestoreInterrupt.ExitCode; }
+                Console.Error.WriteLine($"error: {ex.Message}");
+                return 4;
             }
-            finally { try { Directory.Delete(opened.Folder, true); } catch (Exception) { } }
+            var m = opened.Manifest;
+            Console.WriteLine($"Backup from {SuiteBackup.Str(m.Source["machine"]) ?? "another computer"} ({SuiteBackup.Str(m.Source["os"]) ?? "?"}), {m.Created}");
+            byte[]? launcher = !noLauncher && m.LauncherFile != null && File.Exists(opened.PathOf(m.LauncherFile))
+                ? File.ReadAllBytes(opened.PathOf(m.LauncherFile)) : null;
+            // A wrong passphrase stops here, before any app's settings change.
+            if (launcher != null)
+            {
+                try { LauncherSettings.VerifyPassphrase(launcher, pass, !noSecrets); }
+                catch (SuiteBackup.Failure ex) when (ex.Kind is SuiteBackup.FailureKind.WrongPassphrase or SuiteBackup.FailureKind.PassphraseNeeded)
+                { Console.Error.WriteLine($"error: {ex.Message} Nothing was changed."); return 2; }
+                catch (SuiteBackup.Failure) { }
+            }
+            var apps = m.Apps.Where(a => only?.Contains(a.Id) ?? true).ToList();
+            if (!interrupt.BeginRestoring()) { Console.Error.WriteLine(RestoreInterrupt.NothingChanged); return RestoreInterrupt.ExitCode; }
+            Func<(BackupLine Line, bool Passphrase)>? restoreLauncher = launcher == null ? null : () =>
+            {
+                try
+                {
+                    var o = LauncherSettings.Restore(launcher, prefs, secrets, pass, !noSecrets);
+                    settings?.Save();
+                    var detail = SettingsCli.Lines(new System.Text.Json.Nodes.JsonArray(o.Attention.Select(a => (System.Text.Json.Nodes.JsonNode?)a.DeepClone()).ToArray()));
+                    return (new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName, o.Attention.Count == 0 ? LineState.Ok : LineState.Attention,
+                                           detail.Concat(o.Warnings).ToList()), false);
+                }
+                catch (SuiteBackup.Failure ex) when (ex.Kind is SuiteBackup.FailureKind.WrongPassphrase or SuiteBackup.FailureKind.PassphraseNeeded)
+                {
+                    return (new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName, LineState.Retry, new() { ex.Message }), true);
+                }
+                catch (Exception ex)
+                {
+                    return (new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName, LineState.Failed, new() { ex.Message }), false);
+                }
+            };
+            var (lines, tally) = await SuiteBackup.RestorePartsAsync(apps, opened, targets, interrupt,
+                (app, t) => SuiteBackup.RestoreAppAsync(opened.PathOf(app.File), t.Slots, pass, !noSecrets), restoreLauncher);
+            Show(lines);
+            if (tally.Stopped) Console.Error.WriteLine(tally.StoppedMessage);
+            return tally.ExitCode;
         }
     }
 }

@@ -15,6 +15,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineStart
 import java.io.File
+import java.util.UUID
 
 /**
  * Installs and removes suite apps.
@@ -34,6 +35,20 @@ class ApkInstaller(private val context: Context) {
     companion object {
         /** A removal's answer key: one per attempt ([attempt] is unique), never shared with another removal or an install. */
         fun removalKey(appId: String, attempt: String): String = "remove:$appId:$attempt"
+
+        /** A new attempt's answer key: never the same twice, so an older dialog's answer can't be taken for this one. */
+        fun newRemovalKey(appId: String): String = removalKey(appId, UUID.randomUUID().toString())
+
+        /**
+         * A removal's status intent, field by field: its own action and, as its data, the attempt's [key] — both part of
+         * a PendingIntent's identity (extras are not), so a later attempt's PendingIntent never rewrites an earlier
+         * one's key and an old dialog answers with its own — plus the key as the extra [InstallResultReceiver] reads.
+         */
+        fun fillRemovalStatus(key: String, into: StatusFields) {
+            into.action(InstallResultReceiver.ACTION_UNINSTALL_STATUS)
+            into.data(REMOVAL_SCHEME, key)
+            into.extra(InstallResultReceiver.EXTRA_SESSION_KEY, key)
+        }
 
         /**
          * What a status for a removal means: removed, cancelled (the dialog was backed out of) or failed; null for
@@ -176,16 +191,21 @@ class ApkInstaller(private val context: Context) {
         context.startActivity(intent)
     }
 
-    /**
-     * Its own action and, as its data, the attempt's [key] — both part of a PendingIntent's identity (extras are not),
-     * so a later attempt's PendingIntent never rewrites an earlier one's key: an old dialog answers with its own.
-     */
+    /** Where a status intent's fields go: an [Intent] here, a plain record in the tests. */
+    interface StatusFields {
+        fun action(value: String)
+        fun data(scheme: String, schemeSpecificPart: String)
+        fun extra(name: String, value: String)
+    }
+
+    /** A removal's status intent, built by [fillRemovalStatus]. */
     private fun uninstallStatusIntent(key: String): PendingIntent {
-        val intent = Intent(context, InstallResultReceiver::class.java).apply {
-            action = InstallResultReceiver.ACTION_UNINSTALL_STATUS
-            data = Uri.fromParts(REMOVAL_SCHEME, key, null)
-            putExtra(InstallResultReceiver.EXTRA_SESSION_KEY, key)
-        }
+        val intent = Intent(context, InstallResultReceiver::class.java)
+        fillRemovalStatus(key, object : StatusFields {
+            override fun action(value: String) { intent.action = value }
+            override fun data(scheme: String, schemeSpecificPart: String) { intent.data = Uri.fromParts(scheme, schemeSpecificPart, null) }
+            override fun extra(name: String, value: String) { intent.putExtra(name, value) }
+        })
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
         return PendingIntent.getBroadcast(context, key.hashCode(), intent, flags)
     }

@@ -2422,8 +2422,16 @@ final class AppState: ObservableObject {
         // thread (it can wait up to 2 s for another writer); one that fails is said, with Retry.
         if fromClaudeFile { sharedLock.adopted() }
         else {
-            sharedLock.publishInBackground(on) { [weak self] ok in
-                if !ok { AppLog.shared.warn("show-lock", "claude.json couldn't be written: the apps don't see show lock \(on ? "on" : "off")") }
+            sharedLock.publishInBackground(on) { [weak self] outcome in
+                switch outcome {
+                case .inStep: break
+                case .failed:
+                    AppLog.shared.warn("show-lock", "claude.json couldn't be written: the apps don't see show lock \(on ? "on" : "off")")
+                case .lockedElsewhere:
+                    // The unlock found claude.json written elsewhere since it was asked for, and still saying on.
+                    AppLog.shared.log("show lock: claude.json was written elsewhere since the unlock and says on, so it stays on")
+                    self?.setShowLock(true, fromClaudeFile: true)
+                }
                 self?.syncShowLockWarning()
             }
         }
@@ -2474,12 +2482,16 @@ final class AppState: ObservableObject {
     /// and the same for an app's own switch; nil when the apps see what the launcher does. The lock banner shows it with
     /// Retry.
     @Published private(set) var showLockWarning: String?
+    /// claude.json is damaged and a show lock write waits on it: the lock banner offers "Replace damaged file".
+    @Published private(set) var claudeFileDamaged = false
 
     private func syncShowLockWarning() {
         let parts = [sharedLock.warning, appLockWrites.warning { id in rows.first { $0.id == id }?.app.name ?? id }]
         let w = parts.compactMap { $0 }.joined(separator: " ")
         let shown = w.isEmpty ? nil : w
         if showLockWarning != shown { showLockWarning = shown }
+        let damaged = sharedLock.pending != nil && sharedLock.damaged
+        if claudeFileDamaged != damaged { claudeFileDamaged = damaged }
         // For the hidden copy behind the web trigger: a write that failed, as opposed to a choice made in Stagehand.
         if let p = sharedLock.pending { UserDefaults.standard.set(p, forKey: SharedShowLock.waitingKey) }
         else { UserDefaults.standard.removeObject(forKey: SharedShowLock.waitingKey) }
@@ -2495,7 +2507,7 @@ final class AppState: ObservableObject {
                 case .inStep: AppLog.shared.log("show lock \(waiting ? "on" : "off") now written for the apps (retry)")
                 case .failed: AppLog.shared.warn("show-lock", "retry: claude.json still couldn't be written")
                 case .lockedElsewhere:
-                    AppLog.shared.log("show lock: turned on again in Stagehand since the unlock, so it stays on (retry)")
+                    AppLog.shared.log("show lock: claude.json was written elsewhere since the unlock and says on, so it stays on (retry)")
                     self?.setShowLock(true, fromClaudeFile: true)
                 }
                 self?.syncShowLockWarning()
@@ -2508,6 +2520,50 @@ final class AppState: ObservableObject {
             }
         }
         syncShowLockWarning()
+    }
+
+    /// The banner's "Replace damaged file": claude.json can't be read, so no show lock write can land and every app takes
+    /// it as locked. After the person confirms, the damaged file is kept beside it (claude.json.damaged-<UTC time>) and a
+    /// fresh one is written with Claude off, the launcher's show lock and no app entries (docs/settings-file-lock.md).
+    func replaceDamagedClaudeFile() {
+        guard sharedLock.pending != nil, sharedLock.damaged else { return syncShowLockWarning() }
+        let alert = NSAlert()
+        alert.messageText = "Replace Claude's Damaged Settings File?"
+        alert.informativeText = "Claude's settings file can't be read, so show lock can't be shared with apps. A new file "
+            + "will have show lock \(showLock ? "on" : "off") and Claude switched off, and every app's Claude permissions go "
+            + "back to their defaults. The damaged file is kept beside it."
+        // Cancel is the default (Return): replacing the file takes a deliberate click.
+        alert.addButton(withTitle: "Cancel")
+        let replace = alert.addButton(withTitle: "Replace")
+        replace.keyEquivalent = ""
+        alert.buttons[0].keyEquivalent = "\r"
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        let on = showLock
+        sharedLock.replaceDamaged(on) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .replaced(let kept):
+                AppLog.shared.log("show lock: damaged claude.json replaced (kept as \(kept)); show lock \(on ? "on" : "off") for the apps")
+                self.syncShowLockWarning()
+                let done = NSAlert()
+                done.messageText = "Settings File Replaced"
+                done.informativeText = "Show lock is \(on ? "on" : "off") for apps again. Every app's Claude permissions are "
+                    + "back to their defaults, and Claude is switched off until you turn it on in Stagehand. The damaged "
+                    + "copy is kept beside it as \(kept)."
+                done.runModal()
+            case .notDamaged:
+                AppLog.shared.log("show lock: claude.json can be read again, so show lock is written as usual")
+                self.retrySharedShowLock()
+            case .failed:
+                AppLog.shared.warn("show-lock", "the damaged claude.json couldn't be replaced")
+                self.syncShowLockWarning()
+                let failed = NSAlert()
+                failed.messageText = "Couldn't Replace the Settings File"
+                failed.informativeText = "Nothing was changed. The log has the details."
+                failed.runModal()
+            }
+            self.refreshLockedApps()
+        }
     }
 
     /// Reads the suite show lock from claude.json. At start: either side locked → both locked (never unlock silently).

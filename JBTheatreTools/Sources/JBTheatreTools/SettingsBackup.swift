@@ -425,10 +425,13 @@ struct SuiteBundleManifest {
         return d
     }
 
-    /// A file name inside the bundle is only ever a plain name ending .jbtt-settings — never a path.
+    /// A file name inside the bundle is only ever a plain name ending .jbtt-settings, of at most 128 UTF-16 units — never
+    /// a path, a hidden file, or a name either computer couldn't hold (`BundleName.usable`). Compared scalar by scalar,
+    /// as Windows compares (`BundleManifest.SafeName`).
     static func safeName(_ name: String) -> Bool {
-        !name.isEmpty && name.count <= 128 && !name.hasPrefix(".") && name.hasSuffix(".\(SuiteBackup.settingsExt)")
-            && !name.contains("/") && !name.contains("\\") && !name.contains(":") && !name.contains("\0")
+        let scalars = Array(name.unicodeScalars), suffix = Array(".\(SuiteBackup.settingsExt)".unicodeScalars)
+        return !scalars.isEmpty && name.utf16.count <= 128 && scalars.first != "." && scalars.count > suffix.count
+            && Array(scalars.suffix(suffix.count)) == suffix && BundleName.usable(name)
     }
 
     static func parse(_ data: Data) throws -> SuiteBundleManifest {
@@ -450,7 +453,8 @@ struct SuiteBundleManifest {
         var apps: [SuiteBundleApp] = []
         var seen = Set<String>()
         for item in list {
-            guard let a = item as? [String: Any], let id = try text(a, "id"), !id.isEmpty, let file = try text(a, "file") else {
+            guard let a = item as? [String: Any], let id = try text(a, "id"), !id.isEmpty,
+                  let file = try text(a, "file")?.precomposedStringWithCanonicalMapping else {
                 throw malformed
             }
             let name = try text(a, "name"), version = try text(a, "version"), edition = try text(a, "edition")
@@ -459,7 +463,9 @@ struct SuiteBundleManifest {
         }
         var launcher: String?
         if let l = d["launcher"], !(l is NSNull) {
-            guard let o = l as? [String: Any], let file = try text(o, "file") else { throw malformed }
+            guard let o = l as? [String: Any], let file = try text(o, "file")?.precomposedStringWithCanonicalMapping else {
+                throw malformed
+            }
             launcher = safeName(file) ? file : nil
         }
         return SuiteBundleManifest(created: d["created"] as? String ?? "",
@@ -502,7 +508,7 @@ enum SuiteBundle {
     }
 
     /// Two names that would be the same file on a Mac or Windows disk (case and Unicode form folded).
-    static func key(_ name: String) -> String { name.precomposedStringWithCanonicalMapping.uppercased() }
+    static func key(_ name: String) -> String { BundleName.key(name) }
 
     /// Opens a backup without changing anything installed. The archive's size, entry count and file list are checked
     /// against `limits`; the manifest is read first with a small bounded read and checked; only the files it names are
@@ -533,7 +539,8 @@ enum SuiteBundle {
             var manifestEntry: BundleZip.Entry?
             for e in zip.entries {
                 let name = e.name
-                if name.hasPrefix("__MACOSX/") || name.hasSuffix("/") { continue }   // Finder's extras, folders
+                // Finder's extras, folders (compared scalar by scalar, as Windows does).
+                if name.unicodeScalars.starts(with: "__MACOSX/".unicodeScalars) || name.unicodeScalars.last == "/" { continue }
                 guard name == SuiteBackup.manifestFile || SuiteBundleManifest.safeName(name) else {
                     throw SuiteBackup.Failure.notABackup("This backup holds an unexpected file (\(name)), so it wasn't opened.")
                 }

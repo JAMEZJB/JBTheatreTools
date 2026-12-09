@@ -27,8 +27,20 @@ final class SharedShowLockTests: XCTestCase {
         return SharedShowLock(write: { [unowned self] on, stamp in
             self.writes += 1
             return !self.refuse && ClaudeSettingsFile.setSuiteShowLock(on, at: url, onlyIfStamp: stamp)
-        }, read: { ClaudeSettingsFile.suiteShowLock(at: url) }, stamp: { ClaudeSettingsFile.stamp(at: url) })
+        }, read: { ClaudeSettingsFile.suiteShowLock(at: url) }, stamp: { ClaudeSettingsFile.stamp(at: url) },
+           isDamaged: { ClaudeSettingsFile.isDamaged(at: url) },
+           replace: { ClaudeSettingsFile.replaceDamaged(showLock: $0, at: url) })
     }
+
+    private func replaced(_ l: SharedShowLock, _ on: Bool) -> ClaudeSettingsFile.DamagedReplace {
+        var got: ClaudeSettingsFile.DamagedReplace?
+        let done = expectation(description: "replace")
+        l.replaceDamaged(on) { got = $0; done.fulfill() }
+        wait(for: [done], timeout: 10)
+        return got ?? .failed
+    }
+
+    private func damage() throws { try Data("{ damaged (placeholder)".utf8).write(to: file) }
 
     /// A whole new copy of claude.json, as Stagehand writes it (a replace).
     private func seed(_ showLock: Bool) throws {
@@ -45,8 +57,8 @@ final class SharedShowLockTests: XCTestCase {
         return got ?? .failed
     }
 
-    private func published(_ l: SharedShowLock, _ on: Bool) -> (now: Bool, result: Bool) {
-        var got = false
+    private func published(_ l: SharedShowLock, _ on: Bool) -> (now: Bool, result: SharedShowLock.RetryOutcome) {
+        var got = SharedShowLock.RetryOutcome.failed
         let done = expectation(description: "publish")
         let now = l.publishInBackground(on) { got = $0; done.fulfill() }
         wait(for: [done], timeout: 10)
@@ -185,27 +197,55 @@ final class SharedShowLockTests: XCTestCase {
         let before = try Data(contentsOf: file)
         let held = try XCTUnwrap(SettingsFileLock.acquire(file, wait: 0, warn: { _ in }))
         defer { SettingsFileLock.release(held) }
-        let l = SharedShowLock.claudeFile(at: file)   // the real writers: 60 ms quick try, then 2 s
+        // The real writers (60 ms quick try, then 2 s), counted: which ran, and whether the patient one had ended.
+        let url = file
+        let counts = Counts()
+        let l = SharedShowLock(write: { on, stamp in
+            counts.patientStarted()
+            defer { counts.patientEnded() }
+            return ClaudeSettingsFile.setSuiteShowLock(on, at: url, onlyIfStamp: stamp)
+        }, read: { ClaudeSettingsFile.suiteShowLock(at: url) }, stamp: { ClaudeSettingsFile.stamp(at: url) },
+           writeOnce: { on, stamp in
+            counts.quick()
+            return ClaudeSettingsFile.setSuiteShowLock(on, at: url, lockWait: SettingsFileLock.quickWait, onlyIfStamp: stamp)
+        })
         let t = ProcessInfo.processInfo.systemUptime
-        var result: Bool?
+        var result: SharedShowLock.RetryOutcome?
         let done = expectation(description: "publish")
         XCTAssertFalse(l.publishInBackground(true) { result = $0; done.fulfill() })
-        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - t, 0.1 + 0.05, "the switch never holds up the main thread")
+        // The switch never holds up the main thread: it returned after the one quick try, before the patient write ended.
+        XCTAssertEqual(counts.quicks, 1)
+        XCTAssertEqual(counts.patientEnds, 0, "returned before the patient write ended")
         XCTAssertEqual(l.writing, true)
         XCTAssertNil(l.warning, "no banner while it is still being written")
         XCTAssertNil(l.activated(local: true), "nothing is taken from the file while a write is on its way")
         wait(for: [done], timeout: 10)
         XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - t, SettingsFileLock.defaultWait - 0.05)
-        XCTAssertEqual(result, false)
+        XCTAssertEqual(result, .failed)
+        XCTAssertEqual(counts.patientEnds, 1)
         XCTAssertEqual(l.pending, true)
         XCTAssertNil(l.writing)
         XCTAssertEqual(l.warning, SharedShowLock.onFailed, "the banner with Retry shows")
+        XCTAssertFalse(l.damaged)
         XCTAssertEqual(try Data(contentsOf: file), before, "nothing was written without the lock")
-        // The window comes forward: one quick try, still held → still waiting, nothing taken from the file's "off".
-        let t2 = ProcessInfo.processInfo.systemUptime
+        // The window comes forward: one quick try (never the patient one), still held → still waiting, nothing taken
+        // from the file's "off".
         XCTAssertNil(l.activated(local: true))
-        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - t2, 0.1 + 0.05)
+        XCTAssertEqual(counts.quicks, 2)
+        XCTAssertEqual(counts.patientStarts, 1, "activation never waits the patient 2 s")
         XCTAssertEqual(l.pending, true)
+    }
+
+    /// Calls of the stand-in writers, from any thread.
+    final class Counts: @unchecked Sendable {
+        private let gate = NSLock()
+        private var q = 0, ps = 0, pe = 0
+        func quick() { gate.lock(); q += 1; gate.unlock() }
+        func patientStarted() { gate.lock(); ps += 1; gate.unlock() }
+        func patientEnded() { gate.lock(); pe += 1; gate.unlock() }
+        var quicks: Int { gate.lock(); defer { gate.unlock() }; return q }
+        var patientStarts: Int { gate.lock(); defer { gate.unlock() }; return ps }
+        var patientEnds: Int { gate.lock(); defer { gate.unlock() }; return pe }
     }
 
     func testASwitchWithTheLockFreeIsWrittenAtOnce() throws {
@@ -213,7 +253,7 @@ final class SharedShowLockTests: XCTestCase {
         let l = SharedShowLock.claudeFile(at: file)
         let (now, result) = published(l, true)
         XCTAssertTrue(now, "the quick try landed: no background write needed")
-        XCTAssertTrue(result)
+        XCTAssertEqual(result, .inStep)
         XCTAssertNil(l.pending)
         XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true)
     }
@@ -227,11 +267,11 @@ final class SharedShowLockTests: XCTestCase {
             if hold { hold = false; entered.signal(); release.wait() }
             return ClaudeSettingsFile.setSuiteShowLock(on, at: url, onlyIfStamp: stamp)
         }, read: { ClaudeSettingsFile.suiteShowLock(at: url) }, stamp: { ClaudeSettingsFile.stamp(at: url) })
-        var first: Bool?
+        var first: SharedShowLock.RetryOutcome?
         l.publishInBackground(true) { first = $0 }
         XCTAssertEqual(entered.wait(timeout: .now() + 10), .success)
         let second = expectation(description: "second")
-        l.publishInBackground(false) { XCTAssertTrue($0); second.fulfill() }
+        l.publishInBackground(false) { XCTAssertEqual($0, .inStep); second.fulfill() }
         release.signal()
         wait(for: [second], timeout: 10)
         XCTAssertNil(first, "the overtaken write reports nothing")
@@ -294,7 +334,7 @@ final class SharedShowLockTests: XCTestCase {
         XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), false)
     }
 
-    func testAWaitingUnlockClearsWhenClaudeJsonIsMissingOrUnreadable() throws {
+    func testAWaitingUnlockClearsWhenClaudeJsonIsMissing() throws {
         try seed(true)
         let l = makeLock()
         refuse = true
@@ -303,13 +343,138 @@ final class SharedShowLockTests: XCTestCase {
         try FileManager.default.removeItem(at: file)     // no file: the apps have no show lock either
         XCTAssertNil(l.activated(local: false))
         XCTAssertNil(l.warning)
+    }
 
+    // MARK: - a background unlock carries its stamp
+
+    /// The unlock waits up to 2 s in the background; Stagehand turns show lock on again meanwhile (a new copy that says
+    /// on). The unlock is never written over it: the launcher takes the lock-on.
+    func testABackgroundUnlockIsNeverWrittenOverALockTurnedOnWhileItWaited() throws {
         try seed(true)
-        l.publish(false)
-        XCTAssertEqual(l.warning, SharedShowLock.offFailed)
-        try Data("{ not json (placeholder)".utf8).write(to: file)   // unreadable
+        let url = file
+        var patient = 0
+        let l = SharedShowLock(write: { [unowned self] on, stamp in
+            patient += 1
+            try self.seed(true)   // Stagehand writes while the unlock waits for claude.json.lock
+            return ClaudeSettingsFile.setSuiteShowLock(on, at: url, onlyIfStamp: stamp)
+        }, read: { ClaudeSettingsFile.suiteShowLock(at: url) }, stamp: { ClaudeSettingsFile.stamp(at: url) },
+           writeOnce: { _, _ in false })   // the quick try finds the lock busy
+        let (now, outcome) = published(l, false)
+        XCTAssertFalse(now)
+        XCTAssertEqual(patient, 1)
+        XCTAssertEqual(outcome, .lockedElsewhere, "the launcher takes the lock-on")
+        XCTAssertNil(l.pending)
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true, "not written over")
+    }
+
+    /// The copy written while the unlock waited already says off: in step, nothing written over it.
+    func testABackgroundUnlockOverANewerCopyThatSaysOffIsInStep() throws {
+        try seed(true)
+        let url = file
+        let l = SharedShowLock(write: { [unowned self] on, stamp in
+            try self.seed(false)   // turned off in Stagehand meanwhile
+            return ClaudeSettingsFile.setSuiteShowLock(on, at: url, onlyIfStamp: stamp)
+        }, read: { ClaudeSettingsFile.suiteShowLock(at: url) }, stamp: { ClaudeSettingsFile.stamp(at: url) },
+           writeOnce: { _, _ in false })
+        let after = expectation(description: "publish")
+        var outcome: SharedShowLock.RetryOutcome?
+        l.publishInBackground(false) { outcome = $0; after.fulfill() }
+        wait(for: [after], timeout: 10)
+        XCTAssertEqual(outcome, .inStep)
+        XCTAssertNil(l.pending)
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), false)
+    }
+
+    /// After a failed unlock another program writes claude.json and leaves show lock off: that is in step, never
+    /// "locked elsewhere" (the stamp changed, but the value says off).
+    func testAWriteSinceAFailedUnlockThatLeavesItOffIsInStepNotLockedElsewhere() throws {
+        try seed(true)
+        let l = makeLock()
+        refuse = true
+        XCTAssertFalse(l.publish(false))
+        refuse = false
+        try seed(false)   // a new copy (a permission change made after it was turned off elsewhere)
+        let before = writes
+        XCTAssertEqual(retried(l), .inStep)
+        XCTAssertEqual(writes, before, "nothing written")
+        XCTAssertNil(l.pending)
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), false)
+    }
+
+    // MARK: - a damaged claude.json
+
+    func testADamagedFileSaysWhyAndAWaitingUnlockKeepsWaitingUntilItIsReplaced() throws {
+        try seed(true)
+        let l = makeLock()
+        try damage()
+        XCTAssertFalse(l.publish(false))
+        XCTAssertTrue(l.damaged)
+        XCTAssertEqual(l.warning, SharedShowLock.offDamaged)
+        XCTAssertEqual(l.warning, "Launcher unlocked. Claude's settings file is damaged, so show lock can't be shared with apps.")
+        // Never cleared as if in step: every reader takes the damaged file as locked.
         XCTAssertNil(l.activated(local: false))
+        XCTAssertEqual(l.pending, false)
+        XCTAssertEqual(retried(l), .failed)
+        XCTAssertEqual(l.warning, SharedShowLock.offDamaged)
+        // Replaced (the person confirmed): a fresh file with the launcher's unlock, nothing waits.
+        guard case .replaced(let kept) = replaced(l, false) else { return XCTFail("not replaced") }
+        XCTAssertTrue(kept.hasPrefix("claude.json.damaged-"), kept)
+        XCTAssertNil(l.pending)
+        XCTAssertFalse(l.damaged)
         XCTAssertNil(l.warning)
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), false)
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent(kept)), Data("{ damaged (placeholder)".utf8))
+    }
+
+    func testAWaitingUnlockClearsOnceADamagedFileCanBeReadAgainAndSaysOff() throws {
+        try seed(true)
+        let l = makeLock()
+        try damage()
+        XCTAssertFalse(l.publish(false))
+        XCTAssertNil(l.activated(local: false))
+        XCTAssertEqual(l.pending, false)
+        try seed(false)   // put right elsewhere
+        XCTAssertNil(l.activated(local: false))
+        XCTAssertNil(l.pending)
+        XCTAssertNil(l.warning)
+    }
+
+    func testALockOnThatCantLandOnADamagedFileIsWrittenByReplacingIt() throws {
+        try damage()
+        let l = makeLock()
+        XCTAssertFalse(l.publish(true))
+        XCTAssertEqual(l.warning, SharedShowLock.onDamaged)
+        XCTAssertNil(l.activated(local: true), "the stale file gives nothing to take")
+        XCTAssertEqual(l.warning, SharedShowLock.onDamaged)
+        XCTAssertFalse(l.retryQuick())
+        guard case .replaced = replaced(l, true) else { return XCTFail("not replaced") }
+        XCTAssertNil(l.warning)
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true)
+        guard case .document(let d) = ClaudeSettingsFile.load(at: file) else { return XCTFail("unreadable") }
+        XCTAssertEqual(d["enabled"] as? Bool, false, "Claude stays off")
+    }
+
+    func testReplacingAFileThatCanBeReadAgainReplacesNothingAndKeepsTheWait() throws {
+        try damage()
+        let l = makeLock()
+        XCTAssertFalse(l.publish(true))
+        XCTAssertTrue(l.damaged)
+        try seed(false)   // put right elsewhere before the person confirmed
+        XCTAssertEqual(replaced(l, true), .notDamaged)
+        XCTAssertEqual(l.pending, true, "a Retry writes it as usual")
+        XCTAssertFalse(l.damaged)
+        XCTAssertEqual(l.warning, SharedShowLock.onFailed)
+        XCTAssertEqual(retried(l), .inStep)
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true)
+        XCTAssertTrue(ClaudeSettingsFile.appShowLocks(at: file).contains("placeholder-app"), "the rest of the file is kept")
+    }
+
+    func testTheHiddenCopySaysADamagedFileAsSuch() {
+        XCTAssertEqual(SharedShowLock.warningFor(launcherLock: true, shared: nil, waiting: true, damaged: true),
+                       SharedShowLock.onDamaged)
+        XCTAssertEqual(SharedShowLock.warningFor(launcherLock: true, shared: nil, waiting: true, damaged: false),
+                       SharedShowLock.onFailed)
+        XCTAssertNil(SharedShowLock.warningFor(launcherLock: false, shared: nil, waiting: nil, damaged: true))
     }
 
     // MARK: - an app's own switch
@@ -318,13 +483,20 @@ final class SharedShowLockTests: XCTestCase {
         try seed(false)
         let held = try XCTUnwrap(SettingsFileLock.acquire(file, wait: 0, warn: { _ in }))
         let url = file
-        let w = AppShowLockWrites(write: { ClaudeSettingsFile.setAppShowLock($0, $1, at: url, lockWait: 0.2) })
-        let t = ProcessInfo.processInfo.systemUptime
+        // The first write waits until set() has returned: if set() wrote on the caller's thread it would wait out the
+        // 10 s and record that it ran first.
+        let returned = DispatchSemaphore(value: 0)
+        var setReturnedFirst: Bool?
+        let w = AppShowLockWrites(write: { id, on in
+            if setReturnedFirst == nil { setReturnedFirst = returned.wait(timeout: .now() + 10) == .success }
+            return ClaudeSettingsFile.setAppShowLock(id, on, at: url, lockWait: 0.2)
+        })
         let done = expectation(description: "set")
         w.set("placeholder-new", true) { XCTAssertFalse($0); done.fulfill() }
-        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - t, 0.05, "off the main thread")
+        returned.signal()
         XCTAssertEqual(w.effective(["placeholder-app"]), ["placeholder-app", "placeholder-new"], "shown as asked meanwhile")
-        wait(for: [done], timeout: 10)
+        wait(for: [done], timeout: 20)
+        XCTAssertEqual(setReturnedFirst, true, "written off the main thread")
         XCTAssertEqual(w.failed, ["placeholder-new": true])
         XCTAssertEqual(w.effective(ClaudeSettingsFile.appShowLocks(at: file)), ["placeholder-app", "placeholder-new"],
                        "a lock-on that didn't land still counts as on")

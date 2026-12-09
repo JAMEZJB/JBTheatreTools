@@ -341,13 +341,16 @@ final class SuiteBundleArchiveTests: XCTestCase {
 
     // MARK: - Names
 
-    func testALatin1NameWithoutTheUTF8FlagIsReadAsLatin1() throws {
+    func testANonASCIINameWithoutTheUTF8FlagIsRefused() throws {
+        // Never read as Latin-1 (or any code page): the same refusal as Windows.
         var raw = Data("caf".utf8)
         raw.append(0xE9)
         raw.append(Data(".jbtt-settings".utf8))
-        let o = try open(archive([try manifest(["caf\u{E9}.jbtt-settings"]), Member(raw: raw, payload)]))
-        XCTAssertEqual(try Data(contentsOf: o.url("caf\u{E9}.jbtt-settings")), payload)
-        try FileManager.default.removeItem(at: o.folder)
+        refused(archive([try manifest(["caf\u{E9}.jbtt-settings"]), Member(raw: raw, payload)]), contains: "name can't be read")
+        // Nor patched: bytes that aren't UTF-8 are refused even with the flag.
+        var flagged = Member(raw: raw, payload)
+        flagged.flags = 0x0800
+        refused(archive([try manifest(["caf\u{E9}.jbtt-settings"]), flagged]), contains: "name can't be read")
     }
 
     func testAnNFDNameMatchesTheManifestsNFCName() throws {
@@ -357,12 +360,8 @@ final class SuiteBundleArchiveTests: XCTestCase {
         let o = try open(archive([try manifest([nfc]), flagged]))
         XCTAssertEqual(try Data(contentsOf: o.url(nfc)), payload)
         try FileManager.default.removeItem(at: o.folder)
-        // The same bytes without the flag read as Latin-1: another name, so that app's part reads as missing.
-        let unflagged = try open(archive([try manifest([nfc]), Member(nfd, payload)]))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: unflagged.url(nfc).path))
-        XCTAssertFalse(SuiteBundle.appFileInfo(unflagged.url(nfc)).readable)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: unflagged.folder.path), [])
-        try FileManager.default.removeItem(at: unflagged.folder)
+        // The same bytes without the flag aren't ASCII: refused, as on Windows.
+        refused(archive([try manifest([nfc]), Member(nfd, payload)]), contains: "name can't be read")
         // Both forms in one archive would be one file on a Mac disk: refused.
         var a = Member(nfc, payload), b = Member(nfd, payload)
         a.flags = 0x0800
@@ -481,11 +480,14 @@ final class SuiteBundleArchiveTests: XCTestCase {
                                         manifest: SuiteBundleManifest(created: "", source: [:], launcherVersion: "", apps: apps, launcherFile: nil),
                                         staged: ["demo.jbtt-settings": "m001.jbtt-settings", "swapped.jbtt-settings": "m002.jbtt-settings",
                                                  "junk.jbtt-settings": "m003.jbtt-settings"])
-        XCTAssertNil(CLI.unreadablePart(opened, apps[0]))
+        let demo = BackupTarget(id: "demo", name: "Demo", slots: [])
+        XCTAssertNil(CLI.precheck(opened, apps[0], installed: demo))
         for app in apps.dropFirst() {
-            let line = try XCTUnwrap(CLI.unreadablePart(opened, app), app.file)
+            let line = try XCTUnwrap(CLI.precheck(opened, app, installed: demo), app.file)
             XCTAssertEqual(line.state, .failed)
-            XCTAssertEqual(line.detail, ["this part of the backup can't be read"])
+            XCTAssertEqual(line.detail, ["This part of the backup can't be read."])
+            // Not installed here: skipped, whatever its part holds (as on Windows).
+            XCTAssertEqual(CLI.precheck(opened, app, installed: nil)?.state, .skipped)
         }
     }
 
@@ -494,10 +496,11 @@ final class SuiteBundleArchiveTests: XCTestCase {
         let unpacked = root.appendingPathComponent("jbtt-restore-placeholder", isDirectory: true)
         try FileManager.default.createDirectory(at: unpacked, withIntermediateDirectories: true)
         try payload.write(to: unpacked.appendingPathComponent("m001.jbtt-settings"))
-        let cleanup = InterruptCleanup(folder: root)
+        let cleanup = RestoreInterrupt(folder: root)
         XCTAssertFalse(cleanup.flag.isCancelled)
-        cleanup.cleanUp()
+        XCTAssertEqual(cleanup.press(), .stopSoon)
         XCTAssertTrue(cleanup.flag.isCancelled)
+        cleanup.cleanUp()
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
         // An open stopped by that flag leaves nothing either.
         let files = ["a.jbtt-settings", "b.jbtt-settings"]
@@ -508,7 +511,7 @@ final class SuiteBundleArchiveTests: XCTestCase {
         XCTAssertEqual(try scratchNames(), [])
         // The normal way out removes it too.
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        InterruptCleanup(folder: root).finish()
+        RestoreInterrupt(folder: root).finish()
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
     }
 }

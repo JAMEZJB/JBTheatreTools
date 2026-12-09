@@ -37,11 +37,30 @@ class RemovalAnswerTest {
         }
     }
 
+    /** A status intent's fields, as [ApkInstaller.fillRemovalStatus] fills the real one. */
+    private class Fields : ApkInstaller.StatusFields {
+        var action: String? = null
+        var data: Pair<String, String>? = null
+        val extras = mutableMapOf<String, String>()
+        override fun action(value: String) { action = value }
+        override fun data(scheme: String, schemeSpecificPart: String) { data = scheme to schemeSpecificPart }
+        override fun extra(name: String, value: String) { extras[name] = value }
+        /** What makes a PendingIntent its own: the action and the data (extras don't count). */
+        val identity get() = action to data
+    }
+
     @Test fun everyAttemptHasItsOwnAnswerKey() {
-        val first = ApkInstaller.removalKey("dmx", "attempt-placeholder-1")
-        val second = ApkInstaller.removalKey("dmx", "attempt-placeholder-2")
-        assertNotEquals("an older dialog's answer can't be taken for a newer attempt's", first, second)
-        assertTrue(first.startsWith("remove:dmx:"))
-        assertNotEquals("never an install's key (the catalog id)", "dmx", first)
+        // Two attempts, through the very calls the removal makes: a new key each, and the status intent built from it.
+        val keys = List(2) { ApkInstaller.newRemovalKey("dmx") }
+        val intents = keys.map { key -> Fields().also { ApkInstaller.fillRemovalStatus(key, it) } }
+        assertNotEquals("an older dialog's answer can't be taken for a newer attempt's", keys[0], keys[1])
+        assertNotEquals("a later PendingIntent never rewrites an earlier one's key", intents[0].identity, intents[1].identity)
+        for ((key, intent) in keys.zip(intents)) {
+            assertTrue(key, key.startsWith("remove:dmx:"))
+            assertNotEquals("never an install's key (the catalog id)", "dmx", key)
+            assertEquals(InstallResultReceiver.ACTION_UNINSTALL_STATUS, intent.action)
+            assertEquals("the key is the intent's data", key, intent.data?.second)
+            assertEquals("…and what the receiver reads back", key, intent.extras[InstallResultReceiver.EXTRA_SESSION_KEY])
+        }
     }
 }

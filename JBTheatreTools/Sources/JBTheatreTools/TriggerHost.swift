@@ -414,7 +414,8 @@ enum HeadlessTriggerHost {
             showLockWarning: {
                 SharedShowLock.warningFor(launcherLock: d.bool(forKey: AppState.showLockKey),
                                           shared: ClaudeSettingsFile.suiteShowLock(at: claude),
-                                          waiting: d.object(forKey: SharedShowLock.waitingKey) as? Bool)
+                                          waiting: d.object(forKey: SharedShowLock.waitingKey) as? Bool,
+                                          damaged: ClaudeSettingsFile.isDamaged(at: claude))
             },
             appsShowLock: { ClaudeSettingsFile.suiteShowLock(at: claude) == true })
     }

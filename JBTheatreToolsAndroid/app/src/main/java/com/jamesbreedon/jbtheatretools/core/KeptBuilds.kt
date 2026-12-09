@@ -76,7 +76,11 @@ data class KeptBuild(
  * store in the process takes the same lock, so a sweep run by one screen can't race a record written by work another
  * started.
  */
-class KeptBuildStore(private val dir: File) : KeptLedger.Store {
+class KeptBuildStore(
+    private val dir: File,
+    /** Moves a written record into place, replacing the old one in one step (the file system's rename). */
+    private val replace: (from: File, to: File) -> Boolean = { from, to -> atomicReplace(from, to) },
+) : KeptLedger.Store {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -90,7 +94,8 @@ class KeptBuildStore(private val dir: File) : KeptLedger.Store {
         val target = recordFile(record.fileName)
         val tmp = File(dir, "${record.fileName}$SUFFIX.tmp")
         tmp.writeText(json.encodeToString(KeptBuild.serializer(), record))
-        if (!tmp.renameTo(target)) { target.delete(); if (!tmp.renameTo(target)) { tmp.delete(); error("couldn't keep the record") } }
+        // Never delete the record in place to make room: a rename that fails leaves the old one as it was.
+        if (!replace(tmp, target)) { tmp.delete(); error("couldn't keep the record") }
     }
 
     /** Every readable record, oldest first (a record whose build has gone is still returned: its retry says so). */
@@ -137,6 +142,13 @@ class KeptBuildStore(private val dir: File) : KeptLedger.Store {
 
     companion object {
         const val SUFFIX = ".json"
+
+        /** rename(2): replaces [to] atomically; on failure both files are as they were. */
+        fun atomicReplace(from: File, to: File): Boolean =
+            from.renameTo(to) || runCatching {
+                java.nio.file.Files.move(from.toPath(), to.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                true
+            }.getOrDefault(false)
         /** One lock for every store in the process (each screen and background job used to make its own). */
         private val LOCK = Any()
     }

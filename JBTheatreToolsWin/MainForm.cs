@@ -41,6 +41,8 @@ public sealed class MainForm : Form
     private readonly HouseButton _unlockBtn = new(HouseRole.Primary);   // the confirm behind it keeps the lock on by default
     /// <summary>Retry, shown when claude.json couldn't take the launcher's show lock (the apps don't see it).</summary>
     private readonly HouseButton _retryLockBtn = new(HouseRole.Secondary);
+    /// <summary>"Replace Damaged File", shown when the reason is a damaged claude.json (a Retry can't land on it).</summary>
+    private readonly HouseButton _replaceDamagedBtn = new(HouseRole.Secondary);
     /// <summary>The suite-wide show lock in claude.json, and a write to it that didn't land.</summary>
     /// <remarks>One quick try on the UI thread (about 60 ms at most), the patient write (2 s for claude.json.lock) off it.</remarks>
     private readonly SharedShowLock _sharedLock = SharedShowLock.ClaudeFile();
@@ -493,15 +495,22 @@ public sealed class MainForm : Form
         _retryLockBtn.Visible = false;
         _retryLockBtn.AccessibleName = "Retry show lock for apps";
         _retryLockBtn.Click += (_, _) => RetrySharedLock();
+        _replaceDamagedBtn.Text = "Replace Damaged File";
+        _replaceDamagedBtn.AutoSize = true;
+        _replaceDamagedBtn.Visible = false;
+        _replaceDamagedBtn.AccessibleName = "Replace Claude's damaged settings file";
+        _replaceDamagedBtn.Click += (_, _) => ReplaceDamagedClaudeFile();
         _lockBanner.Controls.Add(_lockBannerText);
         _lockBanner.Controls.Add(_unlockBtn);
         _lockBanner.Controls.Add(_retryLockBtn);
+        _lockBanner.Controls.Add(_replaceDamagedBtn);
         _lockBanner.Resize += (_, _) => LayoutLockBanner();
         _lockBannerText.TextChanged += (_, _) => LayoutLockBanner();
         return _lockBanner;
     }
 
-    /// <summary>The lock banner's buttons, right to left: Turn Off (while locked), then Retry (while the apps don't see it).
+    /// <summary>The lock banner's buttons, right to left: Turn Off (while locked), then Retry (while the apps don't see it),
+    /// then Replace Damaged File (while the reason is a damaged claude.json).
     /// Chosen from the state, not from Visible: while the window is hidden in the tray every control reads not visible,
     /// and the banner laid out then would place no button at all.</summary>
     private void LayoutLockBanner()
@@ -509,8 +518,12 @@ public sealed class MainForm : Form
         var buttons = new List<Button>();
         if (Locked) buttons.Add(_unlockBtn);
         if (LockWarning != null) buttons.Add(_retryLockBtn);
+        if (ClaudeFileDamaged) buttons.Add(_replaceDamagedBtn);
         LayoutBanner(_lockBanner, _lockBannerText, buttons.ToArray());
     }
+
+    /// <summary>claude.json is damaged and a show lock write waits on it.</summary>
+    private bool ClaudeFileDamaged => _sharedLock.Pending != null && _sharedLock.Damaged;
 
     /// <summary>Info blue for the lock itself; warn orange while the apps don't see it.</summary>
     private Color LockTint => LockWarning != null ? Theme.Warn : Theme.Info;
@@ -1262,8 +1275,17 @@ public sealed class MainForm : Form
     {
         try
         {
-            if (await _sharedLock.PublishAsync(on) == false)
-                Log.Warn("show-lock", $"claude.json couldn't be written: the apps don't see show lock {(on ? "on" : "off")}");
+            switch (await _sharedLock.PublishAsync(on))
+            {
+                case SharedShowLock.RetryOutcome.Failed:
+                    Log.Warn("show-lock", $"claude.json couldn't be written: the apps don't see show lock {(on ? "on" : "off")}");
+                    break;
+                case SharedShowLock.RetryOutcome.LockedElsewhere:
+                    // The unlock found claude.json written elsewhere since it was asked for, and still saying on.
+                    Log.Write("show lock: claude.json was written elsewhere since the unlock and says on, so it stays on");
+                    if (!IsDisposed) SetShowLock(true, fromClaudeFile: true);
+                    break;
+            }
         }
         catch (Exception ex) { Log.Error("show-lock", "the show lock write failed", ex); }
         if (!IsDisposed) ApplyLock();
@@ -1288,7 +1310,7 @@ public sealed class MainForm : Form
                         Log.Write($"show lock {(waiting == true ? "on" : "off")} now written for the apps (retry)");
                         break;
                     case SharedShowLock.RetryOutcome.LockedElsewhere:
-                        Log.Write("show lock: turned on again in Stagehand since the unlock, so it stays on (retry)");
+                        Log.Write("show lock: claude.json was written elsewhere since the unlock and says on, so it stays on (retry)");
                         if (!IsDisposed) SetShowLock(true, fromClaudeFile: true);
                         break;
                     default:
@@ -1303,6 +1325,62 @@ public sealed class MainForm : Form
         {
             if (!IsDisposed)
             {
+                _retryLockBtn.Enabled = true;
+                RefreshLockedApps();
+            }
+        }
+    }
+
+    /// <summary>The banner's "Replace Damaged File": claude.json can't be read, so no show lock write can land and every
+    /// app takes it as locked. After the person confirms, the damaged file is kept beside it (claude.json.damaged-&lt;UTC
+    /// time&gt;) and a fresh one is written with Claude off, the launcher's show lock and no app entries
+    /// (docs/settings-file-lock.md). Off the UI thread; the button is off meanwhile.</summary>
+    private async void ReplaceDamagedClaudeFile()
+    {
+        if (!ClaudeFileDamaged) { ApplyLock(); return; }
+        bool on = _settings.ShowLock;
+        // Cancel is the default (Enter) and what Esc or the close box answer: replacing the file takes a deliberate click.
+        if (HouseMessage.Ask(this, "Replace Claude's Damaged Settings File?",
+                "Claude's settings file can't be read, so show lock can't be shared with apps. A new file will have show "
+                + $"lock {(on ? "on" : "off")} and Claude switched off, and every app's Claude permissions go back to their "
+                + "defaults. The damaged file is kept beside it.",
+                new[] { ("Cancel", DialogResult.Cancel), ("Replace", DialogResult.OK) },
+                defaultResult: DialogResult.Cancel, cancelResult: DialogResult.Cancel, MessageBoxIcon.Warning,
+                primaryResult: DialogResult.OK) != DialogResult.OK) return;
+        _replaceDamagedBtn.Enabled = false;
+        _retryLockBtn.Enabled = false;
+        try
+        {
+            var (result, kept) = await _sharedLock.ReplaceDamagedAsync(on);
+            if (IsDisposed) return;
+            switch (result)
+            {
+                case ClaudeSettingsFile.DamagedReplace.Replaced:
+                    Log.Write($"show lock: damaged claude.json replaced (kept as {kept}); show lock {(on ? "on" : "off")} for the apps");
+                    RefreshLockedApps();
+                    HouseMessage.Show(this, $"Show lock is {(on ? "on" : "off")} for apps again. Every app's Claude permissions "
+                        + "are back to their defaults, and Claude is switched off until you turn it on in Stagehand. The "
+                        + $"damaged copy is kept beside it as {kept}.", "Settings File Replaced",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    break;
+                case ClaudeSettingsFile.DamagedReplace.NotDamaged:
+                    Log.Write("show lock: claude.json can be read again, so show lock is written as usual");
+                    _retryLockBtn.Enabled = true;
+                    RetrySharedLock();
+                    break;
+                default:
+                    Log.Warn("show-lock", "the damaged claude.json couldn't be replaced");
+                    HouseMessage.Show(this, "Nothing was changed. The log has the details.", "Couldn't Replace the Settings File",
+                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    break;
+            }
+        }
+        catch (Exception ex) { Log.Error("show-lock", "replacing the damaged claude.json failed", ex); }
+        finally
+        {
+            if (!IsDisposed)
+            {
+                _replaceDamagedBtn.Enabled = true;
                 _retryLockBtn.Enabled = true;
                 RefreshLockedApps();
             }
@@ -1387,6 +1465,13 @@ public sealed class MainForm : Form
             : "Show lock is on — installs, updates and uninstalls are paused. Launching still works.";
         _unlockBtn.Visible = Locked;
         _retryLockBtn.Visible = warning != null;
+        _replaceDamagedBtn.Visible = ClaudeFileDamaged;
+        // For the hidden copy behind the web trigger: a write that failed, as opposed to a choice made in Stagehand.
+        if (_settings.SharedShowLockWaiting != _sharedLock.Pending)
+        {
+            _settings.SharedShowLockWaiting = _sharedLock.Pending;
+            _settings.Save();
+        }
         var dark = Theme.IsDark(_settings.Appearance);
         _lockBanner.BackColor = Theme.BannerBack(LockTint, dark);
         _lockBannerText.ForeColor = LockTint;

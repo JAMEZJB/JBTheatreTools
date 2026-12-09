@@ -86,7 +86,8 @@ public static class SuiteBackup
     public static bool? Bool(JsonNode? n) { try { return n?.GetValue<bool>(); } catch (Exception) { return null; } }
     public static int? Int(JsonNode? n) { try { return n?.GetValue<int>(); } catch (Exception) { return null; } }
 
-    /// <summary>Written to a temporary file beside it, then moved over.</summary>
+    /// <summary>Written to a new temporary file beside it and flushed to disk (FlushFileBuffers / fsync), then moved over,
+    /// so a power cut leaves the old copy or the whole new one, never an empty or zero-filled file.</summary>
     public static void AtomicWrite(string path, byte[] data)
     {
         var dir = Path.GetDirectoryName(Path.GetFullPath(path))!;
@@ -94,7 +95,11 @@ public static class SuiteBackup
         var tmp = Path.Combine(dir, "." + Path.GetFileName(path) + "." + Guid.NewGuid().ToString("N") + ".tmp");
         try
         {
-            File.WriteAllBytes(tmp, data);
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(data);
+                fs.Flush(flushToDisk: true);
+            }
             File.Move(tmp, path, overwrite: true);
         }
         finally { try { File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
@@ -231,6 +236,65 @@ public static class SuiteBackup
         return last;
     }
 
+    /// <summary>Before one app's restore from the command line, as the window decides it: an app that isn't installed
+    /// here is skipped (with the reason; its part of the backup is never read), and an installed app's part must be
+    /// readable and say it is that app's settings, else it fails. Null = restore it. The same rule as the Mac
+    /// (<c>CLI.precheck</c>).</summary>
+    public static BackupLine? CliPrecheck(SuiteBundle.Opened opened, BundleApp app, BackupTarget? installed)
+    {
+        if (installed == null)
+            return new BackupLine(app.Id, app.Name, LineState.Skipped, new() { "Not installed on this PC — install it, then restore again." });
+        var info = SuiteBundle.Info(opened.PathOf(app.File));
+        if (!info.Readable || info.AppId != app.Id)
+            return new BackupLine(app.Id, installed.Name, LineState.Failed, new() { RestoreTally.Unreadable });
+        return null;
+    }
+
+    /// <summary>Restores <paramref name="apps"/> one after another, then the launcher's own settings, and counts what
+    /// happened. A Ctrl+C (<paramref name="interrupt"/>) lets the app being restored finish, then every part not reached
+    /// yet is listed as not restored. <paramref name="restore"/> runs one app's restore and <paramref name="launcher"/>
+    /// the launcher's (the command passes the real ones; tests pass stand-ins). The same steps as the Mac
+    /// (<c>CLI.restoreParts</c>).</summary>
+    public static async Task<(List<BackupLine> Lines, RestoreTally Tally)> RestorePartsAsync(
+        IReadOnlyList<BundleApp> apps, SuiteBundle.Opened opened, IReadOnlyList<BackupTarget> targets, RestoreInterrupt interrupt,
+        Func<BundleApp, BackupTarget, Task<ImportOutcome>> restore, Func<(BackupLine Line, bool Passphrase)>? launcher)
+    {
+        var tally = new RestoreTally(apps.Count + (launcher == null ? 0 : 1));
+        var lines = new List<BackupLine>();
+        foreach (var app in apps)
+        {
+            if (interrupt.IsCancelled)
+            {
+                lines.Add(new BackupLine(app.Id, app.Name, LineState.Skipped, new() { RestoreInterrupt.NotReached }));
+                continue;
+            }
+            tally.Handled++;
+            // Not installed here: skipped, whatever its part holds. Installed: the window's check — the part must be
+            // readable and say it is this app's settings.
+            var t = targets.FirstOrDefault(x => x.Id == app.Id);
+            if (CliPrecheck(opened, app, t) is { } line) { lines.Add(line); continue; }
+            var o = await restore(app, t!).ConfigureAwait(false);
+            if (o.State == ImportState.Passphrase) tally.Passphrase = true;
+            if (o.State == ImportState.AppOpen) tally.AppOpen = true;
+            lines.Add(Line(app.Id, t!.Name, o));
+        }
+        if (launcher != null)
+        {
+            if (interrupt.IsCancelled)
+                lines.Add(new BackupLine(LauncherId, LauncherName, LineState.Skipped, new() { RestoreInterrupt.NotReached }));
+            else
+            {
+                tally.Handled++;
+                var (line, passphrase) = launcher();
+                if (passphrase) tally.Passphrase = true;
+                lines.Add(line);
+            }
+        }
+        tally.Failed = lines.Any(l => l.State == LineState.Failed);
+        tally.Stopped = interrupt.IsCancelled;
+        return (lines, tally);
+    }
+
     /// <summary>The combined-result line for one app's restore.</summary>
     public static BackupLine Line(string id, string name, ImportOutcome o) => o.State switch
     {
@@ -273,6 +337,119 @@ public sealed record BackupTarget(string Id, string Name, IReadOnlyList<BackupSl
 
 public enum LineState { Ok, Attention, Unsupported, Failed, Skipped, Retry, Empty }
 public sealed record BackupLine(string Id, string Name, LineState State, List<string> Detail);
+
+/// <summary>What <c>--restore-all</c> did, and the exit code that follows from it — one rule on both computers (Mac:
+/// <c>RestoreTally</c> in CLIBackup.swift): 130 stopped by Ctrl+C · 1 an app failed · 2 a passphrase is wrong or
+/// needed · 5 an app was open · 0 otherwise (apps not installed here are skipped, and don't count against it).</summary>
+public sealed class RestoreTally
+{
+    public const string Unreadable = "This part of the backup can't be read.";
+
+    public RestoreTally(int total) { Total = total; }
+
+    /// <summary>Parts this run would restore (the chosen apps in the backup, and the launcher's own settings).</summary>
+    public int Total { get; }
+    /// <summary>Parts reached before a stop, whatever their outcome.</summary>
+    public int Handled { get; set; }
+    public bool Failed { get; set; }
+    public bool Passphrase { get; set; }
+    public bool AppOpen { get; set; }
+    public bool Stopped { get; set; }
+
+    public int ExitCode => Stopped ? RestoreInterrupt.ExitCode : Failed ? 1 : Passphrase ? 2 : AppOpen ? 5 : 0;
+
+    public string StoppedMessage => $"Stopped: restored {Handled} of {Total}; the rest were not touched.";
+}
+
+/// <summary>Ctrl+C during <c>--restore-all</c>, the same on the Mac (<c>RestoreInterrupt</c> in CLIBackup.swift):
+/// <list type="bullet">
+/// <item>the first, while the backup is being opened, stops the opening (which removes what it unpacked) and the
+/// command ends with 130 and nothing changed;</item>
+/// <item>the first, once apps are being restored, lets the app being restored now finish (never half-restored), skips
+/// the rest, removes the scratch folder and ends with 130: "Stopped: restored N of M; the rest were not touched.";</item>
+/// <item>a second while opening removes the scratch folder (the unpacked copy) and ends with 130 at once;</item>
+/// <item>a second once apps are being restored is noted, and the current app still finishes.</item>
+/// </list>
+/// <see cref="Press"/> is the decision, without the console event, so it can be tested.</summary>
+public sealed class RestoreInterrupt : IDisposable
+{
+    public enum Action
+    {
+        /// <summary>Let the work stop by itself at the next point it may (<see cref="Token"/> is cancelled).</summary>
+        StopSoon,
+        /// <summary>Remove the folder and exit 130 now.</summary>
+        ExitNow,
+        /// <summary>An app is being restored: it finishes first.</summary>
+        KeepFinishing,
+    }
+
+    public const int ExitCode = 130;
+    public const string NothingChanged = "Stopped. Nothing was changed.";
+    public const string NotReached = "Not restored: stopped (Ctrl+C).";
+
+    private readonly object _lock = new();
+    private readonly CancellationTokenSource _stop = new();
+    private int _presses;
+    private bool _restoring;
+
+    public RestoreInterrupt(string folder) { Folder = folder; }
+
+    /// <summary>This run's scratch folder: everything the backup unpacks goes under it.</summary>
+    public string Folder { get; }
+    public CancellationToken Token => _stop.Token;
+    public bool IsCancelled => _stop.IsCancellationRequested;
+
+    /// <summary>Apps are about to be restored: from now on a second Ctrl+C no longer ends the command at once. False
+    /// when a Ctrl+C already came (nothing is restored then).</summary>
+    public bool BeginRestoring()
+    {
+        lock (_lock)
+        {
+            if (_stop.IsCancellationRequested) return false;
+            _restoring = true;
+            return true;
+        }
+    }
+
+    /// <summary>One Ctrl+C: what to do about it.</summary>
+    public Action Press()
+    {
+        lock (_lock)
+        {
+            _presses++;
+            _stop.Cancel();
+            if (_presses == 1) return Action.StopSoon;
+            return _restoring ? Action.KeepFinishing : Action.ExitNow;
+        }
+    }
+
+    /// <summary>What the command says on stderr for <paramref name="action"/>.</summary>
+    public string Notice(Action action)
+    {
+        bool restoring;
+        lock (_lock) restoring = _restoring;
+        return action switch
+        {
+            Action.StopSoon => restoring ? "Stopping after the app being restored now…" : "Stopping… (Ctrl+C again to stop at once)",
+            Action.ExitNow => "Stopped. The unpacked backup was removed. Nothing was changed.",
+            _ => "Still finishing the app being restored now; the command stops after it.",
+        };
+    }
+
+    /// <summary>Removes the folder. A file still being written can make one removal miss, so it is tried a few times.</summary>
+    public void CleanUp()
+    {
+        for (int i = 0; i < 20; i++)
+        {
+            try { if (Directory.Exists(Folder)) Directory.Delete(Folder, true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            if (!Directory.Exists(Folder)) return;
+            Thread.Sleep(50);
+        }
+    }
+
+    public void Dispose() => _stop.Dispose();
+}
 
 // ── The launcher's own settings (launcher.jbtt-settings) ─────────────────────────────────────────────
 
@@ -583,23 +760,15 @@ public sealed record BundleManifest(string Created, JsonObject Source, string La
         return o;
     }
 
-    /// <summary>A file inside the bundle is only ever a plain name ending .jbtt-settings — never a path, never a name
-    /// Windows keeps for a device (CON, NUL, COM1… whatever follows the first dot), never a character a Windows file name
-    /// can't hold.</summary>
+    /// <summary>A file inside the bundle is only ever a plain name ending .jbtt-settings, of at most 128 UTF-16 units —
+    /// never a path, a hidden file, or a name either computer couldn't hold (<see cref="BundleName.Usable"/>). The same
+    /// rule as the Mac's <c>SuiteBundleManifest.safeName</c>.</summary>
     public static bool SafeName(string? name) =>
         !string.IsNullOrEmpty(name) && name.Length <= 128 && !name.StartsWith('.') && name.EndsWith("." + SuiteBackup.SettingsExt, StringComparison.Ordinal)
-        && name.IndexOfAny(new[] { '/', '\\', ':', '\0', '<', '>', '"', '|', '?', '*' }) < 0 && !name.Any(char.IsControl)
-        && !IsDeviceName(name);
+        && BundleName.Usable(name);
 
-    /// <summary>The part before the first dot is one of Windows's reserved device names (CON, PRN, AUX, NUL, COM0-9,
-    /// LPT0-9, with the superscript digits too), in any case and with any trailing spaces.</summary>
-    internal static bool IsDeviceName(string name)
-    {
-        var stem = name.Split('.')[0].TrimEnd(' ').ToUpperInvariant();
-        if (stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$") return true;
-        return stem.Length == 4 && (stem.StartsWith("COM", StringComparison.Ordinal) || stem.StartsWith("LPT", StringComparison.Ordinal))
-               && (char.IsAsciiDigit(stem[3]) || stem[3] is '\u00B9' or '\u00B2' or '\u00B3');
-    }
+    /// <summary>See <see cref="BundleName.IsDeviceName"/>.</summary>
+    internal static bool IsDeviceName(string name) => BundleName.IsDeviceName(name);
 
     /// <summary>Reads a backup's manifest.json. Anything that isn't the shape a backup writes (no list of apps, or one that
     /// isn't a list; an app entry or the launcher entry that isn't an object or lacks its file; an id, name or file that
@@ -627,6 +796,7 @@ public sealed record BundleManifest(string Created, JsonObject Source, string La
             var name = Text(a, "name");
             var version = Text(a, "version");
             var edition = Text(a, "edition");
+            file = BundleName.Nfc(file);
             if (!SafeName(file) || !seen.Add(id)) continue;
             apps.Add(new BundleApp(id, name ?? id, version ?? "", file, edition));
         }
@@ -634,7 +804,7 @@ public sealed record BundleManifest(string Created, JsonObject Source, string La
         switch (d["launcher"])
         {
             case null: break;
-            case JsonObject l: launcher = Text(l, "file") ?? throw Malformed(); break;
+            case JsonObject l: launcher = BundleName.Nfc(Text(l, "file") ?? throw Malformed()); break;
             default: throw Malformed();
         }
         return new BundleManifest(SuiteBackup.Str(d["created"]) ?? "", d["source"] as JsonObject ?? new JsonObject(),
@@ -651,6 +821,84 @@ public sealed record BundleManifest(string Created, JsonObject Source, string La
     }
 
     private static SuiteBackup.Failure Malformed() => new(SuiteBackup.FailureKind.NotABackup);
+}
+
+/// <summary>The names a backup may hold, by one rule set that the Mac launcher's <c>BundleName</c> keeps to the letter
+/// (the shared cases are Core.Tests/Fixtures/archive-name-cases.json, run by both test suites). Backups move between
+/// machines, so a name either computer couldn't hold is refused on both.
+/// <list type="bullet">
+/// <item>A name is read as UTF-8 only when the archive says so (the UTF-8 flag); without the flag only plain ASCII is
+/// accepted. Bytes that aren't valid UTF-8 refuse the name — never read in another code page or patched with U+FFFD.</item>
+/// <item>Names are put in NFC before they are compared or checked.</item>
+/// <item>Refused anywhere in a name: control characters (Unicode Cc: U+0000-U+001F, U+007F-U+009F) and / \ : * ? " &lt; &gt; |;
+/// at its end: a dot or a space; as its stem (before the first dot, trailing spaces dropped, any case): a Windows
+/// device name (CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM0-9, LPT0-9, the superscript ¹ ² ³ too).</item>
+/// <item>Lengths count UTF-16 units.</item>
+/// </list></summary>
+public static class BundleName
+{
+    private static readonly UTF8Encoding Strict = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    public static SuiteBackup.Failure Unreadable() =>
+        new(SuiteBackup.FailureKind.NotABackup, "This backup holds a file whose name can't be read, so it wasn't opened.");
+
+    /// <summary>The name <paramref name="raw"/> stands for, in NFC; null when it can't be read by the rule above.</summary>
+    public static string? Decode(ReadOnlySpan<byte> raw, bool utf8Flag)
+    {
+        if (!utf8Flag)
+        {
+            foreach (var b in raw) if (b >= 0x80) return null;
+            return Encoding.ASCII.GetString(raw);
+        }
+        try { return Nfc(Strict.GetString(raw)); }
+        catch (ArgumentException) { return null; }   // DecoderFallbackException is one
+    }
+
+    /// <summary>NFC; a string that isn't valid UTF-16 (a lone surrogate) is returned as it is, and refused later as
+    /// unusable.</summary>
+    public static string Nfc(string name)
+    {
+        try { return name.Normalize(NormalizationForm.FormC); }
+        catch (ArgumentException) { return name; }
+    }
+
+    /// <summary>Upper case the way Windows compares file names (invariant upper case): simple case mapping, one letter
+    /// for one letter, which leaves the dotless ı (U+0131) as it is (the long ſ is an S).</summary>
+    public static string Upper(string name)
+    {
+        var sb = new StringBuilder(name.Length);
+        foreach (var r in name.EnumerateRunes()) sb.Append(Rune.ToUpperInvariant(r).ToString());
+        return sb.ToString();
+    }
+
+    /// <summary>Two names that would be the same file on either computer (Unicode form and case folded).</summary>
+    public static string Key(string name) => Upper(Nfc(name));
+
+    private static readonly char[] Forbidden = { '/', '\\', ':', '*', '?', '"', '<', '>', '|' };
+
+    /// <summary>Holds none of the characters, endings or device names above (the name's other rules — its ending and
+    /// length — are the caller's).</summary>
+    public static bool Usable(string name)
+    {
+        if (name.Length == 0 || name[^1] is '.' or ' ') return false;
+        if (name.IndexOfAny(Forbidden) >= 0 || name.Any(char.IsControl)) return false;
+        // A lone surrogate isn't a character either computer can name a file with.
+        for (int i = 0; i < name.Length; i++)
+        {
+            if (char.IsHighSurrogate(name[i]) && i + 1 < name.Length && char.IsLowSurrogate(name[i + 1])) { i++; continue; }
+            if (char.IsSurrogate(name[i])) return false;
+        }
+        return !IsDeviceName(name);
+    }
+
+    /// <summary>The part before the first dot is a Windows device name, in any case and with any trailing spaces.</summary>
+    public static bool IsDeviceName(string name)
+    {
+        var stem = Upper(name.Split('.')[0].TrimEnd(' '));
+        if (stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$") return true;
+        return stem.Length == 4 && (stem.StartsWith("COM", StringComparison.Ordinal) || stem.StartsWith("LPT", StringComparison.Ordinal))
+               && (char.IsAsciiDigit(stem[3]) || stem[3] is '\u00B9' or '\u00B2' or '\u00B3');
+    }
 }
 
 /// <summary>How much a backup may hold — the same numbers when one is made and when one is opened, so a backup made
@@ -833,7 +1081,8 @@ public static class SuiteBundle
         throw NotABackup();
     }
 
-    /// <summary>One entry of the archive's central directory as it is written there.</summary>
+    /// <summary>One entry of the archive's central directory as it is written there; <c>Name</c> is read by
+    /// <see cref="BundleName.Decode"/> (NFC).</summary>
     internal readonly record struct DirectoryEntry(string Name, byte[] RawName, ushort Flags, ushort Method, long Packed, long LocalOffset);
 
     private static ushort U16(ReadOnlySpan<byte> b, int at) => System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(b[at..]);
@@ -853,10 +1102,12 @@ public static class SuiteBundle
             if (p + 46 > dir.Length || U32(dir, p) != 0x02014b50) throw Damaged();
             int n = U16(dir, p + 28), extra = U16(dir, p + 30), note = U16(dir, p + 32);
             if (p + 46 + n + extra + note > dir.Length) throw Damaged();
+            ushort flags = U16(dir, p + 8);
+            var raw = dir.AsSpan(p + 46, n).ToArray();
+            var name = BundleName.Decode(raw, (flags & 0x0800) != 0) ?? throw BundleName.Unreadable();
             uint packed = U32(dir, p + 20), size = U32(dir, p + 24), local = U32(dir, p + 42);
             if (packed == 0xFFFFFFFF || size == 0xFFFFFFFF || local == 0xFFFFFFFF) throw NotABackup();
-            var raw = dir.AsSpan(p + 46, n).ToArray();
-            list.Add(new DirectoryEntry(Encoding.UTF8.GetString(raw), raw, U16(dir, p + 8), U16(dir, p + 10), packed, local));
+            list.Add(new DirectoryEntry(name, raw, flags, U16(dir, p + 10), packed, local));
             p += 46 + n + extra + note;
         }
         if (p != dir.Length) throw Damaged();   // the directory is its entries and nothing else
@@ -921,21 +1172,23 @@ public static class SuiteBundle
             archive.Position = 0;
             using var zip = new ZipArchive(archive, ZipArchiveMode.Read, leaveOpen: true);
             if (zip.Entries.Count > limits.Entries) throw BundleBudget.TooLarge($"more than {limits.Entries} files");
-            // The zip library's list and the directory read above must be the same list.
+            // The zip library's list and the directory read above must be the same list (the library reads every name
+            // as UTF-8, so it is compared with the same bytes read that way).
             if (zip.Entries.Count != directory.Count) throw Damaged();
             var raw = new Dictionary<ZipArchiveEntry, DirectoryEntry>();
             for (int i = 0; i < directory.Count; i++)
             {
-                if (zip.Entries[i].FullName != directory[i].Name) throw Damaged();
+                if (zip.Entries[i].FullName != Encoding.UTF8.GetString(directory[i].RawName)) throw Damaged();
                 raw[zip.Entries[i]] = directory[i];
             }
 
-            // Every name is checked, and no two may land on the same file on a case-insensitive disk.
+            // Every name is checked (as BundleName read it: NFC), and no two may land on the same file on a
+            // case-insensitive disk.
             ZipArchiveEntry? manifestEntry = null;
             var byKey = new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal);
             foreach (var e in zip.Entries)
             {
-                var name = e.FullName;
+                var name = raw[e].Name;
                 if (name.StartsWith("__MACOSX/", StringComparison.Ordinal) || name.EndsWith('/')) continue;   // Finder's extras, folders
                 if (name != SuiteBackup.ManifestFile && !BundleManifest.SafeName(name))
                     throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup, $"This backup holds an unexpected file ({name}), so it wasn't opened.");
@@ -959,8 +1212,8 @@ public static class SuiteBundle
                 if (!named.Add(Key(file)))
                     throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup, $"This backup's list names {file} twice, so it wasn't opened.");
                 if (!byKey.TryGetValue(Key(file), out var e)) continue;   // missing: the review shows it can't be read
-                if (e.FullName != file)
-                    throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup, $"This backup's list names {file} but holds {e.FullName}, so it wasn't opened.");
+                if (raw[e].Name != file)
+                    throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup, $"This backup's list names {file} but holds {raw[e].Name}, so it wasn't opened.");
                 members.Add((file, e));
             }
 
@@ -997,7 +1250,7 @@ public static class SuiteBundle
     }
 
     /// <summary>Two names that would be the same file on Windows or macOS (case and Unicode form folded).</summary>
-    public static string Key(string name) => name.Normalize(NormalizationForm.FormC).ToUpperInvariant();
+    public static string Key(string name) => BundleName.Key(name);
 
     private static SuiteBackup.Failure NotABackup() => new(SuiteBackup.FailureKind.NotABackup);
     internal static SuiteBackup.Failure Damaged() =>

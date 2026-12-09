@@ -97,14 +97,17 @@ The same features on every launcher (the few that don't apply to Android are mar
   file holds, offers to install apps that aren't installed yet, asks you to quit apps that are open, asks for the
   passphrase once, then restores each app (each keeps a copy of its current settings first) and the launcher's own
   settings last, with one combined result. A Mac backup restores on Windows and the other way round. An app whose
-  version can't back up yet says so. The command line does the same with `--backup-all` / `--restore-all`.
+  version can't back up yet says so. The command line does the same with `--backup-all` / `--restore-all`; Ctrl+C during `--restore-all` lets
+  the app being restored finish, leaves the rest untouched and exits 130.
 - **Claude and Stagehand** *(desktop)* — Stagehand, installed like any app, sets which apps Claude can use and what
   it may do in each. The launcher keeps a stable command for every installed app that can work with Claude, in
   `connectors.json` next to the install list (on Windows through a folder link that follows updates; each entry's
   `path` is the program itself, for a process running as administrator, which Windows won't let follow that link), shares
   show lock with Stagehand and the apps through `claude.json` ("Show lock for every app" in Settings → Claude, and each
   app's own Show lock in its details, marked "Show lock on" on its row), and has Open Stagehand in Settings and the More
-  menu once Stagehand is installed. Every launcher run (the window, or any command) checks those links and remakes
+  menu once Stagehand is installed. If `claude.json` is damaged, show lock can't be shared with the apps until
+  Replace Damaged File puts a fresh one in its place (Claude off, permissions back to their defaults, the damaged copy
+  kept beside it); the file's lock is described in [docs/settings-file-lock.md](docs/settings-file-lock.md). Every launcher run (the window, or any command) checks those links and remakes
   one that's missing or out of date, and launcher processes running at once take turns, so none undoes another's
   install.
 - **Dashboard web trigger** *(desktop, from 1.36.0)* — a Show Dashboard (Node-RED) "Saved action" button can drive the
@@ -135,7 +138,8 @@ The same features on every launcher (the few that don't apply to Android are mar
   The computer that does the copying fetches those three files with
   `--download <id> --tag vX.Y.Z --asset <file name> --to <folder> [--json]`: any platform's build (a Windows exe from a
   Mac): a full release needs no passphrase, and a development build uses this launcher's saved token or suite passphrase (never printed); each is verified with the same rules before it
-  reports success (a failure leaves the folder as it was); `--json` answers `{"path","sums","sig","size","sha256"}`.
+  reports success (a failure leaves the folder as it was; on Windows a second `--download` into the same folder waits,
+  then refuses, and one that finds an earlier interrupted download it can't tidy up stops and names it); `--json` answers `{"path","sums","sig","size","sha256"}`.
   `--edition light|full` picks a Light/Full app's edition for `--install`, `--install-file`, `--uninstall` and
   `--download` (default: its first). Every command exits with a fixed code (listed in `--help`: 0 ok, 2 usage, 3 no access, 4 not found, 5 download,
   6 rejected, 9 the app is open, …) and a one-line `error:` message. When the download server is busy the command exits 5

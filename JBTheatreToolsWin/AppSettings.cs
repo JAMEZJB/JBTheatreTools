@@ -21,6 +21,10 @@ public sealed class AppSettings
     public List<string> CollapsedCategories { get; set; } = new(); // category keys the user collapsed
     public Dictionary<string, string> AppVariants { get; set; } = new(); // app id → selected variant id (e.g. NDI standard/full)
     public bool ShowLock { get; set; }                    // show lock: installs / updates / removals paused, Launch still works
+    /// <summary>The suite show lock still waiting to be written to claude.json (true = a lock-on, false = an unlock; null
+    /// when in step), so the hidden copy behind the web trigger can tell a failed write from a choice made in Stagehand
+    /// (the macOS launcher's <c>sharedShowLockWaiting</c>).</summary>
+    public bool? SharedShowLockWaiting { get; set; }
     public List<string> HeldApps { get; set; } = new();   // app ids held at their installed version (Update All leaves them)
     public List<string> X64Slots { get; set; } = new();   // ARM64 PCs: install slots ("<id>" / "<id>@<variant>") set to use the x64 build (emulated)
     public string AutoCheckInterval { get; set; } = UpdatePolicy.DefaultInterval; // "off" | "1h" | "4h" | "12h" | "24h" (while open)

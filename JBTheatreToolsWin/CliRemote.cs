@@ -8,21 +8,6 @@ namespace JBTheatreTools;
 /// onto the PC because it has no internet of its own.</summary>
 public static partial class Cli
 {
-    /// <summary>Exit codes, the same for every verb (listed in --help). Errors go to stderr as one "error: …" line.</summary>
-    public static class ExitCode
-    {
-        public const int Ok = 0;
-        public const int Failed = 1;        // anything not covered below
-        public const int Usage = 2;         // unknown verb, app id or option; a missing argument
-        public const int NoAccess = 3;      // no credentials, or they're refused
-        public const int NotFound = 4;      // no such version, or it has no build for this PC; not installed
-        public const int Download = 5;      // the download (or the server) failed — worth retrying
-        public const int Rejected = 6;      // the build failed verification (signature, checksum, size) or is the wrong file
-        public const int ShowLock = 7;      // show lock is on
-        public const int Busy = 8;          // another launcher window or command kept the install lock — retry later
-        public const int AppOpen = 9;       // the app is open: close it, then retry (the command line never closes it)
-    }
-
     /// <summary>The command line never installs over or removes an app that's open: the window asks first, but here
     /// nobody can be asked, and on Windows the new version would install beside the old one still running. Exit 9.</summary>
     private static int? RefuseIfOpen(string slot, string appName, string doing)
@@ -40,19 +25,6 @@ public static partial class Cli
         Console.Error.WriteLine($"error: {line}");
         return code;
     }
-
-    /// <summary>The exit code for a failure; <paramref name="downloading"/> files an I/O error under Download.</summary>
-    private static int CodeFor(Exception ex, bool downloading = false) => ex switch
-    {
-        SupportLock.BusyException => ExitCode.Busy,
-        NotEnoughDiskSpaceException => ExitCode.Failed,   // this PC's drive is full: not a bad file, not worth a retry
-        InstallVerificationException or InvalidDataException or DownloadTooLargeException => ExitCode.Rejected,
-        GitHubException { Kind: GitHubErrorKind.Unauthorized or GitHubErrorKind.NotAccessible } => ExitCode.NoAccess,
-        GitHubException { Kind: GitHubErrorKind.NoRelease or GitHubErrorKind.AssetNotFound } => ExitCode.NotFound,
-        GitHubException or HttpRequestException or TaskCanceledException => ExitCode.Download,
-        IOException when downloading => ExitCode.Download,
-        _ => ExitCode.Failed,
-    };
 
     private static readonly JsonSerializerOptions JsonOut = new() { WriteIndented = true };
 
@@ -86,83 +58,24 @@ public static partial class Cli
             ? app.Variants.Select(v => (app.InstallKey(v.Id), (string?)v.Id, (string?)v.Label))
             : new[] { (app.Id, (string?)null, (string?)null) };
 
-    /// <summary>--list --json: the catalog with what's installed and the build this PC would get.</summary>
+    /// <summary>--list --json: the catalog with what's installed and the build this PC would get. The download server
+    /// said it's busy: the apps after it aren't asked (status "busy", like the one that answered busy, which also carries
+    /// the busy line), and the command exits 5 after printing the list (see <see cref="ListingAsync"/>).</summary>
     private static async Task<int> ListJsonAsync(Catalog catalog, string? token)
     {
         using var client = HasAuth(token) ? MakeClient(token) : null;
+        var run = await ListingAsync(catalog.Apps, client == null ? null : app => client.ReleasesAsync(app.Owner, app.Repo));
         var apps = new JsonArray();
-        // The download server said it's busy: the apps after it aren't asked (status "busy", like the one that answered
-        // busy, which also carries the busy line), and the command exits 5 after printing the list.
-        string? busy = null;
-        foreach (var app in catalog.Apps)
-        {
-            var o = new JsonObject
-            {
-                ["id"] = app.Id, ["name"] = app.Name, ["installed"] = InstallManager.Shared.InstalledVersion(app.Id),
-                ["latest"] = null, ["asset"] = AssetName(app), ["size"] = null, ["status"] = "no-auth",
-                // Every platform's file name, per edition: what another computer fetches for this one (--download).
-                ["assets"] = AssetsJson(app.Assets), ["editions"] = EditionsJson(app),
-            };
-            if (client != null && busy != null) o["status"] = ServerBusy.ListStatus;
-            else if (client != null)
-            {
-                try
-                {
-                    var info = Versions.Latest(await client.ReleasesAsync(app.Owner, app.Repo));
-                    if (info == null) o["status"] = "no-release";
-                    else
-                    {
-                        o["latest"] = info.TagName;
-                        var asset = info.Assets.FirstOrDefault(a => a.Name == AssetName(app));
-                        o["size"] = asset?.Size;
-                        o["status"] = asset != null ? "ok" : "no-build";
-                    }
-                }
-                catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.NotAccessible) { o["status"] = "no-access"; }
-                // The same words as the Mac: "needs-passphrase" when the download server refused a request that carried
-                // no passphrase, "unauthorized" when it (or GitHub) refused the passphrase or token that was sent.
-                catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Unauthorized)
-                {
-                    o["status"] = DownloadAccess.ListStatusForRefusal(ServerConfigured, client.SendsCredential);
-                }
-                catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Busy)
-                {
-                    busy = ge.Message;
-                    o["status"] = ServerBusy.ListStatus;
-                    o["error"] = ge.Message;
-                }
-                catch (Exception ex) { o["status"] = "error"; o["error"] = ex.Message; }
-            }
-            apps.Add(o);
-        }
+        foreach (var row in run.Rows)
+            apps.Add(ListJsonEntry(row, InstallManager.Shared.InstalledVersion(row.App.Id), AssetName(row.App), Versions.Latest,
+                                   ServerConfigured, client?.SendsCredential == true));
         PrintJson(new JsonObject { ["schema"] = 1, ["platform"] = Platform.NativeKey, ["apps"] = apps });
-        if (busy != null)
+        if (run.Busy != null)
         {
-            Log.Write($"cli: --list --json stopped: the download server is busy ({busy})");
-            return Fail(ExitCode.Download, busy);
+            Log.Write($"cli: --list --json stopped: the download server is busy ({run.Busy})");
+            return Fail(run.Exit, run.Busy);
         }
-        return ExitCode.Ok;
-    }
-
-    private static JsonObject AssetsJson(Dictionary<string, string> assets)
-    {
-        var o = new JsonObject();
-        foreach (var (platform, name) in assets.OrderBy(kv => kv.Key, StringComparer.Ordinal)) o[platform] = name;
-        return o;
-    }
-
-    /// <summary>A Light/Full app's editions (the first is the default, installed as the plain id); null for one edition.</summary>
-    private static JsonArray? EditionsJson(CatalogApp app)
-    {
-        if (!app.HasVariants) return null;
-        var list = new JsonArray();
-        foreach (var v in app.Variants!)
-            list.Add(new JsonObject
-            {
-                ["id"] = v.Id, ["label"] = v.Label, ["default"] = app.IsDefaultVariant(v.Id), ["slot"] = app.InstallKey(v.Id),
-                ["assets"] = AssetsJson(v.Assets),
-            });
-        return list;
+        return run.Exit;
     }
 
     /// <summary>--install-file &lt;id&gt; &lt;file&gt; --tag vX.Y.Z [--sums SHA256SUMS]: installs a build that is already on this
@@ -263,6 +176,12 @@ public static partial class Cli
                 var a = files.First(f => f.Name == name);
                 try { await client.DownloadAssetAsync(app.Owner, app.Repo, a.Id, dest, null, default, DownloadLimits.MaxFor(a.Name, a.Size), a.Name); }
                 catch (IOException ex) { throw new HttpRequestException(ex.Message, ex); }   // a failed write mid-download is a download failure
+            }, warn: w =>
+            {
+                // An earlier interrupted run's files that had to stay where they are: the person hears where (stderr, so
+                // --json's output stays one document). One that blocks this run ends it with an error instead.
+                Log.Write($"cli: download {app.Id}: {w}");
+                Console.Error.WriteLine($"warning: {w}");
             });
             Log.Write($"cli: downloaded {app.Id} {rel.TagName} {asset.Name} (sha256 ok)");
             if (json)

@@ -1,3 +1,6 @@
+using System.Text;
+using System.Text.RegularExpressions;
+
 namespace JBTheatreTools;
 
 /// <summary><c>--download</c>: fetches one release asset (any platform's) plus that release's SHA256SUMS and
@@ -7,7 +10,8 @@ namespace JBTheatreTools;
 /// target first and are moved into place only once all three check out. A copy already in the folder is set aside (in
 /// the staging folder) before its name is reused and put back if any of the three can't be placed, so a failure leaves
 /// the folder as it was. A run that was killed part-way leaves its staging folder behind; the next run tidies it up
-/// (<see cref="Recover"/>).</summary>
+/// (<see cref="Recover"/>), and places nothing while one that was placing files can't be tidied up. One run at a time
+/// works in a folder (<see cref="FolderLockName"/>).</summary>
 public static class ReleaseDownload
 {
     public const string SumsName = "SHA256SUMS";
@@ -15,29 +19,57 @@ public static class ReleaseDownload
 
     public sealed record Result(string Path, string Sums, string Sig, long Size, string Sha256);
 
+    /// <summary>Another run is downloading into the folder now (it holds <see cref="FolderLockName"/>).</summary>
+    public sealed class FolderBusyException(string message) : IOException(message);
+
+    /// <summary>An earlier run was killed while it placed files, and what it left can't be undone or confirmed now: nothing
+    /// is downloaded until a person has looked at the folder.</summary>
+    public sealed class EarlierRunNotTidiedException(string message) : IOException(message);
+
     /// <summary>A release file name that is safe to write into the folder as is (no folders, no "..", not the manifest).</summary>
     public static bool IsPlainAssetName(string name) =>
         name.Length > 0 && name == PathSafe.Component(name) && name is not ("SHA256SUMS" or "SHA256SUMS.minisig")
         && !name.StartsWith('.');
 
+    /// <summary>How long a run waits for another run into the same folder to finish before it gives up.</summary>
+    public static readonly TimeSpan FolderLockWait = TimeSpan.FromSeconds(5);
+
     /// <summary>Downloads <paramref name="assetName"/>, SHA256SUMS and SHA256SUMS.minisig into <paramref name="folder"/>
     /// and verifies them for "&lt;repo&gt; &lt;tag&gt;". <paramref name="fetch"/>(name, dest) writes the release file
     /// <c>name</c> to <c>dest</c> (the CLI passes the launcher's own client). <paramref name="expectedSize"/> is the size
     /// the release lists for the asset (0 = don't check). <paramref name="move"/> stands in for File.Move (tests make
-    /// one fail; it is also given the folder move that keeps an earlier copy that couldn't go back).</summary>
+    /// one fail; it is also given the folder move that keeps an earlier copy that couldn't go back).
+    /// <paramref name="warn"/> is told about an earlier run's files that had to stay where they are (the run goes on).
+    /// <paramref name="holdStage"/> stands in for <see cref="HoldStage"/> (tests make it fail);
+    /// <paramref name="folderLockWait"/> for <see cref="FolderLockWait"/>.</summary>
     public static async Task<Result> RunAsync(string folder, string assetName, long expectedSize, string repo, string tag,
                                               Func<string, string, Task> fetch, string? publicKey = null,
-                                              Action<string, string>? move = null)
+                                              Action<string, string>? move = null, Action<string>? warn = null,
+                                              Func<string, FileStream>? holdStage = null, TimeSpan? folderLockWait = null)
     {
         move ??= MoveEither;
+        holdStage ??= HoldStage;
         if (!IsPlainAssetName(assetName)) throw new ArgumentException($"\"{assetName}\" isn't a release file name.");
         folder = System.IO.Path.GetFullPath(folder);
         Directory.CreateDirectory(folder);
-        Recover(folder);
+        using var folderLock = await LockFolderAsync(folder, folderLockWait ?? FolderLockWait);
+
+        // An earlier run's journal that is still there could later undo what this run places (it would take this run's
+        // files for its own): nothing is placed while one is. See Tidy.
+        var tidy = Tidy(folder);
+        foreach (var kept in tidy.Kept.Where(k => !k.Blocks)) warn?.Invoke(kept.Why);
+        var blocking = tidy.Kept.Where(k => k.Blocks).Select(k => k.Why).ToList();
+        if (blocking.Count > 0)
+        {
+            var message = $"An earlier interrupted download in {folder} couldn't be tidied up: {string.Join("; ", blocking)}. Nothing was downloaded.";
+            Log.Write($"download: refused: {message}");
+            throw new EarlierRunNotTidiedException(message);
+        }
+
         var stage = System.IO.Path.Combine(folder, $"{StagePrefix}{Guid.NewGuid():N}");
         Directory.CreateDirectory(stage);
         FileStream inUse;
-        try { inUse = HoldStage(stage); }
+        try { inUse = holdStage(stage); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // Without its marker this run could later be taken for a leftover while it still works: it doesn't start.
@@ -91,56 +123,117 @@ public static class ReleaseDownload
     /// (or loses power) leaves it behind, and the lock goes with the process. Found unlocked = its run is gone, however
     /// recently; found locked = a run is using the folder now.</summary>
     private const string InUseName = ".in-use";
-    /// <summary>Written into the staging folder before the earlier copy is set aside: the new files' names, one a line.
-    /// Removed once a failed placement has been undone.</summary>
+    /// <summary>Written into the staging folder before the earlier copy is set aside: one line for each new file, its
+    /// SHA-256 and its name (the asset, then SHA256SUMS, then SHA256SUMS.minisig), as SHA256SUMS lists them. Written in
+    /// full and flushed to disk under another name first, then renamed, so it is never seen half written. Removed once a
+    /// failed placement has been undone. Any other content is not trusted (see <see cref="ReadJournal"/>).</summary>
     private const string PlacingName = ".placing";
     /// <summary>A staging folder with no <see cref="InUseName"/> (one just being made, or one whose run was killed before
     /// it made the marker, when nothing had been touched yet) is left alone until it is this old.</summary>
     private static readonly TimeSpan UnmarkedGrace = TimeSpan.FromMinutes(2);
+    /// <summary>Held open, unshared, in the target folder by a run from start to end, so two runs never work in one folder
+    /// at once. Deleted when its holder closes it (or the OS does, when the holder is killed).</summary>
+    internal const string FolderLockName = ".download.lock";
 
     /// <summary>Creates and locks <paramref name="stage"/>'s marker (see <see cref="InUseName"/>). Throws when it can't:
     /// the caller then doesn't use the folder. Disposing the handle without deleting the file is what a kill does.</summary>
     internal static FileStream HoldStage(string stage) =>
         new(System.IO.Path.Combine(stage, InUseName), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1);
 
+    /// <summary>Takes <paramref name="folder"/>'s lock (<see cref="FolderLockName"/>), waiting up to
+    /// <paramref name="wait"/> for a run that holds it. Throws <see cref="FolderBusyException"/> when that run is still
+    /// going, and an IOException when the lock can't be made at all.</summary>
+    internal static async Task<FileStream> LockFolderAsync(string folder, TimeSpan wait)
+    {
+        var path = System.IO.Path.Combine(folder, FolderLockName);
+        var deadline = DateTime.UtcNow + wait;
+        while (true)
+        {
+            try
+            {
+                return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Refused while another run holds it, or for a moment as that run closes it (Windows then refuses the file
+                // that is being deleted). Still refused at the end: held by another run if it is there, otherwise the
+                // folder itself refuses the file.
+                if (DateTime.UtcNow >= deadline)
+                {
+                    if (File.Exists(path)) throw new FolderBusyException($"Another download into {folder} is running. Try again when it has finished.");
+                    throw new IOException($"Couldn't lock {folder} for the download ({ex.Message}), so nothing was downloaded.", ex);
+                }
+            }
+            await Task.Delay(100).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>What <see cref="Tidy"/> left: a staging folder it couldn't remove, why (for the person: it names the
+    /// folder), and whether a new run must not place files while it is there.</summary>
+    public sealed record KeptStage(string Stage, string Why, bool Blocks);
+
+    /// <summary>What <see cref="Tidy"/> did: the staging folders it removed, and the ones it had to leave that someone
+    /// should hear about.</summary>
+    public sealed record TidyReport(List<string> Removed, List<KeptStage> Kept);
+
+    /// <summary>Tidies up after earlier runs (see <see cref="Tidy"/>); returns the staging folders it removed.</summary>
+    public static List<string> Recover(string folder) => Tidy(folder).Removed;
+
     /// <summary>Tidies up after an earlier run that was killed (Stagehand gave up on it, the PC lost power) and so left
     /// its hidden staging folder in <paramref name="folder"/>. One killed while it was replacing an earlier copy leaves
     /// that copy in the staging folder's <c>.previous</c>: if its new files were all placed, the new copy stands;
-    /// otherwise the new files it placed are removed and the earlier ones go back, so the folder holds one release's
-    /// files, never a mix. Staging folders still in use by a run going on now are left alone, and so is one whose earlier
-    /// files can't all go back (a file of the same name is in the folder now): those stay in its <c>.previous</c>, where
-    /// an error may have pointed the person, and are tried again next time. Best effort: never throws.
-    /// Returns the staging folders it removed.</summary>
-    public static List<string> Recover(string folder)
+    /// otherwise the new files it placed are removed (only when they are still byte for byte what it placed) and the
+    /// earlier ones go back, so the folder holds one release's files, never a mix.
+    /// <para>Left as they are: staging folders still in use by a run going on now; one whose journal can't be trusted
+    /// (empty, cut short, names other than the asset and the two SHA256SUMS files) or whose placed files have been changed
+    /// since or can't be removed (each of those blocks a new run: its journal could later undo that run); and one whose
+    /// earlier files can't all go back because a file of the same name is in the folder now (they stay in its
+    /// <c>.previous</c>, where an error may have pointed the person, and are tried again next time: reported, not
+    /// blocking). Best effort: never throws.</para></summary>
+    public static TidyReport Tidy(string folder)
     {
-        var removed = new List<string>();
+        var report = new TidyReport(new(), new());
         string[] stages;
         try { stages = Directory.GetDirectories(folder, StagePrefix + "*"); }
-        catch (Exception) { return removed; }
+        catch (Exception ex)
+        {
+            if (Directory.Exists(folder)) report.Kept.Add(new(folder, $"couldn't look for one ({ex.Message})", Blocks: true));
+            return report;
+        }
         foreach (var stage in stages)
         {
             var id = System.IO.Path.GetFileName(stage)[StagePrefix.Length..];
             if (id.Length != 32 || !id.All(Uri.IsHexDigit)) continue;   // not one of ours
+            var journal = System.IO.Path.Combine(stage, PlacingName);
             try
             {
                 using var hold = ClaimLeftover(stage);
-                if (hold == null) continue;
-                if (!RestoreEarlierCopy(folder, stage))
+                if (hold == null)
                 {
-                    Log.Write($"download: an earlier run's files are still in {System.IO.Path.Combine(stage, ".previous")} (a file of the same name is in the folder); left there");
+                    // In use by a run going on now. One that is placing files blocks: its journal stands for files that
+                    // may not be in place yet.
+                    if (File.Exists(journal)) report.Kept.Add(new(stage, $"{stage} is still in use by another download", Blocks: true));
+                    continue;
+                }
+                var kept = RestoreEarlierCopy(folder, stage);
+                if (kept != null)
+                {
+                    Log.Write($"download: left {stage}: {kept.Why}");
+                    report.Kept.Add(kept);
                     continue;
                 }
                 hold.Dispose();
                 Directory.Delete(stage, recursive: true);
-                removed.Add(stage);
+                report.Removed.Add(stage);
                 Log.Write($"download: tidied up after an earlier run that didn't finish ({System.IO.Path.GetFileName(stage)})");
             }
             catch (Exception ex)
             {
                 Log.Write($"download: couldn't tidy up {System.IO.Path.GetFileName(stage)} after an earlier run: {ex.Message}");
+                report.Kept.Add(new(stage, $"{stage} couldn't be tidied up ({ex.Message})", Blocks: File.Exists(journal)));
             }
         }
-        return removed;
+        return report;
     }
 
     /// <summary>Takes a leftover staging folder for clean-up: its <see cref="InUseName"/>, locked here (it could be, so
@@ -158,35 +251,97 @@ public static class ReleaseDownload
         return DateTime.UtcNow - Directory.GetCreationTimeUtc(stage) >= UnmarkedGrace ? new MemoryStream() : null;
     }
 
-    /// <summary>Puts a leftover's earlier copy back. False when some of it is still in <c>.previous</c> (its name is taken
-    /// in the folder): the staging folder must then be kept.</summary>
-    private static bool RestoreEarlierCopy(string folder, string stage)
+    /// <summary>One line of the journal: the new file's SHA-256 (64 lowercase hex digits), two spaces, its name.</summary>
+    private static readonly Regex JournalLine = new("^([0-9a-f]{64})  (.+)$", RegexOptions.CultureInvariant);
+
+    /// <summary>The journal's three entries (asset, SHA256SUMS, SHA256SUMS.minisig), or null when it isn't exactly that:
+    /// empty, zero-filled, cut short, too long, not UTF-8, or naming anything else. Null = unknown: nothing it names is
+    /// touched.</summary>
+    private static List<(string Sha256, string Name)>? ReadJournal(string path)
+    {
+        byte[] bytes;
+        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            if (fs.Length is 0 or > 4096) return null;
+            bytes = new byte[fs.Length];
+            fs.ReadExactly(bytes);
+        }
+        string text;
+        try { text = new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(bytes); }
+        catch (DecoderFallbackException) { return null; }
+        if (!text.EndsWith('\n')) return null;                        // cut short
+        var lines = text[..^1].Split('\n');
+        if (lines.Length != 3) return null;
+        var entries = new List<(string, string)>();
+        foreach (var line in lines)
+        {
+            var m = JournalLine.Match(line);
+            if (!m.Success) return null;
+            entries.Add((m.Groups[1].Value, m.Groups[2].Value));
+        }
+        // Only ever the asset and the two SHA256SUMS files, in the order Publish writes them.
+        if (!IsPlainAssetName(entries[0].Item2) || entries[1].Item2 != SumsName || entries[2].Item2 != SigName) return null;
+        return entries;
+    }
+
+    /// <summary>Writes <paramref name="stage"/>'s journal for <paramref name="names"/> (see <see cref="PlacingName"/>):
+    /// in full to a temporary file, flushed to disk, then renamed into place.</summary>
+    private static void WriteJournal(string stage, string[] names)
+    {
+        var text = string.Concat(names.Select(n => $"{InstallManager.Sha256Hex(System.IO.Path.Combine(stage, n))}  {n}\n"));
+        var tmp = System.IO.Path.Combine(stage, PlacingName + ".tmp");
+        using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            fs.Write(new UTF8Encoding(false).GetBytes(text));
+            fs.Flush(flushToDisk: true);
+        }
+        File.Move(tmp, System.IO.Path.Combine(stage, PlacingName));
+    }
+
+    /// <summary>Puts a leftover's earlier copy back. Null = done (the staging folder can go); otherwise why it must stay.</summary>
+    private static KeptStage? RestoreEarlierCopy(string folder, string stage)
     {
         // No journal: killed before placing began (the folder was never touched), or after a failed placement was undone
         // (only set-aside files can be left, below).
         var journal = System.IO.Path.Combine(stage, PlacingName);
         if (File.Exists(journal))
         {
-            var incoming = File.ReadAllLines(journal).Where(n => n.Length > 0 && n == PathSafe.Component(n)).ToList();
+            var incoming = ReadJournal(journal);
+            if (incoming == null)
+                return new(stage, $"its record of what it was placing ({journal}) is damaged or incomplete, so {stage} was left as it is", Blocks: true);
             // A new file no longer in the staging folder was moved into place (they are only ever moved out to be placed).
-            var placed = incoming.Where(n => !File.Exists(System.IO.Path.Combine(stage, n))).ToList();
-            if (placed.Count == incoming.Count) return true;   // every new file was placed: the new copy stands
-            foreach (var name in placed) InstallManager.TryDelete(System.IO.Path.Combine(folder, name));
-            if (placed.Any(n => File.Exists(System.IO.Path.Combine(folder, n)))) return false;   // tried again next time
+            var placed = incoming.Where(e => !File.Exists(System.IO.Path.Combine(stage, e.Name))).ToList();
+            if (placed.Count == incoming.Count) return null;   // every new file was placed: the new copy stands
+            // Removed only when each is still exactly the file it placed: one changed since is someone else's now.
+            var changed = placed.Where(e =>
+            {
+                var at = System.IO.Path.Combine(folder, e.Name);
+                if (Directory.Exists(at)) return true;
+                return File.Exists(at) && InstallManager.Sha256Hex(at) != e.Sha256;
+            }).Select(e => e.Name).ToList();
+            if (changed.Count > 0)
+                return new(stage, $"{string.Join(", ", changed)} in {folder} {(changed.Count == 1 ? "isn't" : "aren't")} what it placed any more, so {stage} was left as it is", Blocks: true);
+            foreach (var e in placed) InstallManager.TryDelete(System.IO.Path.Combine(folder, e.Name));
+            var stuck = placed.Where(e => File.Exists(System.IO.Path.Combine(folder, e.Name))).Select(e => e.Name).ToList();
+            if (stuck.Count > 0)   // tried again next time
+                return new(stage, $"the new {string.Join(", ", stuck)} it placed in {folder} couldn't be removed, so {stage} was left as it is", Blocks: true);
             // Nothing new is placed any more. Without the journal a later pass can't take an earlier file that went back
             // (under the same name) for a new one.
             File.Delete(journal);
         }
         var previous = System.IO.Path.Combine(stage, ".previous");
-        if (!Directory.Exists(previous)) return true;
-        bool allBack = true;
+        if (!Directory.Exists(previous)) return null;
+        var taken = new List<string>();
         foreach (var name in Directory.GetFiles(previous).Select(System.IO.Path.GetFileName).OfType<string>())
         {
             var at = System.IO.Path.Combine(folder, name);
-            if (File.Exists(at) || Directory.Exists(at)) { allBack = false; continue; }   // never deleted: kept for next time
+            if (File.Exists(at) || Directory.Exists(at)) { taken.Add(name); continue; }   // never deleted: kept for next time
             File.Move(System.IO.Path.Combine(previous, name), at);
         }
-        return allBack;
+        if (taken.Count == 0) return null;
+        return new(stage, $"an earlier interrupted download's {string.Join(", ", taken)} {(taken.Count == 1 ? "is" : "are")} still in {previous}, " +
+                          $"because a file of the same name is in {folder} now. Move {(taken.Count == 1 ? "it" : "them")} back by hand if you need {(taken.Count == 1 ? "it" : "them")}.",
+                   Blocks: false);
     }
 
     /// <summary>Moves the verified files from <paramref name="stage"/> into <paramref name="folder"/> under their own names
@@ -199,7 +354,7 @@ public static class ReleaseDownload
         var previous = System.IO.Path.Combine(stage, ".previous");
         Directory.CreateDirectory(previous);
         var journal = System.IO.Path.Combine(stage, PlacingName);
-        File.WriteAllLines(journal, names);   // what a run killed from here on was placing (see Recover)
+        WriteJournal(stage, names);   // what a run killed from here on was placing (see Tidy)
         var setAside = new List<string>();
         var placed = new List<string>();
         try

@@ -98,6 +98,21 @@ class KeptLedger(
     /** The app's removal still awaiting Android's answer (not expired), if there is one. */
     fun awaitingFor(appId: String): KeptBuild? = all().lastOrNull { it.appId == appId && it.awaitingNow(clock()) }
 
+    /**
+     * Runs [attempt] (a new downgrade of [appId]) unless an earlier request to remove the app still awaits Android's
+     * answer: then it's refused ([SafeReinstall.Why.AWAITING]) and [attempt] never runs — an old dialog's OK must never
+     * be taken for a new attempt's.
+     */
+    suspend fun unlessAwaiting(
+        appId: String,
+        appName: String,
+        attempt: suspend () -> SafeReinstall.Outcome,
+    ): SafeReinstall.Outcome {
+        val waiting = awaitingFor(appId)
+            ?: return attempt()
+        return SafeReinstall.Outcome.Kept(SafeReinstall.Why.AWAITING, awaitingLine(appName, waiting.tag))
+    }
+
     /** What to do with each kept build, given what's on the device now (see [review]). */
     data class Review(
         /** Offered as they are (a retry, or "Delete the kept vX" while the app is still installed). */
@@ -113,6 +128,35 @@ class KeptLedger(
     companion object {
         const val AWAITING_REASON = "Android was asked to remove it and hasn't answered yet"
         const val LATE_REASON = "Android's answer came after the launcher had stopped waiting"
+
+        /**
+         * Why a new downgrade of [appName] isn't started while the build [tag] still waits for Android's answer. It
+         * never sends anyone to delete the kept build with Android's remove dialog still open (an OK there would then
+         * remove the app with nothing kept).
+         */
+        fun awaitingLine(appName: String, tag: String): String =
+            "Android hasn't answered the last request to remove $appName yet. If its remove dialog is still open, " +
+                "answer it there first. If it isn't, the kept ${VersionCompare.display(tag)} in $appName's details is " +
+                "what's waiting: delete it there, then try again"
+
+        /**
+         * What [appName]'s confirmation says before the kept build of a removal still awaiting Android's answer is
+         * deleted: that dialog may still be on screen (for up to [KeptBuild.AWAITING_EXPIRES_MS], or for good after the
+         * launcher was stopped), and an OK on it after the delete removes the app with nothing kept.
+         */
+        fun deleteWarning(appName: String): String =
+            "If Android's remove dialog for $appName is still open, cancel it first: otherwise the app is removed " +
+                "with nothing kept."
+
+        /**
+         * The row's line for a kept build that waits with nothing on its way: the app is still installed, its record
+         * awaits Android's answer, and this process isn't listening for one (the launcher was stopped since it asked,
+         * or stopped waiting). Null otherwise. Until it's dealt with, a new downgrade of the app is refused and Update
+         * all leaves the app alone, so the row says so instead of nothing.
+         */
+        fun waitingHint(record: KeptBuild, installed: Boolean, listening: Boolean, now: Long): String? =
+            if (installed && !listening && record.awaitingNow(now)) "A kept ${VersionCompare.display(record.tag)} is waiting: open details"
+            else null
 
         /** Sorts [records] by what the device says now. Pure: the caller does the deleting and the re-writing. */
         fun review(records: List<KeptBuild>, isInstalled: (String) -> Boolean, isInstalling: (String) -> Boolean): Review {

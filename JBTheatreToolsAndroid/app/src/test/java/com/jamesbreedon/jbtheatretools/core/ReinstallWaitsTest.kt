@@ -215,4 +215,42 @@ class ReinstallWaitsTest {
         assertEquals(42, r)
         assertEquals(0, asked)
     }
+
+    /** A stand-in for a screen's view model: what detached work must not keep alive once the screen has gone. */
+    private class Screen { val heard = java.util.Collections.synchronizedList(mutableListOf<String>()) }
+
+    @Test fun workThatOutlivesItsScreenLetsGoOfIt() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var seenAfter: Screen? = Screen()
+        val owner = Screen()
+        val caller = async(Dispatchers.Default) {
+            ReinstallWaits.detached(scope, owner, onCallerGone = {}) { link ->
+                link.get()?.heard?.add("before")
+                started.complete(Unit)
+                release.await()
+                seenAfter = link.get()
+                link.get()?.heard?.add("after")
+                "done"
+            }
+        }
+        started.await()
+        caller.cancel()
+        try { caller.await() } catch (_: CancellationException) { }
+        release.complete(Unit)
+        scope.coroutineContext[Job]!!.children.forEach { it.join() }
+        assertNull("the work no longer reaches the screen once it has gone", seenAfter)
+        assertEquals(listOf("before"), owner.heard)
+    }
+
+    @Test fun aScreenThatStaysHearsEverything() = runBlocking {
+        val owner = Screen()
+        val r = ReinstallWaits.detached(CoroutineScope(SupervisorJob() + Dispatchers.Default), owner, onCallerGone = {}) { link ->
+            link.get()?.heard?.add("progress")
+            7
+        }
+        assertEquals(7, r)
+        assertEquals(listOf("progress"), owner.heard)
+    }
 }

@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace JBTheatreTools;
@@ -29,8 +31,29 @@ public static class ClaudeSettingsFile
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
         { return (State.Unreadable, null, ex.Message); }
         if (SuiteBackup.ParseObject(data) is not { } d) return (State.Unreadable, null, "it isn't a JSON object");
-        if (SuiteBackup.Int(d["schema"]) != 1) return (State.Unreadable, null, "its schema isn't 1");
+        if (!IsSchemaOne(d["schema"])) return (State.Unreadable, null, "its schema isn't 1");
         return (State.Document, d, "");
+    }
+
+    /// <summary><c>schema</c> is exactly the integer 1, as every reader checks it (docs/settings-file-lock.md): a JSON
+    /// number written as <c>1</c>, never 1.0, 1.5, 1e0, true or "1".</summary>
+    public static bool IsSchemaOne(JsonNode? node)
+    {
+        if (node is not JsonValue v || v.GetValueKind() != JsonValueKind.Number) return false;
+        // As written in the file: an integer literal has no '.', 'e' or 'E'. A value made in code (not parsed) is an int.
+        if (v.TryGetValue<JsonElement>(out var e))
+            return e.GetRawText().IndexOfAny(new[] { '.', 'e', 'E' }) < 0 && e.TryGetInt64(out var parsed) && parsed == 1;
+        return (v.TryGetValue<int>(out var i) && i == 1) || (v.TryGetValue<long>(out var l) && l == 1)
+            || (v.TryGetValue<short>(out var sh) && sh == 1) || (v.TryGetValue<byte>(out var b) && b == 1)
+            || (v.TryGetValue<uint>(out var ui) && ui == 1) || (v.TryGetValue<ulong>(out var ul) && ul == 1);
+    }
+
+    /// <summary>claude.json exists but can't be read (damaged, not JSON, or not schema 1). Readers take it as show lock
+    /// on (fail closed); no writer replaces it, except <see cref="ReplaceDamaged"/> when a person asks.</summary>
+    public static bool IsDamaged(string? path = null)
+    {
+        try { return Load(path).State == State.Unreadable; }
+        catch (Exception) { return true; }
     }
 
     /// <summary>The suite-wide show lock, or null when there's no file or it can't be read.</summary>
@@ -69,11 +92,15 @@ public static class ClaudeSettingsFile
     /// <summary>Sets the suite-wide show lock and keeps the rest of the file. Never throws: true when the file now says
     /// <paramref name="on"/>; false when nothing was written (the launcher's own show lock still holds): another writer
     /// held claude.json.lock for the whole wait, the file exists but can't be read (it is left as it is), the replace kept
-    /// being refused, or <paramref name="onlyIfStamp"/> was given and the file has been written by someone else since.
+    /// being refused, or <paramref name="onlyIfStamp"/> was given and the file has been written by someone else since
+    /// (unless that copy already says <paramref name="on"/>: nothing to write then, and true).
     /// <paramref name="quick"/>: one try with a short wait (<see cref="SettingsFileLock.QuickWait"/>), for the UI thread;
-    /// otherwise up to 2 s for the lock and <see cref="ReplaceTries"/> tries of the replace.</summary>
+    /// otherwise up to 2 s for the lock and <see cref="ReplaceTries"/> tries of the replace.
+    /// <paramref name="clock"/> and <paramref name="replace"/> are stand-ins for tests (the wait's clock, the atomic
+    /// replace).</summary>
     public static bool SetSuiteShowLock(bool on, string? path = null, bool quick = false, string? onlyIfStamp = null,
-                                        TimeSpan? lockWait = null, Action<string>? warn = null)
+                                        TimeSpan? lockWait = null, Action<string>? warn = null,
+                                        SettingsFileLock.IClock? clock = null, Action<string, byte[]>? replace = null)
     {
         var ok = Edit(path ?? DefaultPath, d =>
         {
@@ -81,7 +108,7 @@ public static class ClaudeSettingsFile
             d["showLock"] = on;
             return true;
         }, $"show lock {(on ? "on" : "off")}", quick ? 1 : ReplaceTries,
-           lockWait ?? (quick ? SettingsFileLock.QuickWait : SettingsFileLock.DefaultWait), onlyIfStamp, warn);
+           lockWait ?? (quick ? SettingsFileLock.QuickWait : SettingsFileLock.DefaultWait), onlyIfStamp, warn, clock, replace);
         if (ok) Log.Debug("claude", $"claude.json: suite show lock is {(on ? "on" : "off")} (shared with Stagehand and the apps)");
         return ok;
     }
@@ -89,7 +116,7 @@ public static class ClaudeSettingsFile
     /// <summary>One app's own Show lock (the launcher's app details), keeping the rest of the file. Never throws; false
     /// for the same reasons as <see cref="SetSuiteShowLock"/>.</summary>
     public static bool SetAppShowLock(string appId, bool on, string? path = null, TimeSpan? lockWait = null,
-                                      Action<string>? warn = null) =>
+                                      Action<string>? warn = null, SettingsFileLock.IClock? clock = null) =>
         Edit(path ?? DefaultPath, d =>
         {
             if (d["apps"] is not JsonObject apps) d["apps"] = apps = new JsonObject();
@@ -97,7 +124,7 @@ public static class ClaudeSettingsFile
             if (SuiteBackup.Bool(app["showLock"]) == on) return false;
             app["showLock"] = on;
             return true;
-        }, $"{appId}'s show lock", ReplaceTries, lockWait ?? SettingsFileLock.DefaultWait, null, warn);
+        }, $"{appId}'s show lock", ReplaceTries, lockWait ?? SettingsFileLock.DefaultWait, null, warn, clock, null);
 
     /// <summary>Read → change → write tmp → replace, holding claude.json.lock. <paramref name="change"/> returns false
     /// when the file already says what it should (nothing is written). A missing file starts fresh (disconnected,
@@ -105,15 +132,20 @@ public static class ClaudeSettingsFile
     /// its show locks and Claude's switch: the write fails instead. A replace refused while a reader has the file open is
     /// tried again, inside the lock, up to <paramref name="tries"/> times.</summary>
     private static bool Edit(string p, Func<JsonObject, bool> change, string what, int tries, TimeSpan wait,
-                             string? onlyIfStamp, Action<string>? warn)
+                             string? onlyIfStamp, Action<string>? warn, SettingsFileLock.IClock? clock,
+                             Action<string, byte[]>? replace)
     {
         warn ??= m => Log.Warn("claude", m);
+        clock ??= SettingsFileLock.RealClock.Instance;
+        replace ??= SuiteBackup.AtomicWrite;
         try
         {
             return SettingsFileLock.With(p, () =>
             {
                 if (onlyIfStamp != null && Stamp(p) != onlyIfStamp)
                 {
+                    // Written by someone else since: never written over, but a copy that already says it needs nothing.
+                    if (Load(p) is (State.Document, { } now, _) && !change(now)) return true;
                     Log.Write($"claude.json was written by another program since: {what} not written over it");
                     return false;
                 }
@@ -128,16 +160,98 @@ public static class ClaudeSettingsFile
                 var bytes = SuiteBackup.Json(d);
                 for (int attempt = 1; ; attempt++)
                 {
-                    try { SuiteBackup.AtomicWrite(p, bytes); return true; }
-                    catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < tries) { Thread.Sleep(ReplaceEvery); }
+                    try { replace(p, bytes); return true; }
+                    catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < tries) { clock.Sleep(ReplaceEvery); }
                 }
-            }, wait, warn);
+            }, wait, warn, clock);
         }
         catch (Exception ex)
         {
             Log.Warn("claude", $"claude.json could not be saved at {p}, so {what} is not shared ({ex.Message})");
             return false;
         }
+    }
+
+    /// <summary>What replacing a damaged claude.json came to.</summary>
+    public enum DamagedReplace
+    {
+        /// <summary>The damaged file was kept beside it (<c>KeptAs</c>) and a fresh one written in its place.</summary>
+        Replaced,
+        /// <summary>The file can be read now (or is missing): nothing was replaced; a normal write does the rest.</summary>
+        NotDamaged,
+        /// <summary>The lock wasn't had, or the damaged file couldn't be moved aside or the fresh one written: nothing
+        /// changed.</summary>
+        Failed,
+    }
+
+    /// <summary>The name the damaged copy is kept under: claude.json.damaged-&lt;UTC time&gt;, e.g.
+    /// claude.json.damaged-20261209T155221Z.</summary>
+    public static string DamagedName(string path, DateTime utc) =>
+        Path.GetFileName(path) + ".damaged-" + utc.ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
+
+    /// <summary>A person asked to replace a damaged claude.json (docs/settings-file-lock.md, "Replacing a damaged file").
+    /// Under claude.json.lock: if the file still can't be read, it is renamed to claude.json.damaged-&lt;UTC time&gt;
+    /// (never deleted; -2, -3… when that name is taken; a rename refused while a reader has it open is tried again, as a
+    /// replace is) and a fresh schema 1 file is written: Claude off (<c>enabled: false</c>), the suite show lock
+    /// <paramref name="showLock"/>, no app entries (every app's permissions and own show lock back to their defaults).
+    /// If the fresh file can't be written the damaged one is moved back. Never throws.</summary>
+    public static (DamagedReplace Result, string? KeptAs) ReplaceDamaged(bool showLock, string? path = null,
+        DateTime? nowUtc = null, Action<string>? warn = null)
+    {
+        var p = Path.GetFullPath(path ?? DefaultPath);
+        warn ??= m => Log.Warn("claude", m);
+        var result = (DamagedReplace.Failed, (string?)null);
+        try
+        {
+            SettingsFileLock.With(p, () =>
+            {
+                var (state, _, why) = Load(p);
+                if (state != State.Unreadable) { result = (DamagedReplace.NotDamaged, null); return true; }
+                var dir = Path.GetDirectoryName(p)!;
+                var name = DamagedName(p, nowUtc ?? DateTime.UtcNow);
+                string? kept = null;
+                for (int n = 1; n <= 100 && kept == null; n++)
+                {
+                    var candidate = Path.Combine(dir, n == 1 ? name : $"{name}-{n}");
+                    if (File.Exists(candidate) || Directory.Exists(candidate)) continue;
+                    for (int attempt = 1; ; attempt++)
+                    {
+                        try
+                        {
+                            if (Directory.Exists(p)) Directory.Move(p, candidate);
+                            else File.Move(p, candidate, overwrite: false);
+                            kept = candidate;
+                            break;
+                        }
+                        catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < ReplaceTries)
+                        { Thread.Sleep(ReplaceEvery); }
+                    }
+                }
+                if (kept == null)
+                {
+                    warn($"couldn't find a free name to keep the damaged {p} under: it is left as it is");
+                    return false;
+                }
+                var fresh = new JsonObject { ["schema"] = 1, ["enabled"] = false, ["showLock"] = showLock, ["apps"] = new JsonObject() };
+                try { SuiteBackup.AtomicWrite(p, SuiteBackup.Json(fresh)); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Log.Warn("claude", $"a fresh claude.json could not be written at {p} ({ex.Message}): the damaged one is moved back");
+                    try { if (Directory.Exists(kept)) Directory.Move(kept, p); else File.Move(kept, p, overwrite: false); }
+                    catch (Exception back) when (back is IOException or UnauthorizedAccessException) { warn($"couldn't move {kept} back ({back.Message})"); }
+                    return false;
+                }
+                Log.Write($"claude.json couldn't be read ({why}): kept as {Path.GetFileName(kept)} and replaced with a fresh file (Claude off, show lock {(showLock ? "on" : "off")}, every app's settings at their defaults)");
+                result = (DamagedReplace.Replaced, Path.GetFileName(kept));
+                return true;
+            }, SettingsFileLock.DefaultWait, warn);
+        }
+        catch (Exception ex)
+        {
+            warn($"the damaged {p} couldn't be replaced ({ex.Message}): it is left as it is");
+            return (DamagedReplace.Failed, null);
+        }
+        return result;
     }
 }
 

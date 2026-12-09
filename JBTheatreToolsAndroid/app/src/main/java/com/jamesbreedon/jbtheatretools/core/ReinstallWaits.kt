@@ -106,6 +106,30 @@ object ReinstallWaits {
             throw e
         }
     }
+
+    /**
+     * [detached], with what the caller hears ([listener]: its progress, a screen's view model behind it) reached only
+     * through a [CallerLink] that is let go of the moment the caller goes away — so work that carries on for minutes
+     * after a Back never keeps the screen that started it alive. The work's own record goes on regardless.
+     */
+    suspend fun <T, L : Any> detached(
+        scope: CoroutineScope,
+        listener: L,
+        onCallerGone: () -> Unit,
+        block: suspend (CallerLink<L>) -> T,
+    ): T {
+        val link = CallerLink(listener)
+        return detached(scope, onCallerGone = { link.drop(); onCallerGone() }) { block(link) }
+    }
+}
+
+/** The caller of detached work, as the work sees it: null once the caller has gone away. */
+class CallerLink<L : Any>(listener: L) {
+    @Volatile private var listener: L? = listener
+
+    fun get(): L? = listener
+
+    fun drop() { listener = null }
 }
 
 /**

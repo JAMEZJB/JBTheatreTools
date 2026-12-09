@@ -164,6 +164,30 @@ data class ReinstallRetry(
             )
             return ReinstallRetry(request, record.plan().copy(name = app.name), record)
         }
+
+        /**
+         * Why a new downgrade of [appName] isn't started: [retry]'s removal still awaits Android's answer (an old
+         * dialog's OK must never be taken for a new attempt's). Null when nothing is waiting.
+         */
+        fun awaitingRefusal(retry: ReinstallRetry?, appName: String, now: Long): String? =
+            retry?.record?.takeIf { it.awaitingNow(now) }?.let { KeptLedger.awaitingLine(appName, it.tag) + "." }
+
+        /**
+         * Deleting [retry]'s build asks first while its removal may still be answered: Android's remove dialog can
+         * still be on screen, and an OK there after the delete removes the app with nothing kept.
+         */
+        fun deleteNeedsWarning(retry: ReinstallRetry): Boolean = retry.awaitingRemoval
+
+        /** The apps of [candidates] a batch leaves alone because a kept build waits for them, with their kept build. */
+        fun batchSkips(candidates: List<String>, retries: Map<String, ReinstallRetry>, now: Long): List<ReinstallRetry> =
+            candidates.mapNotNull { id -> retries[id]?.takeIf { it.record.holdsApp(now) } }
+
+        /** What a batch says about the apps it left alone for a kept build ([batchSkips]); null when there are none. */
+        fun skipNote(skipped: List<ReinstallRetry>): String? = when (skipped.size) {
+            0 -> null
+            1 -> skipped[0].let { "${it.request.app.name} skipped: a kept ${VersionCompare.display(it.record.tag)} is waiting (open its details)" }
+            else -> "${skipped.size} apps skipped: each has a kept version waiting (open their details)"
+        }
     }
 }
 
@@ -230,6 +254,10 @@ data class LauncherUiState(
     val reinstallRetries: Map<String, ReinstallRetry> = emptyMap(),
     /** The "isn't installed right now" sheet that follows such a failure. */
     val retrySheet: ReinstallRetry? = null,
+    /** Rule-8 confirm before a kept build whose removal may still be answered is deleted (it warns about the dialog). */
+    val confirmDeleteKept: ReinstallRetry? = null,
+    /** Rows whose kept build waits with nothing on its way ([KeptLedger.waitingHint]), by catalog id: the row's line. */
+    val keptWaiting: Map<String, String> = emptyMap(),
 ) {
     val installedCount: Int get() = statuses.count { it.isInstalled }
     /** Apps with an update that isn't held. */
@@ -718,17 +746,23 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         }
         stopRequested = false
         // Re-derived when the list runs out, so an update found (or a hold released) meanwhile is picked up too.
+        val skipped = LinkedHashMap<String, ReinstallRetry>()
         val derive: () -> List<BatchSlot> = {
             val s = _state.value.statuses
             // An app with a kept build waits for that exact version (its own button), never "the latest" — and one
-            // whose removal still awaits Android's answer is left alone, until that wait has expired.
+            // whose removal still awaits Android's answer is left alone, until that wait has expired. Either way the
+            // batch says so when it ends.
             val now = System.currentTimeMillis()
-            val kept = _state.value.reinstallRetries.filterValues { it.record.holdsApp(now) }.keys
-            (if (installAll) BatchRules.installAllWork(s) else BatchRules.updateWork(s))
-                .filter { it.app.id !in kept }.map(BatchRules::slotOf)
+            val all = if (installAll) BatchRules.installAllWork(s) else BatchRules.updateWork(s)
+            val kept = ReinstallRetry.batchSkips(all.map { it.app.id }, _state.value.reinstallRetries, now)
+            kept.forEach { skipped[it.request.app.id] = it }
+            all.filter { it.app.id !in skipped }.map(BatchRules::slotOf)
         }
         val work = derive()
-        if (work.isEmpty() && (installAll || _state.value.launcherUpdate == null)) return
+        if (work.isEmpty() && (installAll || _state.value.launcherUpdate == null)) {
+            ReinstallRetry.skipNote(skipped.values.toList())?.let { note -> _state.update { it.copy(snackbar = note) } }
+            return
+        }
         batchIds.clear()
         batchIds.addAll(work.map { it.app.id })
         ActiveInstalls.queue(batchIds)   // the background check never announces what's being installed
@@ -747,14 +781,16 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
             }
             refreshInstalledOnly()
             reloadHistory()
+            val skipNote = ReinstallRetry.skipNote(skipped.values.toList())
             _state.update {
                 it.copy(
                     busyAll = false,
                     // An app that was already installing from its own row isn't counted either way.
-                    snackbar = if (count.attempted == 0) it.snackbar
+                    snackbar = (if (count.attempted == 0) skipNote ?: it.snackbar
                     else (if (installAll) "Installed ${count.done} of ${count.attempted}"
                     else "Updated ${count.done} of ${count.attempted}") +
-                        (if (count.notStarted > 0) " · ${count.notStarted} not started: the server is busy" else ""),
+                        (if (count.notStarted > 0) " · ${count.notStarted} not started: the server is busy" else "") +
+                        (skipNote?.let { n -> " · $n" } ?: "")),
                 )
             }
             // The launcher goes LAST: replacing it ends this process, so every app update must be done first.
@@ -893,9 +929,15 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
             val previous = ids.mapNotNull { id -> repo.settings.previousVersion(id)?.let { id to it } }.toMap()
             // The kept builds, as their records on disk say (they outlive the screen and the process).
             val (retries, removedAfterAll) = withContext(Dispatchers.IO) { keptRetries(installedNow) }
+            val now = System.currentTimeMillis()
+            val waiting = retries.mapNotNull { (id, retry) ->
+                KeptLedger.waitingHint(retry.record, installedNow[id] != null, repo.answerPending(id), now)?.let { id to it }
+            }.toMap()
             _state.update { s ->
                 s.copy(
                     reinstallRetries = retries,
+                    keptWaiting = waiting,
+                    confirmDeleteKept = s.confirmDeleteKept?.let { open -> retries[open.request.app.id] },
                     retrySheet = removedAfterAll ?: s.retrySheet?.let { open -> retries[open.request.app.id] },
                     previousVersions = previous,
                     statuses = s.statuses.map {
@@ -936,11 +978,38 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         return retries to removedAfterAll
     }
 
-    /** "Delete the kept build": a kept build for a removal Android never answered, not wanted any more. */
+    /**
+     * "Delete the kept build": a kept build for a removal Android never answered, not wanted any more. While that
+     * removal may still be answered it asks first ([confirmDeleteKept]): Android's remove dialog may still be open, and
+     * an OK there after the delete would remove the app with nothing kept. The build stays until then.
+     */
     fun forgetRetry(appId: String) {
         val retry = _state.value.reinstallRetries[appId] ?: return
         if (repo.isInstalling(appId)) return
-        _state.update { it.copy(reinstallRetries = it.reinstallRetries - appId, retrySheet = it.retrySheet?.takeIf { r -> r.request.app.id != appId }) }
+        if (ReinstallRetry.deleteNeedsWarning(retry)) {
+            _state.update { it.copy(confirmDeleteKept = retry, sheetFor = null) }
+            return
+        }
+        deleteKept(retry)
+    }
+
+    /** The warning's Delete: the person has seen that an open remove dialog must be cancelled first. */
+    fun confirmDeleteKept() {
+        val retry = _state.value.confirmDeleteKept ?: return
+        _state.update { it.copy(confirmDeleteKept = null) }
+        if (repo.isInstalling(retry.request.app.id)) return
+        deleteKept(retry)
+    }
+
+    fun cancelDeleteKept() = _state.update { it.copy(confirmDeleteKept = null) }
+
+    private fun deleteKept(retry: ReinstallRetry) {
+        val appId = retry.request.app.id
+        _state.update { it.copy(
+            reinstallRetries = it.reinstallRetries - appId,
+            keptWaiting = it.keptWaiting - appId,
+            retrySheet = it.retrySheet?.takeIf { r -> r.request.app.id != appId },
+        ) }
         viewModelScope.launch(Dispatchers.IO) { repo.discardKept(retry.record) }
     }
 
@@ -1390,10 +1459,8 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.progress[app.id]?.isActive == true || repo.isInstalling(app.id)) return
         // An earlier removal of this app still waits for Android's answer: its dialog's OK must not be taken for this
         // attempt's. Nothing new starts (the repository refuses too).
-        _state.value.reinstallRetries[app.id]?.takeIf { it.record.awaitingNow(System.currentTimeMillis()) }?.let { waiting ->
-            val kept = VersionCompare.display(waiting.record.tag)
-            _state.update { it.copy(snackbar = "Android hasn't answered the last request to remove ${app.name} yet. " +
-                "Answer its dialog, or use Delete the kept $kept in ${app.name}'s details, then try again.") }
+        ReinstallRetry.awaitingRefusal(_state.value.reinstallRetries[app.id], app.name, System.currentTimeMillis())?.let { line ->
+            _state.update { it.copy(snackbar = line) }
             return
         }
         repo.clearCancel(app.id)

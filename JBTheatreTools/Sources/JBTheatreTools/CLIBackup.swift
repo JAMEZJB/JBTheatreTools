@@ -86,8 +86,8 @@ extension CLI {
             }
             return code
         }
-        // --restore-all. The backup is unpacked into a scratch folder of this run's own; Ctrl+C stops the work and
-        // removes that folder (with the settings files in it) before the command ends.
+        // --restore-all. The backup is unpacked into a scratch folder of this run's own. Ctrl+C is `RestoreInterrupt`'s
+        // (the same on Windows): an app is never stopped half-way through its own settings.
         let scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("jbtt-restore-cli-\(UUID().uuidString)", isDirectory: true)
         do { try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
@@ -95,76 +95,118 @@ extension CLI {
             fputs("error: The backup couldn't be unpacked into a temporary folder (\(error.localizedDescription)). Nothing was changed.\n", stderr)
             return 1
         }
-        let interrupt = InterruptCleanup(folder: scratch)
+        let interrupt = RestoreInterrupt(folder: scratch)
         interrupt.install()
         defer { interrupt.finish() }
         let opened: SuiteBundle.Opened
         do { opened = try SuiteBundle.open(url, scratchRoot: scratch, isCancelled: { interrupt.flag.isCancelled }) } catch {
+            if error is CancellationError || interrupt.flag.isCancelled {
+                fputs("\(RestoreInterrupt.nothingChanged)\n", stderr)
+                return RestoreInterrupt.exitCode
+            }
             fputs("error: \(error.localizedDescription)\n", stderr)
             return 4
         }
         let m = opened.manifest
         print("Backup from \(m.source["machine"] ?? "another computer") (\(m.source["os"] ?? "?")), \(m.created)")
+        let launcherData = noLauncher ? nil : m.launcherFile.flatMap { try? Data(contentsOf: opened.url($0)) }
         // A wrong passphrase stops here, before any app's settings change.
-        if !noLauncher, let lf = m.launcherFile, let data = try? Data(contentsOf: opened.url(lf)) {
+        if let data = launcherData {
             do { try LauncherSettings.verifyPassphrase(data, passphrase: pass, restoreSecrets: !noSecrets) }
             catch let e as SuiteBackup.Failure where e == .wrongPassphrase || e == .passphraseNeeded {
                 fputs("error: \(e.localizedDescription) Nothing was changed.\n", stderr)
                 return 2
             } catch {}
         }
+        let apps = m.apps.filter { only?.contains($0.id) ?? true }
+        guard interrupt.beginRestoring() else {
+            fputs("\(RestoreInterrupt.nothingChanged)\n", stderr)
+            return RestoreInterrupt.exitCode
+        }
+        var tally = RestoreTally(total: 0)
         runBlockingBackup {
-            var lines: [SuiteBackupLine] = []
-            for app in m.apps where only?.contains(app.id) ?? true {
-                if interrupt.flag.isCancelled { break }
-                // The window's check: the part must be readable and say it is this app's settings.
-                if let refused = unreadablePart(opened, app) {
-                    lines.append(refused)
-                    code = 1
-                    continue
-                }
-                guard let t = targets.first(where: { $0.id == app.id }) else {
-                    lines.append(SuiteBackupLine(id: app.id, name: app.name, state: .skipped,
-                                                 detail: ["Not installed on this computer \u{2014} install it, then restore again."]))
-                    continue
-                }
-                let outcome = await SuiteBackup.restoreApp(file: opened.url(app.file), slots: t.slots,
-                                                            passphrase: pass, restoreSecrets: !noSecrets)
-                if case .passphrase(_, _) = outcome { code = 2 }
-                if case .appOpen = outcome, code == 0 { code = 5 }
-                lines.append(SuiteBackup.line(id: app.id, name: t.name, outcome))
-            }
-            if !noLauncher, let lf = m.launcherFile, let data = try? Data(contentsOf: opened.url(lf)) {
+            let launcher: (() -> (line: SuiteBackupLine, passphrase: Bool))? = launcherData.map { data in {
                 do {
                     let o = try LauncherSettings.restore(data, prefs: prefs, secrets: secrets, passphrase: pass,
                                                          restoreSecrets: !noSecrets)
                     let detail = SettingsCLIClassify.lines(o.attention) + o.warnings
-                    lines.append(SuiteBackupLine(id: SuiteBackup.launcherId, name: SuiteBackup.launcherName,
-                                                 state: o.attention.isEmpty ? .ok : .attention, detail: detail))
-                } catch SuiteBackup.Failure.wrongPassphrase {
-                    code = 2
-                    lines.append(SuiteBackupLine(id: SuiteBackup.launcherId, name: SuiteBackup.launcherName, state: .retry,
-                                                 detail: [SuiteBackup.Failure.wrongPassphrase.localizedDescription]))
-                } catch SuiteBackup.Failure.passphraseNeeded {
-                    code = 2
-                    lines.append(SuiteBackupLine(id: SuiteBackup.launcherId, name: SuiteBackup.launcherName, state: .retry,
-                                                 detail: [SuiteBackup.Failure.passphraseNeeded.localizedDescription]))
+                    return (SuiteBackupLine(id: SuiteBackup.launcherId, name: SuiteBackup.launcherName,
+                                            state: o.attention.isEmpty ? .ok : .attention, detail: detail), false)
+                } catch let e as SuiteBackup.Failure where e == .wrongPassphrase || e == .passphraseNeeded {
+                    return (SuiteBackupLine(id: SuiteBackup.launcherId, name: SuiteBackup.launcherName, state: .retry,
+                                            detail: [e.localizedDescription]), true)
                 } catch {
-                    lines.append(SuiteBackupLine(id: SuiteBackup.launcherId, name: SuiteBackup.launcherName, state: .failed,
-                                                 detail: [error.localizedDescription]))
+                    return (SuiteBackupLine(id: SuiteBackup.launcherId, name: SuiteBackup.launcherName, state: .failed,
+                                            detail: [error.localizedDescription]), false)
                 }
-            }
-            show(lines)
+            } }
+            let done = await restoreParts(apps, opened: opened, targets: targets, interrupt: interrupt, restore: { app, t in
+                await SuiteBackup.restoreApp(file: opened.url(app.file), slots: t.slots, passphrase: pass, restoreSecrets: !noSecrets)
+            }, launcher: launcher)
+            show(done.lines)
+            tally = done.tally
         }
-        return code
+        if tally.stopped { fputs("\(tally.stoppedMessage)\n", stderr) }
+        return tally.exitCode
     }
 
-    /// The line for a part of the backup that can't be restored as `app` — unreadable, or another app's settings — as
-    /// the window says it (`RestoreAllModel`); nil when it may be restored.
-    static func unreadablePart(_ opened: SuiteBundle.Opened, _ app: SuiteBundleApp) -> SuiteBackupLine? {
+    /// Restores `apps` one after another, then the launcher's own settings, and counts what happened. A Ctrl+C
+    /// (`interrupt`) lets the app being restored finish, then every part not reached yet is listed as not restored.
+    /// `restore` runs one app's restore and `launcher` the launcher's (the command passes the real ones; tests pass
+    /// stand-ins). The same steps as Windows (`SuiteBackup.RestorePartsAsync`).
+    static func restoreParts(_ apps: [SuiteBundleApp], opened: SuiteBundle.Opened, targets: [BackupTarget],
+                             interrupt: RestoreInterrupt,
+                             restore: (SuiteBundleApp, BackupTarget) async -> AppImportOutcome,
+                             launcher: (() -> (line: SuiteBackupLine, passphrase: Bool))?) async
+        -> (lines: [SuiteBackupLine], tally: RestoreTally) {
+        var tally = RestoreTally(total: apps.count + (launcher == nil ? 0 : 1))
+        var lines: [SuiteBackupLine] = []
+        for app in apps {
+            if interrupt.flag.isCancelled {
+                lines.append(SuiteBackupLine(id: app.id, name: app.name, state: .skipped, detail: [RestoreInterrupt.notReached]))
+                continue
+            }
+            tally.handled += 1
+            // Not installed here: skipped, whatever its part holds. Installed: the window's check — the part must be
+            // readable and say it is this app's settings.
+            let t = targets.first(where: { $0.id == app.id })
+            if let line = precheck(opened, app, installed: t) {
+                lines.append(line)
+                continue
+            }
+            guard let t else { continue }
+            let outcome = await restore(app, t)
+            if case .passphrase(_, _) = outcome { tally.passphrase = true }
+            if case .appOpen = outcome { tally.appOpen = true }
+            lines.append(SuiteBackup.line(id: app.id, name: t.name, outcome))
+        }
+        if let launcher {
+            if interrupt.flag.isCancelled {
+                lines.append(SuiteBackupLine(id: SuiteBackup.launcherId, name: SuiteBackup.launcherName, state: .skipped,
+                                             detail: [RestoreInterrupt.notReached]))
+            } else {
+                tally.handled += 1
+                let done = launcher()
+                if done.passphrase { tally.passphrase = true }
+                lines.append(done.line)
+            }
+        }
+        tally.failed = lines.contains { $0.state == .failed }
+        tally.stopped = interrupt.flag.isCancelled
+        return (lines, tally)
+    }
+
+    /// Before one app's restore, as the window decides it: an app that isn't installed here is skipped (with the reason;
+    /// its part of the backup is never read), and an installed app's part must be readable and say it is that app's
+    /// settings, else it fails. Nil = restore it. The same rule as Windows (`SuiteBackup.CliPrecheck`).
+    static func precheck(_ opened: SuiteBundle.Opened, _ app: SuiteBundleApp, installed: BackupTarget?) -> SuiteBackupLine? {
+        guard let t = installed else {
+            return SuiteBackupLine(id: app.id, name: app.name, state: .skipped,
+                                   detail: ["Not installed on this computer \u{2014} install it, then restore again."])
+        }
         let info = SuiteBundle.appFileInfo(opened.url(app.file))
         guard info.readable, info.appId == app.id else {
-            return SuiteBackupLine(id: app.id, name: app.name, state: .failed, detail: ["this part of the backup can't be read"])
+            return SuiteBackupLine(id: app.id, name: t.name, state: .failed, detail: [RestoreTally.unreadable])
         }
         return nil
     }
@@ -176,33 +218,115 @@ extension CLI {
     }
 }
 
-/// Ctrl+C during `--restore-all`: the work is told to stop (`flag`) and this run's scratch folder — the unpacked settings
-/// files — is removed before the command exits (130, as a shell expects). `finish()` removes it on the normal way out.
-final class InterruptCleanup: @unchecked Sendable {
+/// What `--restore-all` did, and the exit code that follows from it — one rule on both computers (Windows:
+/// `RestoreTally` in SuiteBackup.cs): 130 stopped by Ctrl+C · 1 an app failed · 2 a passphrase is wrong or needed ·
+/// 5 an app was open · 0 otherwise (apps not installed here are skipped, and don't count against it).
+struct RestoreTally: Equatable {
+    static let unreadable = "This part of the backup can't be read."
+
+    /// Parts this run would restore (the chosen apps in the backup, and the launcher's own settings).
+    var total: Int
+    /// Parts reached before a stop, whatever their outcome.
+    var handled = 0
+    var failed = false
+    var passphrase = false
+    var appOpen = false
+    var stopped = false
+
+    init(total: Int) { self.total = total }
+
+    var exitCode: Int32 {
+        if stopped { return RestoreInterrupt.exitCode }
+        if failed { return 1 }
+        if passphrase { return 2 }
+        if appOpen { return 5 }
+        return 0
+    }
+
+    var stoppedMessage: String { "Stopped: restored \(handled) of \(total); the rest were not touched." }
+}
+
+/// Ctrl+C during `--restore-all`, the same on Windows (`RestoreInterrupt` in SuiteBackup.cs):
+/// - the first, while the backup is being opened, stops the opening (which removes what it unpacked) and the command
+///   ends with 130 and nothing changed;
+/// - the first, once apps are being restored, lets the app being restored now finish (never half-restored), skips the
+///   rest, removes the scratch folder and ends with 130: "Stopped: restored N of M; the rest were not touched.";
+/// - a second while opening removes the scratch folder (the unpacked copy) and ends with 130 at once;
+/// - a second once apps are being restored is noted, and the current app still finishes.
+/// `press()` is the decision, without the signal, so it can be tested; `install()` wires it to SIGINT.
+final class RestoreInterrupt: @unchecked Sendable {
+    enum Action: Equatable {
+        /// Let the work stop by itself at the next point it may (`flag` is set).
+        case stopSoon
+        /// Remove the folder and exit 130 now.
+        case exitNow
+        /// An app is being restored: it finishes first.
+        case keepFinishing
+    }
+
+    static let exitCode: Int32 = 130
+    static let nothingChanged = "Stopped. Nothing was changed."
+    static let notReached = "Not restored: stopped (Ctrl+C)."
+
     let folder: URL
     let flag = CancelFlag()
+    private let lock = NSLock()
+    private var presses = 0
+    private var restoring = false
     private var source: DispatchSourceSignal?
     private var previous: sig_t?
 
     init(folder: URL) { self.folder = folder }
 
-    /// Catches SIGINT from now on: `cleanUp()`, then exit 130.
+    /// Apps are about to be restored: from now on a second Ctrl+C no longer ends the command at once. False when a
+    /// Ctrl+C already came (nothing is restored then).
+    func beginRestoring() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if flag.isCancelled { return false }
+        restoring = true
+        return true
+    }
+
+    /// One Ctrl+C: what to do about it.
+    func press() -> Action {
+        lock.lock(); defer { lock.unlock() }
+        presses += 1
+        flag.cancel()
+        if presses == 1 { return .stopSoon }
+        return restoring ? .keepFinishing : .exitNow
+    }
+
+    /// What the command says on stderr for `action`.
+    func notice(_ action: Action) -> String {
+        lock.lock(); let restoring = restoring; lock.unlock()
+        switch action {
+        case .stopSoon:
+            return restoring ? "Stopping after the app being restored now\u{2026}"
+                             : "Stopping\u{2026} (Ctrl+C again to stop at once)"
+        case .exitNow: return "Stopped. The unpacked backup was removed. Nothing was changed."
+        case .keepFinishing: return "Still finishing the app being restored now; the command stops after it."
+        }
+    }
+
+    /// Catches SIGINT from now on.
     func install() {
         previous = signal(SIGINT, SIG_IGN)
         let s = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global(qos: .userInitiated))
         s.setEventHandler { [weak self] in
-            self?.cleanUp()
-            fputs("\nStopped. The unpacked backup was removed; apps not reached yet were left as they were.\n", stderr)
-            exit(130)
+            guard let self else { return }
+            let action = self.press()
+            fputs("\n\(self.notice(action))\n", stderr)
+            if action == .exitNow {
+                self.cleanUp()
+                exit(Self.exitCode)
+            }
         }
         s.resume()
         source = s
     }
 
-    /// Stops the work and removes the folder. A file being written as it goes can make one removal miss it, so it is
-    /// tried a few times.
+    /// Removes the folder. A file being written as it goes can make one removal miss it, so it is tried a few times.
     func cleanUp() {
-        flag.cancel()
         let fm = FileManager.default
         for _ in 0..<20 {
             try? fm.removeItem(at: folder)
@@ -211,12 +335,12 @@ final class InterruptCleanup: @unchecked Sendable {
         }
     }
 
-    /// The normal way out: Ctrl+C goes back to what it was, and the folder is removed.
+    /// The normal way out (a stop included): Ctrl+C goes back to what it was, and the folder is removed.
     func finish() {
         source?.cancel()
         source = nil
         if let previous { signal(SIGINT, previous) }
         previous = nil
-        try? FileManager.default.removeItem(at: folder)
+        cleanUp()
     }
 }

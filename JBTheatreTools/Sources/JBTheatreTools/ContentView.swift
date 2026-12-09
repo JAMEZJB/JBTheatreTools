@@ -407,7 +407,8 @@ struct ContentView: View {
     }
 
     /// Show lock is on: nothing installs, updates or uninstalls until it's turned off. When claude.json couldn't be
-    /// written, the banner says the apps don't have the launcher's lock (warning colour) and offers Retry.
+    /// written, the banner says the apps don't have the launcher's lock (warning colour) and offers Retry, and, when the
+    /// reason is a damaged claude.json, "Replace Damaged File".
     private var lockBanner: some View {
         let warning = state.showLockWarning
         let tint: Color = warning != nil ? .jbWarn : .jbInfo
@@ -423,6 +424,12 @@ struct ContentView: View {
                 }
             }
             Spacer()
+            if state.claudeFileDamaged {
+                // Retry can't land on a damaged file: this replaces it (after a confirm), keeping the damaged copy.
+                Button("Replace Damaged File") { state.replaceDamagedClaudeFile() }
+                    .buttonStyle(.jbSecondary)
+                    .help("Keep the damaged claude.json beside it and write a fresh one with the launcher's show lock")
+            }
             if warning != nil {
                 Button("Retry") { state.retrySharedShowLock() }
                     .buttonStyle(.jbSecondary)

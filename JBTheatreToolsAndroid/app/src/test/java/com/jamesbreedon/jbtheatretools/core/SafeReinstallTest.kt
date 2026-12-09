@@ -362,44 +362,6 @@ class SafeReinstallTest {
         assertEquals(emptyList<File>(), stagedFiles())
     }
 
-    /**
-     * The real guard (the screen's coroutine never reaches the detached work): a screen that goes away asks for a
-     * Cancel through [ReinstallWaits.detached], and the removal re-checks the [CancelGate] at the point of no return.
-     */
-    @Test fun aScreenThatGoesAwayBeforeTheRemovalStopsItThroughTheCancelGate() = runBlocking {
-        val gate = CancelGate()
-        val device = FakeDevice()
-        val atConfirm = CompletableDeferred<Unit>()
-        val goOn = CompletableDeferred<Unit>()
-        val guarded = object : SafeReinstall.Device by device {
-            override fun snapshot(appId: String) = device.snapshot(appId)   // without the Cancel: only the gate sees it
-            override suspend fun awaitForeground(appId: String): SafeReinstall.Foreground {
-                atConfirm.complete(Unit)
-                goOn.await()
-                return SafeReinstall.Foreground.IN_FRONT
-            }
-            override fun requestRemoval(plan: SafeReinstall.Plan) {
-                if (!gate.beginRemoval(plan.appId, blocked = false)) throw Cancelled()
-                device.requestRemoval(plan)
-            }
-        }
-        val work = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
-        var outcome: SafeReinstall.Outcome? = null
-        val screen = async(kotlinx.coroutines.Dispatchers.Default) {
-            ReinstallWaits.detached(work, onCallerGone = { gate.requestCancel("dmx") }) {
-                flow(device = guarded).run(plan).also { outcome = it }
-            }
-        }
-        atConfirm.await()
-        screen.cancel()                     // Back: the screen's coroutine goes
-        try { screen.await() } catch (_: CancellationException) { }
-        assertTrue("the screen's Cancel reached the gate", gate.isRequested("dmx"))
-        goOn.complete(Unit)                 // the detached work carries on to the removal…
-        work.coroutineContext[kotlinx.coroutines.Job]!!.children.forEach { it.join() }
-        assertKept(outcome!!, device, SafeReinstall.Why.CANCELLED)   // …which the gate refuses
-        assertFalse(gate.isRemoving("dmx"))
-    }
-
     @Test fun aCancelAfterTheRemovalWasAskedIsIgnoredByTheGate() {
         val gate = CancelGate()
         assertTrue(gate.beginRemoval("dmx", blocked = false))
@@ -490,26 +452,50 @@ class SafeReinstallTest {
         val device = FakeDevice()
         val staged = keptForRetry(device)
         val seen = mutableListOf<String>()
-        val again = flow(device = device, recheck = { p, s -> seen += "${p.tag} ${s.file.name}" }).retry(plan, staged)
+        val again = flow(device = device, recheck = { p, s -> seen += "${p.tag} ${s.file.name}"; SafeReinstall.Verdict.Passed })
+            .retry(plan, staged)
         assertEquals(SafeReinstall.Outcome.Installed("v1.2.0"), again)
         assertEquals(listOf("v1.2.0 ${staged.file.name}"), seen)
     }
 
-    @Test fun aRetryThatFailsItsSecondCheckIsDeletedNotInstalled() = runBlocking {
+    @Test fun aRetryWhoseSignedListVouchesForOtherBytesIsDeletedNotInstalled() = runBlocking {
         val device = FakeDevice()
         val staged = keptForRetry(device)
-        val again = flow(device = device, recheck = { _, _ -> throw IllegalStateException("checksum mismatch (placeholder)") })
+        val again = flow(device = device, recheck = { _, _ -> SafeReinstall.Verdict.Refused("other bytes (placeholder)") })
             .retry(plan, staged)
         assertTrue("expected Lost, got $again", again is SafeReinstall.Outcome.Lost)
-        assertTrue((again as SafeReinstall.Outcome.Lost).reason, again.reason.contains("checksum mismatch"))
+        assertTrue((again as SafeReinstall.Outcome.Lost).reason, again.reason.contains("other bytes (placeholder)"))
         assertFalse(calls.any { it.startsWith("install") })
         assertFalse(staged.file.exists())
     }
 
+    private fun assertKeptForAnotherTry(recheck: SafeReinstall.Recheck) = runBlocking {
+        val device = FakeDevice()
+        val staged = keptForRetry(device)
+        val again = flow(device = device, recheck = recheck).retry(plan, staged)
+        assertTrue("expected NotInstalled, got $again", again is SafeReinstall.Outcome.NotInstalled)
+        assertTrue((again as SafeReinstall.Outcome.NotInstalled).reason, again.reason.contains("placeholder"))
+        assertTrue(again.reason, again.reason.contains("kept"))
+        assertEquals(staged, again.staged)
+        assertFalse(calls.any { it.startsWith("install") })
+        assertTrue("the checked build is still there", staged.file.isFile)
+        assertFalse(staged.file in device.discarded)
+    }
+
+    @Test fun aRetryThatCouldntBeCheckedIsKeptNotInstalledAndNotDeleted() =
+        assertKeptForAnotherTry { _, _ -> SafeReinstall.Verdict.Keep("couldn't check it (placeholder); it's kept") }
+
+    /** Something unexpected is no reason to delete a build whose bytes are still the ones checked. */
+    @Test fun aRetryWhoseCheckFailsUnexpectedlyIsKeptNotDeleted() =
+        assertKeptForAnotherTry { _, _ -> throw IllegalStateException("not a signed list (placeholder)") }
+
     @Test fun theFirstAttemptIsNotCheckedTwice() = runBlocking {
         val device = FakeDevice()
         var rechecks = 0
-        assertEquals(SafeReinstall.Outcome.Installed("v1.2.0"), flow(device = device, recheck = { _, _ -> rechecks++ }).run(plan))
+        assertEquals(
+            SafeReinstall.Outcome.Installed("v1.2.0"),
+            flow(device = device, recheck = { _, _ -> rechecks++; SafeReinstall.Verdict.Passed }).run(plan),
+        )
         assertEquals("the build was verified moments ago", 0, rechecks)
     }
 

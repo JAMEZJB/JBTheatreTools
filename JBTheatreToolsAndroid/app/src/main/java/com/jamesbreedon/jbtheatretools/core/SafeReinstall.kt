@@ -102,10 +102,25 @@ class SafeReinstall(
     fun interface Recheck {
         /**
          * A kept build about to be retried, checked again beyond its record's SHA-256: against the release's signed
-         * checksum list where it can be fetched, and the suite certificate and package always. Throws on a refusal;
-         * returns normally when everything it could check passed.
+         * checksum list where it can be fetched, and the suite certificate and package always (see [KeptRecheck]).
          */
-        suspend fun recheck(plan: Plan, staged: StagedBuild)
+        suspend fun recheck(plan: Plan, staged: StagedBuild): Verdict
+    }
+
+    /** What a kept build's second look found. Only a signed list that vouches for other bytes deletes it. */
+    sealed class Verdict {
+        /** Everything that could be checked passed: it installs. */
+        object Passed : Verdict()
+
+        /**
+         * It couldn't be checked (a signed list that arrived but couldn't be read or verified, a development build whose
+         * list can't be reached, a certificate or package that can't be read now): NOT installed, and kept with its
+         * record for another try. [reason] is the whole line for the person.
+         */
+        data class Keep(val reason: String) : Verdict()
+
+        /** The release's signed checksum list vouches for different bytes: it can never install, so it is deleted. */
+        data class Refused(val reason: String) : Verdict()
     }
 
     /** How the wait for the launcher to be in front ended. */
@@ -309,18 +324,26 @@ class SafeReinstall(
             now.cancelRequested -> return Outcome.NotInstalled(staged, "the install was cancelled", InstallResult.CANCELLED)
         }
         if (retrying && recheck != null) {
-            try {
+            val verdict = try {
                 recheck.recheck(plan, staged)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (isCancellation(e)) return Outcome.NotInstalled(staged, "the install was cancelled", InstallResult.CANCELLED)
-                device.discard(staged)
-                return Outcome.Lost(
-                    staged.tag,
-                    "the kept ${VersionCompare.display(staged.tag)} didn't pass its checks again (${describe(e)}), " +
-                        "so it was deleted — download it again",
-                )
+                // Something unexpected is never a reason to delete a build whose bytes are still the ones checked.
+                Verdict.Keep("it couldn't be checked again (${describe(e)}); it's kept, try again")
+            }
+            when (verdict) {
+                Verdict.Passed -> Unit
+                is Verdict.Keep -> return Outcome.NotInstalled(staged, verdict.reason, null)
+                is Verdict.Refused -> {
+                    device.discard(staged)
+                    return Outcome.Lost(
+                        staged.tag,
+                        "the kept ${VersionCompare.display(staged.tag)} didn't pass its checks again (${verdict.reason}), " +
+                            "so it was deleted — download it again",
+                    )
+                }
             }
         }
         // Android's install dialog is dropped from the background too. A Cancel (a retry's) or show lock stops it here.

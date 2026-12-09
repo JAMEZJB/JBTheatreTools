@@ -23,7 +23,10 @@ public sealed class SharedShowLockTests : IDisposable
     {
         Interlocked.Increment(ref writes);
         return !refuse && ClaudeSettingsFile.SetSuiteShowLock(on, File_, onlyIfStamp: stamp);
-    }, () => ClaudeSettingsFile.SuiteShowLock(File_), () => ClaudeSettingsFile.Stamp(File_));
+    }, () => ClaudeSettingsFile.SuiteShowLock(File_), () => ClaudeSettingsFile.Stamp(File_),
+       isDamaged: () => ClaudeSettingsFile.IsDamaged(File_), replace: on => ClaudeSettingsFile.ReplaceDamaged(on, File_));
+
+    private void Damage() { Thread.Sleep(5); File.WriteAllText(File_, "{ damaged (placeholder)"); }
 
     /// <summary>A whole new copy of claude.json, as Stagehand writes it (a replace).</summary>
     private void Seed(bool showLock)
@@ -222,23 +225,26 @@ public sealed class SharedShowLockTests : IDisposable
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
         bool hold = false, fail = true;
+        bool heldEnded = false;
         var l = new SharedShowLock((on, stamp) =>
         {
-            if (hold) { hold = false; entered.Set(); release.Wait(TimeSpan.FromSeconds(10)); }
+            if (hold) { hold = false; entered.Set(); release.Wait(TimeSpan.FromSeconds(10)); Volatile.Write(ref heldEnded, true); }
             return !fail && ClaudeSettingsFile.SetSuiteShowLock(on, File_, onlyIfStamp: stamp);
-        }, () => ClaudeSettingsFile.SuiteShowLock(File_), writeOnce: (on, stamp) => !fail && ClaudeSettingsFile.SetSuiteShowLock(on, File_, quick: true));
+        }, () => ClaudeSettingsFile.SuiteShowLock(File_), () => ClaudeSettingsFile.Stamp(File_),
+           (on, stamp) => !fail && ClaudeSettingsFile.SetSuiteShowLock(on, File_, quick: true, onlyIfStamp: stamp));
         l.Publish(true);                       // refused: lock-on waits
         hold = true;
         var retry = l.RetryAsync();            // its write is held part-way…
         Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
         fail = false;
-        var sw = Stopwatch.StartNew();
         var later = l.PublishAsync(false);     // …while the lock is switched off on the "UI thread"
-        Assert.True(sw.ElapsedMilliseconds < 100, $"the switch waited {sw.ElapsedMilliseconds} ms for the retry");
+        // It returned while the retry still held the gate (had it waited for the gate, the held write would have ended
+        // first: it is released only below).
+        Assert.False(heldEnded);
         Assert.False(later.IsCompleted);       // the gate was held: its write waits its turn in the background
         Assert.Null(l.Activated(local: false)); // and nothing is taken from the file meanwhile
         release.Set();
-        Assert.True(await later);
+        Assert.Equal(SharedShowLock.RetryOutcome.InStep, await later);
         Assert.Equal(SharedShowLock.RetryOutcome.InStep, await retry);   // overtaken: says nothing of its own
         Assert.Null(l.Pending);                // the newer switch stands
         Assert.False(ClaudeSettingsFile.SuiteShowLock(File_));
@@ -257,7 +263,7 @@ public sealed class SharedShowLockTests : IDisposable
             if (hold) { hold = false; entered.Set(); release.Wait(TimeSpan.FromSeconds(10)); }
             lock (written) written.Add(on);
             return !fail && ClaudeSettingsFile.SetSuiteShowLock(on, File_, onlyIfStamp: stamp);
-        }, () => ClaudeSettingsFile.SuiteShowLock(File_));
+        }, () => ClaudeSettingsFile.SuiteShowLock(File_), () => ClaudeSettingsFile.Stamp(File_));
         l.Publish(true);                       // refused: lock-on waits
         lock (written) written.Clear();
         hold = true;
@@ -267,7 +273,7 @@ public sealed class SharedShowLockTests : IDisposable
         fail = false;
         var newer = l.PublishAsync(false);     // …and a switch comes after both
         release.Set();
-        Assert.True(await newer);
+        Assert.Equal(SharedShowLock.RetryOutcome.InStep, await newer);
         await first;
         await second;
         lock (written) Assert.Equal(new[] { true, false }, written);   // the queued Retry, overtaken, never wrote
@@ -282,22 +288,34 @@ public sealed class SharedShowLockTests : IDisposable
         var before = File.ReadAllBytes(File_);
         using var held = SettingsFileLock.Acquire(File_, TimeSpan.Zero, _ => { });
         Assert.NotNull(held);
-        var l = SharedShowLock.ClaudeFile(File_);   // the real writers: 60 ms quick try, then 2 s
+        // The real writers (60 ms quick try, then 2 s), counted: which ran, and whether the patient one had ended.
+        int quicks = 0, patientStarts = 0, patientEnds = 0;
+        var l = new SharedShowLock((on, stamp) =>
+            {
+                Interlocked.Increment(ref patientStarts);
+                try { return ClaudeSettingsFile.SetSuiteShowLock(on, File_, onlyIfStamp: stamp); }
+                finally { Interlocked.Increment(ref patientEnds); }
+            }, () => ClaudeSettingsFile.SuiteShowLock(File_), () => ClaudeSettingsFile.Stamp(File_),
+            (on, stamp) => { Interlocked.Increment(ref quicks); return ClaudeSettingsFile.SetSuiteShowLock(on, File_, quick: true, onlyIfStamp: stamp); });
         var sw = Stopwatch.StartNew();
         var write = l.PublishAsync(true);
-        Assert.True(sw.ElapsedMilliseconds < 150, $"the switch held up the caller for {sw.ElapsedMilliseconds} ms");
+        // The switch never holds up the caller: it returned after the one quick try, before the patient write ended.
+        Assert.Equal(1, Volatile.Read(ref quicks));
+        Assert.Equal(0, Volatile.Read(ref patientEnds));
         Assert.True(l.Writing);
         Assert.Null(l.Warning);                       // no banner while it is still being written…
         Assert.Equal(SharedShowLock.OnWriting, l.WarningNow);   // …but the web trigger never says "done" yet
         Assert.Null(l.Activated(local: true));        // nothing is taken from the file while a write is on its way
-        Assert.False(await write);
+        Assert.Equal(SharedShowLock.RetryOutcome.Failed, await write);
         Assert.True(sw.Elapsed >= SettingsFileLock.DefaultWait - TimeSpan.FromMilliseconds(50), $"{sw.ElapsedMilliseconds} ms");
+        Assert.Equal(1, Volatile.Read(ref patientEnds));
         Assert.True(l.Pending);
         Assert.Equal(SharedShowLock.OnFailed, l.Warning);   // the banner with Retry shows
+        Assert.False(l.Damaged);
         Assert.Equal(before, File.ReadAllBytes(File_));     // nothing written without the lock
-        sw.Restart();
-        Assert.Null(l.Activated(local: true));               // one quick try on activation, still held
-        Assert.True(sw.ElapsedMilliseconds < 150, $"{sw.ElapsedMilliseconds} ms");
+        Assert.Null(l.Activated(local: true));               // one quick try on activation (never the patient one), still held
+        Assert.Equal(2, Volatile.Read(ref quicks));
+        Assert.Equal(1, Volatile.Read(ref patientStarts));
         Assert.True(l.Pending);
     }
 
@@ -308,7 +326,7 @@ public sealed class SharedShowLockTests : IDisposable
         var l = SharedShowLock.ClaudeFile(File_);
         var write = l.PublishAsync(true);
         Assert.True(write.IsCompleted);   // the quick try landed: no background write
-        Assert.True(await write);
+        Assert.Equal(SharedShowLock.RetryOutcome.InStep, await write);
         Assert.True(ClaudeSettingsFile.SuiteShowLock(File_));
     }
 
@@ -374,7 +392,7 @@ public sealed class SharedShowLockTests : IDisposable
     }
 
     [Fact]
-    public void ARefusedUnlockClearsWhenClaudeJsonIsMissingOrUnreadable()
+    public void ARefusedUnlockClearsWhenClaudeJsonIsMissing()
     {
         Seed(true);
         var l = Lock();
@@ -384,23 +402,177 @@ public sealed class SharedShowLockTests : IDisposable
         File.Delete(File_);                    // no file: the apps have no show lock either
         Assert.Null(l.Activated(local: false));
         Assert.Null(l.Warning);
-
-        Seed(true);
-        l.Publish(false);
-        Assert.Equal(SharedShowLock.OffFailed, l.Warning);
-        File.WriteAllText(File_, "{ not json (placeholder)");   // unreadable
-        Assert.Null(l.Activated(local: false));
-        Assert.Null(l.Warning);
     }
 
     [Theory]
-    [InlineData(true, false, SharedShowLock.OnFailed)]   // the launcher's settings have it, claude.json doesn't
-    [InlineData(true, null, SharedShowLock.OnFailed)]    // no claude.json
-    [InlineData(true, true, null)]
-    [InlineData(false, false, null)]
-    [InlineData(false, true, null)]
-    public void TheHiddenCopyReadsTheWarningFromBothFiles(bool launcher, bool? shared, string? expected)
-        => Assert.Equal(expected, SharedShowLock.WarningFor(launcher, shared));
+    [InlineData(true, false, true, false, SharedShowLock.OnFailed)]   // a write failed: the settings have it, claude.json doesn't
+    [InlineData(true, null, true, false, SharedShowLock.OnFailed)]    // no claude.json
+    [InlineData(true, false, null, false, SharedShowLock.AppsOff)]    // turned off in Stagehand: no write failed
+    [InlineData(true, false, false, false, SharedShowLock.AppsOff)]
+    [InlineData(true, null, true, true, SharedShowLock.OnDamaged)]    // claude.json damaged: said as such
+    [InlineData(true, true, true, false, null)]
+    [InlineData(false, false, true, false, null)]
+    [InlineData(false, null, null, true, null)]
+    [InlineData(false, true, null, false, null)]
+    public void TheHiddenCopyReadsTheWarningFromBothFiles(bool launcher, bool? shared, bool? waiting, bool damaged, string? expected)
+        => Assert.Equal(expected, SharedShowLock.WarningFor(launcher, shared, waiting, damaged));
+
+    // ── a background unlock carries its stamp
+
+    /// <summary>The unlock waits up to 2 s in the background; Stagehand turns show lock on again meanwhile (a new copy
+    /// that says on). The unlock is never written over it: the launcher takes the lock-on.</summary>
+    [Fact]
+    public async Task ABackgroundUnlockIsNeverWrittenOverALockTurnedOnWhileItWaited()
+    {
+        Seed(true);
+        int patient = 0;
+        var l = new SharedShowLock((on, stamp) =>
+        {
+            patient++;
+            Seed(true);   // Stagehand writes while the unlock waits for claude.json.lock
+            return ClaudeSettingsFile.SetSuiteShowLock(on, File_, onlyIfStamp: stamp);
+        }, () => ClaudeSettingsFile.SuiteShowLock(File_), () => ClaudeSettingsFile.Stamp(File_), writeOnce: (_, _) => false);
+        Assert.Equal(SharedShowLock.RetryOutcome.LockedElsewhere, await l.PublishAsync(false));
+        Assert.Equal(1, patient);
+        Assert.Null(l.Pending);
+        Assert.True(ClaudeSettingsFile.SuiteShowLock(File_));   // not written over
+    }
+
+    /// <summary>The copy written while the unlock waited already says off: in step, nothing written over it.</summary>
+    [Fact]
+    public async Task ABackgroundUnlockOverANewerCopyThatSaysOffIsInStep()
+    {
+        Seed(true);
+        byte[]? newer = null;
+        var l = new SharedShowLock((on, stamp) =>
+        {
+            Seed(false);   // turned off in Stagehand meanwhile
+            newer = File.ReadAllBytes(File_);
+            return ClaudeSettingsFile.SetSuiteShowLock(on, File_, onlyIfStamp: stamp);
+        }, () => ClaudeSettingsFile.SuiteShowLock(File_), () => ClaudeSettingsFile.Stamp(File_), writeOnce: (_, _) => false);
+        Assert.Equal(SharedShowLock.RetryOutcome.InStep, await l.PublishAsync(false));
+        Assert.Null(l.Pending);
+        Assert.Equal(newer, File.ReadAllBytes(File_));
+    }
+
+    /// <summary>A newer unlock made while the launcher's own lock-on is still landing is tied to the copy that write
+    /// leaves, not taken for a lock made elsewhere.</summary>
+    [Fact]
+    public async Task AnUnlockMadeWhileTheLaunchersOwnWriteLandsIsNotLockedElsewhere()
+    {
+        Seed(false);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        bool hold = true;
+        var l = new SharedShowLock((on, stamp) =>
+        {
+            if (hold) { hold = false; entered.Set(); release.Wait(TimeSpan.FromSeconds(10)); }
+            return ClaudeSettingsFile.SetSuiteShowLock(on, File_, onlyIfStamp: stamp);
+        }, () => ClaudeSettingsFile.SuiteShowLock(File_), () => ClaudeSettingsFile.Stamp(File_));
+        var first = l.PublishAsync(true);
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+        var second = l.PublishAsync(false);
+        Thread.Sleep(5);   // the held write's copy gets a new write time
+        release.Set();
+        Assert.Null(await first);                                         // overtaken: says nothing
+        Assert.Equal(SharedShowLock.RetryOutcome.InStep, await second);
+        Assert.False(ClaudeSettingsFile.SuiteShowLock(File_));            // the newer switch stands
+    }
+
+    /// <summary>After a failed unlock another program writes claude.json and leaves show lock off: in step, never
+    /// "locked elsewhere" (the stamp changed, but the value says off).</summary>
+    [Fact]
+    public async Task AWriteSinceAFailedUnlockThatLeavesItOffIsInStepNotLockedElsewhere()
+    {
+        Seed(true);
+        var l = Lock();
+        refuse = true;
+        Assert.False(l.Publish(false));
+        refuse = false;
+        Seed(false);   // a new copy (a permission change made after it was turned off elsewhere)
+        int before = writes;
+        Assert.Equal(SharedShowLock.RetryOutcome.InStep, await l.RetryAsync());
+        Assert.Equal(before, writes);   // nothing written
+        Assert.Null(l.Pending);
+        Assert.False(ClaudeSettingsFile.SuiteShowLock(File_));
+    }
+
+    // ── a damaged claude.json
+
+    [Fact]
+    public async Task ADamagedFileSaysWhyAndAWaitingUnlockKeepsWaitingUntilItIsReplaced()
+    {
+        Seed(true);
+        var l = Lock();
+        Damage();
+        Assert.False(l.Publish(false));
+        Assert.True(l.Damaged);
+        Assert.Equal("Launcher unlocked. Claude's settings file is damaged, so show lock can't be shared with apps.", l.Warning);
+        // Never cleared as if in step: every reader takes the damaged file as locked.
+        Assert.Null(l.Activated(local: false));
+        Assert.False(l.Pending);
+        Assert.Equal(SharedShowLock.RetryOutcome.Failed, await l.RetryAsync());
+        Assert.Equal(SharedShowLock.OffDamaged, l.Warning);
+        // Replaced (the person confirmed): a fresh file with the launcher's unlock, nothing waits.
+        var (result, kept) = await l.ReplaceDamagedAsync(false);
+        Assert.Equal(ClaudeSettingsFile.DamagedReplace.Replaced, result);
+        Assert.StartsWith("claude.json.damaged-", kept);
+        Assert.Null(l.Pending);
+        Assert.False(l.Damaged);
+        Assert.Null(l.Warning);
+        Assert.False(ClaudeSettingsFile.SuiteShowLock(File_));
+        Assert.Equal("{ damaged (placeholder)", File.ReadAllText(Path.Combine(dir, kept!)));
+    }
+
+    [Fact]
+    public void AWaitingUnlockClearsOnceADamagedFileCanBeReadAgainAndSaysOff()
+    {
+        Seed(true);
+        var l = Lock();
+        Damage();
+        Assert.False(l.Publish(false));
+        Assert.Null(l.Activated(local: false));
+        Assert.False(l.Pending);
+        Seed(false);   // put right elsewhere
+        Assert.Null(l.Activated(local: false));
+        Assert.Null(l.Pending);
+        Assert.Null(l.Warning);
+    }
+
+    [Fact]
+    public async Task ALockOnThatCantLandOnADamagedFileIsWrittenByReplacingIt()
+    {
+        Damage();
+        var l = Lock();
+        Assert.False(l.Publish(true));
+        Assert.Equal(SharedShowLock.OnDamaged, l.Warning);
+        Assert.Null(l.Activated(local: true));   // the stale file gives nothing to take
+        Assert.Equal(SharedShowLock.OnDamaged, l.Warning);
+        Assert.False(l.RetryOnce());
+        Assert.Equal(ClaudeSettingsFile.DamagedReplace.Replaced, (await l.ReplaceDamagedAsync(true)).Result);
+        Assert.Null(l.Warning);
+        Assert.True(ClaudeSettingsFile.SuiteShowLock(File_));
+        var (state, d, _) = ClaudeSettingsFile.Load(File_);
+        Assert.Equal(ClaudeSettingsFile.State.Document, state);
+        Assert.False(d!["enabled"]!.GetValue<bool>());   // Claude stays off
+    }
+
+    [Fact]
+    public async Task ReplacingAFileThatCanBeReadAgainReplacesNothingAndKeepsTheWait()
+    {
+        Damage();
+        var l = Lock();
+        Assert.False(l.Publish(true));
+        Assert.True(l.Damaged);
+        Seed(false);   // put right elsewhere before the person confirmed
+        Assert.Equal(ClaudeSettingsFile.DamagedReplace.NotDamaged, (await l.ReplaceDamagedAsync(true)).Result);
+        Assert.True(l.Pending);                // a Retry writes it as usual
+        Assert.False(l.Damaged);
+        Assert.Equal(SharedShowLock.OnFailed, l.Warning);
+        Assert.Equal(SharedShowLock.RetryOutcome.InStep, await l.RetryAsync());
+        Assert.True(ClaudeSettingsFile.SuiteShowLock(File_));
+        Assert.Contains("dmxtools", ClaudeSettingsFile.AppShowLocks(File_));   // the rest of the file is kept
+    }
 
     // ── an app's own switch
 
@@ -409,12 +581,20 @@ public sealed class SharedShowLockTests : IDisposable
     {
         Seed(false);
         var held = SettingsFileLock.Acquire(File_, TimeSpan.Zero, _ => { })!;
-        var w = new AppShowLockWrites((id, on) => ClaudeSettingsFile.SetAppShowLock(id, on, File_, TimeSpan.FromMilliseconds(200)));
-        var sw = Stopwatch.StartNew();
+        // The first write waits until SetAsync has returned: had SetAsync written on the caller's thread it would wait
+        // out the 10 s and record that it ran first.
+        using var returned = new ManualResetEventSlim();
+        bool? setReturnedFirst = null;
+        var w = new AppShowLockWrites((id, on) =>
+        {
+            setReturnedFirst ??= returned.Wait(TimeSpan.FromSeconds(10));
+            return ClaudeSettingsFile.SetAppShowLock(id, on, File_, TimeSpan.FromMilliseconds(200));
+        });
         var set = w.SetAsync("placeholder-new", true);
-        Assert.True(sw.ElapsedMilliseconds < 50, $"{sw.ElapsedMilliseconds} ms");   // off the caller's thread
+        returned.Set();
         Assert.Equal(new[] { "dmxtools", "placeholder-new" }.ToHashSet(), w.Effective(new[] { "dmxtools" }));   // as asked meanwhile
         Assert.False(await set);
+        Assert.True(setReturnedFirst);   // written off the caller's thread
         Assert.Equal(new Dictionary<string, bool> { ["placeholder-new"] = true }, w.Failed);
         Assert.Contains("placeholder-new", w.Effective(ClaudeSettingsFile.AppShowLocks(File_)));   // a failed lock-on counts as on
         Assert.Equal("Couldn't turn on show lock for Placeholder App.", w.Warning(id => id == "placeholder-new" ? "Placeholder App" : id));
@@ -429,6 +609,8 @@ public sealed class SharedShowLockTests : IDisposable
         Assert.Equal(new[] { "placeholder-new" }, ClaudeSettingsFile.AppShowLocks(File_));
     }
 
+    /// <summary>A switch still queued behind another app's write is overtaken by a newer switch of the same app before
+    /// it starts: it never writes at all (only the newer one does), and says nothing.</summary>
     [Fact]
     public async Task ANewerAppSwitchOvertakesAnOlderOne()
     {
@@ -436,17 +618,24 @@ public sealed class SharedShowLockTests : IDisposable
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
         bool hold = true;
+        var written = new List<(string Id, bool On)>();
         var w = new AppShowLockWrites((id, on) =>
         {
             if (hold) { hold = false; entered.Set(); release.Wait(TimeSpan.FromSeconds(10)); }
+            lock (written) written.Add((id, on));
             return ClaudeSettingsFile.SetAppShowLock(id, on, File_);
         });
-        var first = w.SetAsync("placeholder-app", true);
+        var other = w.SetAsync("placeholder-other", true);   // holds the write gate…
         Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
-        var second = w.SetAsync("placeholder-app", false);
+        var first = w.SetAsync("placeholder-app", true);     // …so this one queues behind it…
+        var second = w.SetAsync("placeholder-app", false);   // …and is overtaken before it starts
         release.Set();
-        Assert.Null(await first);              // overtaken: says nothing
+        Assert.True(await other);
+        Assert.Null(await first);              // overtaken: says nothing…
         Assert.True(await second);
+        lock (written) Assert.DoesNotContain(("placeholder-app", true), written);   // …and never wrote
+        lock (written) Assert.Equal(new[] { ("placeholder-other", true), ("placeholder-app", false) }, written.ToArray());
+        Assert.Contains("placeholder-other", ClaudeSettingsFile.AppShowLocks(File_));
         Assert.DoesNotContain("placeholder-app", ClaudeSettingsFile.AppShowLocks(File_));
     }
 

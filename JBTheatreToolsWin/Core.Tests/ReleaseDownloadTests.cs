@@ -56,13 +56,13 @@ public sealed class ReleaseDownloadTests : IDisposable
     }
 
     private Task<ReleaseDownload.Result> Run(Dictionary<string, byte[]> files, long? size = null, string? publicKey = "",
-                                            Action<string, string>? move = null) =>
+                                            Action<string, string>? move = null, Action<string>? warn = null) =>
         ReleaseDownload.RunAsync(dir, Asset, size ?? payload.Length, "Demo", "v1.2.0", (name, dest) =>
         {
             if (!files.TryGetValue(name, out var data)) throw new HttpRequestException($"no {name}");
             File.WriteAllBytes(dest, data);
             return Task.CompletedTask;
-        }, publicKey == "" ? PublicKey : publicKey, move);
+        }, publicKey == "" ? PublicKey : publicKey, move, warn);
 
     /// <summary>File.Move (Directory.Move for a folder), except that the moves numbered in <paramref name="fail"/> (1-based,
     /// counting every move) are refused.</summary>
@@ -204,12 +204,30 @@ public sealed class ReleaseDownloadTests : IDisposable
         Directory.CreateDirectory(Path.Combine(stage, ".previous"));
         foreach (var name in setAside) File.WriteAllText(Path.Combine(stage, ".previous", name), "earlier " + name);
         foreach (var name in unplaced) File.WriteAllText(Path.Combine(stage, name), "new " + name);
-        if (journal) File.WriteAllLines(Path.Combine(stage, ".placing"), new[] { Asset, "SHA256SUMS", "SHA256SUMS.minisig" });
+        if (journal) File.WriteAllText(Path.Combine(stage, ".placing"), Journal(Asset, "SHA256SUMS", "SHA256SUMS.minisig"));
         if (marker) File.WriteAllText(Path.Combine(stage, ".in-use"), "");   // left behind, held by nobody
         return stage;
     }
 
     private string Read(string name) => File.ReadAllText(Path.Combine(dir, name));
+
+    /// <summary>A journal as a run writes it, for files whose content is "new &lt;name&gt;" (as LeftoverStage makes them).</summary>
+    private static string Journal(params string[] names) =>
+        string.Concat(names.Select(n => $"{Hex(Encoding.UTF8.GetBytes("new " + n))}  {n}\n"));
+
+    /// <summary>Every file under the folder (staging folders too) with its content: what "nothing changed" compares.</summary>
+    private SortedDictionary<string, string> Snapshot()
+    {
+        var all = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (var f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+            all[Path.GetRelativePath(dir, f)] = Convert.ToHexString(File.ReadAllBytes(f));
+        foreach (var d in Directory.GetDirectories(dir, "*", SearchOption.AllDirectories))
+            all[Path.GetRelativePath(dir, d) + "/"] = "";
+        return all;
+    }
+
+    /// <summary>A fetch that must never be called: the run was to stop before it downloaded anything.</summary>
+    private static Task NoFetch(string name, string dest) => throw new InvalidOperationException($"{name} was fetched");
 
     [Fact]
     public void AKilledRunsEarlierCopyGoesBackWhenItsNewFilesWereNotAllPlaced()
@@ -322,11 +340,13 @@ public sealed class ReleaseDownloadTests : IDisposable
         File.WriteAllText(Path.Combine(dir, Asset), "new " + Asset);
         ReleaseDownload.HoldStage(stage).Dispose();                  // killed
         var r = await Run(Release());
-        Assert.Empty(Directory.GetDirectories(dir, ".download-*"));
-        // However long later, another run finds nothing to undo, and the folder still checks out as one release.
-        foreach (var d in Directory.GetDirectories(dir, ".download-*")) Directory.SetCreationTimeUtc(d, DateTime.UtcNow.AddHours(-1));
-        ReleaseDownload.Recover(dir);
+        // The killed run's staging folder (and with it its journal, which could otherwise undo this run) is gone, and the
+        // retry left nothing of its own: the folder holds exactly the three files.
+        Assert.False(Directory.Exists(stage));
         Assert.Equal(new[] { "Demo-Windows-x64.exe", "SHA256SUMS", "SHA256SUMS.minisig" }, FolderNames());
+        // Later passes find nothing to undo, and the folder still checks out as one release.
+        Assert.Empty(ReleaseDownload.Recover(dir));
+        Assert.Empty(ReleaseDownload.Tidy(dir).Kept);
         Assert.Equal(payload, File.ReadAllBytes(r.Path));
         InstallManager.VerifyLocalFile(r.Path, Asset, r.Sums, "Demo", "v1.2.0", PublicKey);
     }
@@ -455,4 +475,257 @@ public sealed class ReleaseDownloadTests : IDisposable
     [InlineData("Stagehand-macOS.zip")]
     [InlineData("PDFTools-Full-Windows-arm64.exe")]
     public void PlainAssetNamesPass(string good) => Assert.True(ReleaseDownload.IsPlainAssetName(good));
+
+    // ---- An earlier run that can't be tidied up: nothing is placed (its journal could later undo this run) ----
+
+    private static readonly string[] Three = { "Demo-Windows-x64.exe", "SHA256SUMS", "SHA256SUMS.minisig" };
+
+    private Task<ReleaseDownload.Result> RunNoFetch(TimeSpan? folderLockWait = null) =>
+        ReleaseDownload.RunAsync(dir, Asset, payload.Length, "Demo", "v1.2.0", NoFetch, PublicKey, folderLockWait: folderLockWait);
+
+    /// <summary>The case that made a newer run undoable: a killed run's journal is still there (here because its placed
+    /// asset has been replaced since, so it isn't the file that run placed). The next run refuses, names the folder, and
+    /// changes nothing; a later tidy-up never takes the newer file for the killed run's.</summary>
+    [Fact]
+    public async Task AnEarlierRunThatCantBeTidiedUpStopsTheNextRunAndChangesNothing()
+    {
+        Directory.CreateDirectory(dir);
+        var stage = LeftoverStage(Three, new[] { "SHA256SUMS", "SHA256SUMS.minisig" });   // killed after placing the asset
+        File.WriteAllText(Path.Combine(dir, Asset), "placeholder, a newer copy");
+        var before = Snapshot();
+        var error = await Assert.ThrowsAsync<ReleaseDownload.EarlierRunNotTidiedException>(() => RunNoFetch());
+        Assert.StartsWith($"An earlier interrupted download in {Path.GetFullPath(dir)} couldn't be tidied up: ", error.Message);
+        Assert.Contains(stage, error.Message);
+        Assert.Equal(before, Snapshot());
+        Assert.Equal(Cli.ExitCode.Failed, Cli.CodeFor(error, downloading: true));   // non-zero, and not "worth a retry" (5)
+        Assert.Empty(ReleaseDownload.Recover(dir));
+        Assert.Equal(before, Snapshot());
+        var kept = Assert.Single(ReleaseDownload.Tidy(dir).Kept);
+        Assert.True(kept.Blocks);
+    }
+
+    /// <summary>A staging folder still held by a run that was placing files (its marker is locked): its journal stands for
+    /// files that may not be in place yet, so nothing is placed beside it. Once that run is gone, the next run tidies up
+    /// and goes ahead.</summary>
+    [Fact]
+    public async Task ALeftoverStillInUseThatWasPlacingBlocksTheRun()
+    {
+        Directory.CreateDirectory(dir);
+        var stage = LeftoverStage(Three, new[] { "SHA256SUMS", "SHA256SUMS.minisig" }, marker: false);
+        File.WriteAllText(Path.Combine(dir, Asset), "new " + Asset);
+        using (ReleaseDownload.HoldStage(stage))
+        {
+            var error = await Assert.ThrowsAsync<ReleaseDownload.EarlierRunNotTidiedException>(() => RunNoFetch());
+            Assert.Contains($"{stage} is still in use", error.Message);
+            Assert.Equal("new " + Asset, Read(Asset));
+            Assert.True(File.Exists(Path.Combine(stage, ".placing")));
+        }
+        var r = await Run(Release());
+        Assert.Equal(Three, FolderNames());
+        Assert.Equal(payload, File.ReadAllBytes(r.Path));
+    }
+
+    /// <summary>A journal that doesn't list exactly the asset and the two SHA256SUMS files, each with its SHA-256 (a
+    /// power cut can leave it empty or zero-filled; it can be cut short, or carry other names): nothing it names is
+    /// touched, the staging folder and its .previous stay as they are, and the next run refuses and says where.</summary>
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("zero-filled")]
+    [InlineData("cut short")]
+    [InlineData("first line only")]
+    [InlineData("names only")]
+    [InlineData("another name")]
+    [InlineData("a fourth line")]
+    [InlineData("a path")]
+    [InlineData("windows line ends")]
+    [InlineData("out of order")]
+    public async Task AJournalThatIsntExactlyTheThreeFilesLeavesEverythingAsItIs(string kind)
+    {
+        Directory.CreateDirectory(dir);
+        var stage = LeftoverStage(Three, new[] { "SHA256SUMS", "SHA256SUMS.minisig" });   // killed after placing the asset
+        File.WriteAllText(Path.Combine(dir, Asset), "new " + Asset);
+        var good = Journal(Asset, "SHA256SUMS", "SHA256SUMS.minisig");
+        byte[] journal = kind switch
+        {
+            "empty" => Array.Empty<byte>(),
+            "zero-filled" => new byte[good.Length],
+            "cut short" => Encoding.UTF8.GetBytes(good[..^7]),
+            "first line only" => Encoding.UTF8.GetBytes(good.Split('\n')[0] + "\n"),
+            "names only" => Encoding.UTF8.GetBytes($"{Asset}\nSHA256SUMS\nSHA256SUMS.minisig\n"),
+            "another name" => Encoding.UTF8.GetBytes(good.Replace("  SHA256SUMS\n", "  placeholder-notes.txt\n")),
+            "a fourth line" => Encoding.UTF8.GetBytes(good + Journal("placeholder-notes.txt")),
+            "a path" => Encoding.UTF8.GetBytes(good.Replace($"  {Asset}\n", $"  sub/{Asset}\n")),
+            "windows line ends" => Encoding.UTF8.GetBytes(good.Replace("\n", "\r\n")),
+            "out of order" => Encoding.UTF8.GetBytes(Journal("SHA256SUMS", Asset, "SHA256SUMS.minisig")),
+            _ => throw new ArgumentException(kind),
+        };
+        File.WriteAllBytes(Path.Combine(stage, ".placing"), journal);
+        var before = Snapshot();
+        Assert.Empty(ReleaseDownload.Recover(dir));
+        Assert.Equal(before, Snapshot());
+        var kept = Assert.Single(ReleaseDownload.Tidy(dir).Kept);
+        Assert.True(kept.Blocks);
+        Assert.Contains(Path.Combine(stage, ".placing"), kept.Why);
+        var error = await Assert.ThrowsAsync<ReleaseDownload.EarlierRunNotTidiedException>(() => RunNoFetch());
+        Assert.Contains(stage, error.Message);
+        Assert.Equal(before, Snapshot());
+    }
+
+    /// <summary>The journal as a run really writes it is read back after a kill: the run is stopped after it has set the
+    /// earlier copy aside and placed the new asset, and the folder is frozen as the kill left it. The next pass puts the
+    /// earlier copy back. No half-written journal is left beside it (it is written in full, then renamed).</summary>
+    [Fact]
+    public async Task TheJournalARunWritesIsReadBackAfterAKill()
+    {
+        SeedEarlierBundle();
+        var frozen = dir + "-frozen";
+        try
+        {
+            int n = 0;
+            await Assert.ThrowsAnyAsync<IOException>(() => Run(Release(), move: (from, to) =>
+            {
+                // Moves 1-3 set the earlier copy aside, 4 placed the new asset: freeze here, as a kill would leave it.
+                if (++n == 5)
+                {
+                    CopyTree(dir, frozen);
+                    throw new IOException("synthetic kill");
+                }
+                if (Directory.Exists(from)) Directory.Move(from, to); else File.Move(from, to);
+            }));
+            Directory.Delete(dir, recursive: true);
+            Directory.Move(frozen, dir);
+            var stage = Directory.GetDirectories(dir, ".download-*").Single();
+            File.WriteAllText(Path.Combine(stage, ".in-use"), "");                    // left behind, held by nobody
+            Assert.Equal(payload, File.ReadAllBytes(Path.Combine(dir, Asset)));        // the new asset was placed
+            Assert.False(File.Exists(Path.Combine(stage, ".placing.tmp")));
+            var lines = File.ReadAllText(Path.Combine(stage, ".placing")).Split('\n');
+            Assert.Equal(new[] { $"{Hex(payload)}  {Asset}", "SHA256SUMS", "SHA256SUMS.minisig", "" },
+                         lines.Select((l, i) => i == 0 ? l : l.Length > 66 ? l[66..] : l));
+            Assert.Equal(new[] { stage }, ReleaseDownload.Recover(dir));
+            AssertEarlierBundleIntact();
+        }
+        finally { try { Directory.Delete(frozen, true); } catch { } }
+    }
+
+    /// <summary>Copies a folder as it stands, all but the files a run holds locked (the marker and the folder lock).</summary>
+    private static void CopyTree(string from, string to)
+    {
+        Directory.CreateDirectory(to);
+        foreach (var d in Directory.GetDirectories(from, "*", SearchOption.AllDirectories))
+            Directory.CreateDirectory(Path.Combine(to, Path.GetRelativePath(from, d)));
+        foreach (var f in Directory.GetFiles(from, "*", SearchOption.AllDirectories))
+            if (Path.GetFileName(f) is not (".in-use" or ".download.lock"))
+                File.Copy(f, Path.Combine(to, Path.GetRelativePath(from, f)));
+    }
+
+    /// <summary>Killed while the journal was being written: only its temporary file is there, so nothing had been set
+    /// aside or placed yet. The staging folder goes and the folder is as it was.</summary>
+    [Fact]
+    public void AJournalNeverRenamedIntoPlaceMeansNothingWasPlaced()
+    {
+        SeedEarlierBundle();
+        var stage = LeftoverStage(Array.Empty<string>(), Three, journal: false);
+        File.WriteAllBytes(Path.Combine(stage, ".placing.tmp"), new byte[40]);
+        Assert.Equal(new[] { stage }, ReleaseDownload.Recover(dir));
+        AssertEarlierBundleIntact();
+    }
+
+    /// <summary>A crafted journal can't remove another file in the folder: a name other than the asset's where a
+    /// SHA256SUMS file belongs makes it untrusted (even with that file's own SHA-256), and a file is removed only when it
+    /// is still byte for byte what the journal says was placed.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ACraftedJournalCantRemoveAnotherFile(bool inTheSumsPlace)
+    {
+        Directory.CreateDirectory(dir);
+        const string notes = "placeholder, someone's notes";
+        File.WriteAllText(Path.Combine(dir, "notes.txt"), notes);
+        var stage = LeftoverStage(Array.Empty<string>(), new[] { "SHA256SUMS", "SHA256SUMS.minisig", Asset }, journal: false);
+        var notesLine = $"{Hex(Encoding.UTF8.GetBytes(inTheSumsPlace ? notes : "placeholder, other bytes"))}  notes.txt\n";
+        File.WriteAllText(Path.Combine(stage, ".placing"), inTheSumsPlace
+            ? Journal(Asset) + notesLine + Journal("SHA256SUMS.minisig")
+            : notesLine + Journal("SHA256SUMS", "SHA256SUMS.minisig"));
+        var before = Snapshot();
+        Assert.Empty(ReleaseDownload.Recover(dir));
+        Assert.Equal(before, Snapshot());
+        Assert.Equal(notes, Read("notes.txt"));
+        await Assert.ThrowsAsync<ReleaseDownload.EarlierRunNotTidiedException>(() => RunNoFetch());
+        Assert.Equal(before, Snapshot());
+    }
+
+    /// <summary>An earlier copy that can't go back (a file of its name is in the folder now) doesn't stop a run, but the
+    /// person hears where it is: one warning naming the folder it waits in.</summary>
+    [Fact]
+    public async Task AnEarlierCopyThatCantGoBackIsReportedAndTheRunGoesOn()
+    {
+        Directory.CreateDirectory(dir);
+        var stage = LeftoverStage(new[] { "SHA256SUMS" }, Array.Empty<string>(), journal: false);
+        File.WriteAllText(Path.Combine(dir, "SHA256SUMS"), "placeholder, something else");
+        var warnings = new List<string>();
+        var r = await Run(Release(), warn: warnings.Add);
+        var warning = Assert.Single(warnings);
+        Assert.Contains(Path.Combine(stage, ".previous"), warning);
+        Assert.Contains("SHA256SUMS", warning);
+        Assert.Equal("earlier SHA256SUMS", File.ReadAllText(Path.Combine(stage, ".previous", "SHA256SUMS")));
+        Assert.Equal(payload, File.ReadAllBytes(r.Path));
+        InstallManager.VerifyLocalFile(r.Path, Asset, r.Sums, "Demo", "v1.2.0", PublicKey);
+    }
+
+    /// <summary>Two runs into one folder never overlap: the second waits for the folder's lock, refuses after a short wait
+    /// ("another download … is running", exit 8, retry later), and one that waits long enough goes once the first is
+    /// done.</summary>
+    [Fact]
+    public async Task TwoRunsIntoOneFolderNeverOverlap()
+    {
+        var files = Release();
+        var gate = new TaskCompletionSource();
+        var first = ReleaseDownload.RunAsync(dir, Asset, payload.Length, "Demo", "v1.2.0", async (name, dest) =>
+        {
+            await gate.Task;
+            File.WriteAllBytes(dest, files[name]);
+        }, PublicKey);
+        Assert.False(first.IsCompleted);
+        var busy = await Assert.ThrowsAsync<ReleaseDownload.FolderBusyException>(() => RunNoFetch(TimeSpan.FromMilliseconds(300)));
+        Assert.Equal($"Another download into {Path.GetFullPath(dir)} is running. Try again when it has finished.", busy.Message);
+        Assert.Equal(Cli.ExitCode.Busy, Cli.CodeFor(busy, downloading: true));
+        bool secondFetched = false;
+        var second = ReleaseDownload.RunAsync(dir, Asset, payload.Length, "Demo", "v1.2.0", (name, dest) =>
+        {
+            Assert.True(first.IsCompleted, "the second run started while the first was still going");
+            secondFetched = true;
+            File.WriteAllBytes(dest, files[name]);
+            return Task.CompletedTask;
+        }, PublicKey, folderLockWait: TimeSpan.FromSeconds(30));
+        await Task.Delay(300);
+        Assert.False(second.IsCompleted);
+        gate.SetResult();
+        await first;
+        var r = await second;
+        Assert.True(secondFetched);
+        Assert.Equal(Three, FolderNames());
+        Assert.Equal(payload, File.ReadAllBytes(r.Path));
+    }
+
+    /// <summary>When the in-progress marker can't be made, the run doesn't start: nothing is fetched, its staging folder
+    /// goes, and the folder is as it was.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WhenTheMarkerCantBeMadeNothingIsDownloaded(bool denied)
+    {
+        SeedEarlierBundle();
+        string? tried = null;
+        var error = await Assert.ThrowsAsync<IOException>(() => ReleaseDownload.RunAsync(dir, Asset, payload.Length, "Demo", "v1.2.0",
+            NoFetch, PublicKey, holdStage: stage =>
+            {
+                tried = stage;
+                Assert.True(Directory.Exists(stage));
+                throw denied ? new UnauthorizedAccessException("placeholder refusal") : new IOException("placeholder refusal");
+            }));
+        Assert.Equal($"Couldn't mark the download as in progress in {Path.GetFullPath(dir)} (placeholder refusal), so nothing was downloaded.", error.Message);
+        Assert.NotNull(tried);
+        Assert.False(Directory.Exists(tried));
+        AssertEarlierBundleIntact();
+    }
 }

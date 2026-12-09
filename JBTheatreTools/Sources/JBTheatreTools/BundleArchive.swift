@@ -141,6 +141,79 @@ final class FileArchiveSource: BundleArchiveSource {
     }
 }
 
+/// The names a backup may hold, by one rule set that the Windows launcher's `BundleName` keeps to the letter (the shared
+/// cases are Tests/…/Fixtures/archive-name-cases.json, run by both test suites). Backups move between machines, so a
+/// name either computer couldn't hold is refused on both.
+/// - A name is read as UTF-8 only when the archive says so (the UTF-8 flag); without the flag only plain ASCII is
+///   accepted. Bytes that aren't valid UTF-8 refuse the name — never read as Latin-1 or patched with U+FFFD.
+/// - Names are put in NFC before they are compared or checked.
+/// - Refused anywhere in a name: control characters (Unicode Cc: U+0000-U+001F, U+007F-U+009F) and / \ : * ? " < > |;
+///   at its end: a dot or a space; as its stem (before the first dot, trailing spaces dropped, any case): a Windows
+///   device name (CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM0-9, LPT0-9, the superscript ¹ ² ³ too).
+/// - Lengths count UTF-16 units, as Windows does.
+enum BundleName {
+    static let unreadable = SuiteBackup.Failure.notABackup("This backup holds a file whose name can't be read, so it wasn't opened.")
+
+    /// The name `raw` stands for, in NFC; nil when it can't be read by the rule above.
+    static func decode(_ raw: Data, utf8Flag: Bool) -> String? {
+        if !utf8Flag { return raw.allSatisfy({ $0 < 0x80 }) ? String(decoding: raw, as: UTF8.self) : nil }
+        var scalars = String.UnicodeScalarView()
+        var it = raw.makeIterator()
+        var codec = UTF8()
+        loop: while true {
+            switch codec.decode(&it) {
+            case .scalarValue(let s): scalars.append(s)
+            case .emptyInput: break loop
+            case .error: return nil
+            }
+        }
+        return String(scalars).precomposedStringWithCanonicalMapping
+    }
+
+    /// One letter in upper case the way Windows compares file names (.NET's invariant upper case): simple case
+    /// mapping, one letter for one letter, except that the dotless ı (U+0131) stays as it is (the long ſ is an S).
+    static func upper(_ s: Unicode.Scalar) -> Unicode.Scalar {
+        if s.isASCII { return ("a"..."z").contains(s) ? Unicode.Scalar(s.value - 0x20)! : s }
+        if s == "\u{131}" { return s }
+        let up = s.properties.uppercaseMapping.unicodeScalars
+        if up.count == 1, let u = up.first { return u }
+        let title = s.properties.titlecaseMapping.unicodeScalars
+        if title.count == 1, let t = title.first { return t }
+        return s
+    }
+
+    static func upper(_ name: String) -> String {
+        var out = String.UnicodeScalarView()
+        for s in name.unicodeScalars { out.append(upper(s)) }
+        return String(out)
+    }
+
+    /// Two names that would be the same file on either computer (Unicode form and case folded).
+    static func key(_ name: String) -> String { upper(name.precomposedStringWithCanonicalMapping) }
+
+    private static let forbidden = Set("/\\:*?\"<>|".unicodeScalars)
+
+    /// Holds none of the characters, endings or device names above (the name's other rules — its ending and length —
+    /// are the caller's).
+    static func usable(_ name: String) -> Bool {
+        guard let last = name.unicodeScalars.last, last != ".", last != " " else { return false }
+        for s in name.unicodeScalars where s.properties.generalCategory == .control || forbidden.contains(s) { return false }
+        return !isDeviceName(name)
+    }
+
+    /// The part before the first dot is a Windows device name, in any case and with any trailing spaces.
+    static func isDeviceName(_ name: String) -> Bool {
+        var stem = Array(name.unicodeScalars.prefix { $0 != "." })
+        while stem.last == " " { stem.removeLast() }
+        let s = stem.map { upper($0) }.map(\.value)   // compared scalar by scalar, as Windows compares ordinally
+        func word(_ w: String) -> [UInt32] { w.unicodeScalars.map(\.value) }
+        if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(where: { word($0) == s }) { return true }
+        guard s.count == 4, Array(s[0..<3]) == word("COM") || Array(s[0..<3]) == word("LPT") else { return false }
+        let d = s[3]
+        return (0x30...0x39).contains(d) || d == 0xB9 || d == 0xB2 || d == 0xB3
+    }
+}
+
 /// A minimal reader for the zips backups are made as (stored or deflated, no zip64, no encryption), from the central
 /// directory. Nothing is unpacked until `reader(for:)` is asked for one entry.
 struct BundleZip {
@@ -206,8 +279,7 @@ struct BundleZip {
             guard p + 46 + n + extra + note <= dir.count else { throw BundleBudget.damaged }
             let flags = Self.u16(dir, p + 8)
             let raw = dir.subdata(in: dir.startIndex + p + 46 ..< dir.startIndex + p + 46 + n)
-            let name = flags & 0x0800 != 0 || raw.allSatisfy({ $0 < 0x80 })
-                ? String(decoding: raw, as: UTF8.self) : String(data: raw, encoding: .isoLatin1) ?? ""
+            guard let name = BundleName.decode(raw, utf8Flag: flags & 0x0800 != 0) else { throw BundleName.unreadable }
             let csize = Self.u32(dir, p + 20), usize = Self.u32(dir, p + 24), local = Self.u32(dir, p + 42)
             guard csize != 0xFFFFFFFF, usize != 0xFFFFFFFF, local != 0xFFFFFFFF else {
                 throw SuiteBackup.Failure.notABackup("That file isn't a JB Theatre Tools backup.")

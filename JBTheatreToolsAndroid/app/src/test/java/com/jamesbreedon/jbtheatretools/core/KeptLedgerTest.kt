@@ -256,4 +256,56 @@ class KeptLedgerTest {
         assertEquals(listOf(removedAfterAll), r.nowRemoved)
         assertEquals(listOf("e"), r.running)
     }
+
+    // ── a new downgrade while an answer is still due ──────────────────────────
+
+    @Test fun aNewDowngradeIsRefusedWhileAnEarlierRemovalAwaitsItsAnswer() = runBlocking {
+        val dir = tmp.newFolder("staged")
+        val l = ledger(KeptBuildStore(dir))
+        assertTrue(l.beforeRemoval(plan, "PICKED", build(dir)))
+        var ran = 0
+        val outcome = l.unlessAwaiting("dmx", "DMX Tools") { ran++; SafeReinstall.Outcome.Installed("v1.1.0") }
+        assertEquals("the new attempt never starts", 0, ran)
+        val kept = outcome as SafeReinstall.Outcome.Kept
+        assertEquals(SafeReinstall.Why.AWAITING, kept.why)
+        assertTrue(kept.reason, kept.reason.contains("If its remove dialog is still open, answer it there first"))
+        assertTrue(kept.reason, kept.reason.contains("the kept v1.2.0 in DMX Tools's details"))
+        // Another app isn't held up.
+        assertEquals(SafeReinstall.Outcome.Installed("v1.1.0"), l.unlessAwaiting("other", "Other") { ran++; SafeReinstall.Outcome.Installed("v1.1.0") })
+        assertEquals(1, ran)
+    }
+
+    @Test fun aNewDowngradeGoesAheadOnceTheWaitIsOverOrTheRecordIsARetry() = runBlocking {
+        val dir = tmp.newFolder("staged")
+        val l = ledger(KeptBuildStore(dir))
+        val staged = build(dir)
+        assertTrue(l.beforeRemoval(plan, "PICKED", staged))
+        now += KeptBuild.AWAITING_EXPIRES_MS
+        var ran = 0
+        l.unlessAwaiting("dmx", "DMX Tools") { ran++; SafeReinstall.Outcome.Installed("v1.1.0") }
+        assertEquals("an expired wait refuses nothing", 1, ran)
+        l.keep(plan, "PICKED", staged, "the install hadn't finished", awaitingRemoval = false)
+        l.unlessAwaiting("dmx", "DMX Tools") { ran++; SafeReinstall.Outcome.Installed("v1.1.0") }
+        assertEquals(2, ran)
+    }
+
+    @Test fun theRefusalNeverSendsAnyoneToDeleteWithTheDialogOpen() {
+        val line = KeptLedger.awaitingLine("DMX Tools", "v1.2.0")
+        assertTrue(line, line.indexOf("If its remove dialog is still open") < line.indexOf("delete it"))
+        assertEquals(
+            "If Android's remove dialog for DMX Tools is still open, cancel it first: otherwise the app is removed with nothing kept.",
+            KeptLedger.deleteWarning("DMX Tools"),
+        )
+    }
+
+    @Test fun theRowSaysAKeptBuildIsWaitingOnlyWhenNothingIsOnItsWay() {
+        val dir = tmp.newFolder("staged")
+        val record = KeptBuild.of(plan, build(dir), "PICKED", KeptLedger.AWAITING_REASON, awaitingRemoval = true, now = now)
+        val line = "A kept v1.2.0 is waiting: open details"
+        assertEquals(line, KeptLedger.waitingHint(record, installed = true, listening = false, now = now))
+        assertNull("an answer may still come in this process", KeptLedger.waitingHint(record, installed = true, listening = true, now = now))
+        assertNull("the app is gone: the retry is offered instead", KeptLedger.waitingHint(record, installed = false, listening = false, now = now))
+        assertNull("expired", KeptLedger.waitingHint(record, installed = true, listening = false, now = now + KeptBuild.AWAITING_EXPIRES_MS))
+        assertNull("a retry isn't waiting on Android", KeptLedger.waitingHint(record.copy(awaitingRemoval = false), installed = true, listening = false, now = now))
+    }
 }

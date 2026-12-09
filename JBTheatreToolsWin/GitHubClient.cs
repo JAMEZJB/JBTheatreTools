@@ -24,11 +24,6 @@ public sealed class ReleaseInfo
     [JsonIgnore] public DateTimeOffset? Published => RelativeAge.ParseIso(PublishedAt);
 }
 
-/// <summary><see cref="GitHubErrorKind.Busy"/>: the download server (or GitHub) is protecting its rate limit (see
-/// <see cref="ServerBusy"/>); the message is the friendly line. A row's error, never the passphrase notice, and never
-/// retried at once.</summary>
-public enum GitHubErrorKind { NoRelease, NotAccessible, Unauthorized, Http, AssetNotFound, Bad, Busy }
-
 /// <summary>Builds clients for the active auth mode ("token" = GitHub PAT, "server" = the download server, with the
 /// suite passphrase when one is saved). Without a passphrase the download server serves full releases only; the
 /// passphrase adds development builds. Windows Credential Manager reads are silent, so unlike macOS there is no prompt
@@ -85,12 +80,6 @@ public static class AuthClient
         }
         return new GitHubClient(TokenStore.Load());
     }
-}
-
-public sealed class GitHubException : Exception
-{
-    public GitHubErrorKind Kind { get; }
-    public GitHubException(GitHubErrorKind kind, string message) : base(message) { Kind = kind; }
 }
 
 /// <summary>

@@ -32,7 +32,11 @@ internal static class TriggerHostMain
                 var s = AppSettings.Load();
                 s.ShowLock = true;
                 s.Save();
-                if (!ClaudeSettingsFile.SetSuiteShowLock(true)) L("show lock on for the launcher only: claude.json couldn't be written");
+                // Recorded either way, so the warning below tells a failed write from a choice made in Stagehand.
+                bool written = ClaudeSettingsFile.SetSuiteShowLock(true);
+                s.SharedShowLockWaiting = written ? null : true;
+                s.Save();
+                if (!written) L("show lock on for the launcher only: claude.json couldn't be written");
             },
             tickedApps: () => AppSettings.Load().WebTriggerApps,
             installedVersion: k => InstallManager.Shared.InstalledVersion(k),
@@ -46,8 +50,14 @@ internal static class TriggerHostMain
             version: Version(),
             log: L,
             // From the two files as they are now, whoever wrote them: the launcher's settings have show lock on but
-            // claude.json doesn't (this copy's write failed, or the window's did earlier).
-            showLockWarning: () => SharedShowLock.WarningFor(AppSettings.Load().ShowLock, ClaudeSettingsFile.SuiteShowLock()),
+            // claude.json doesn't. "Couldn't turn on" only when a write failed (this copy's, or the window's earlier);
+            // otherwise it was turned off in Stagehand, and the warning says just that.
+            showLockWarning: () =>
+            {
+                var s = AppSettings.Load();
+                return SharedShowLock.WarningFor(s.ShowLock, ClaudeSettingsFile.SuiteShowLock(), s.SharedShowLockWaiting,
+                                                 ClaudeSettingsFile.IsDamaged());
+            },
             appsShowLock: () => ClaudeSettingsFile.SuiteShowLock() == true);
         // The token is read again on every pass (a change made in the window applies at once).
         string Token() { var t = HeadlessTrigger.Word(TokenStore.LoadTriggerToken); Log.RegisterSecret(t); return t; }

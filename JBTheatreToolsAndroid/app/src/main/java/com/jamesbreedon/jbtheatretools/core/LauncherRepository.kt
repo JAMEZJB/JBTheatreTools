@@ -12,7 +12,6 @@ import com.jamesbreedon.jbtheatretools.net.GitHubException
 import com.jamesbreedon.jbtheatretools.net.RelayPolicy
 import com.jamesbreedon.jbtheatretools.net.ReleaseInfo
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -99,8 +98,8 @@ enum class InstallResult {
 }
 
 /**
- * The apps being installed right now, plus the ones an Update all / import still has queued — process-wide, so the
- * background check (its own repository instance) never announces an update that's already being installed.
+ * The apps being installed right now, plus the ones an Update all / import still has queued — process-wide, so a
+ * background check never announces an update that's already being installed (whichever screen or job started it).
  */
 object ActiveInstalls {
     /** One install per app at a time (see [LauncherRepository.install]). */
@@ -495,14 +494,13 @@ class LauncherRepository private constructor(private val context: Context) {
         kind: String,
         onProgress: (InstallProgress) -> Unit,
         onRemovalRequested: () -> Unit,
-    ): SafeReinstall.Outcome? = detached(app, onProgress) { progress ->
+    ): SafeReinstall.Outcome? = detached(app, Caller(onProgress, onRemovalRequested)) { progress, removalRequested ->
         reserved(app) {
-            ledger.awaitingFor(app.id)?.let { waiting ->
-                val outcome = SafeReinstall.Outcome.Kept(SafeReinstall.Why.AWAITING, awaitingLine(app, waiting))
-                return@reserved reported(app, plan, kind, progress, outcome)
+            val outcome = ledger.unlessAwaiting(app.id, app.name) {
+                log.log("reinstall ${app.id}: ${plan.from} → ${plan.tag} — preparing it before anything is removed")
+                safeReinstall(app, kind, progress, removalRequested).run(plan)
             }
-            log.log("reinstall ${app.id}: ${plan.from} → ${plan.tag} — preparing it before anything is removed")
-            reported(app, plan, kind, progress, safeReinstall(app, kind, progress, onRemovalRequested).run(plan))
+            reported(app, plan, kind, progress, outcome)
         }
     }
 
@@ -511,7 +509,7 @@ class LauncherRepository private constructor(private val context: Context) {
         app: CatalogApp,
         record: KeptBuild,
         onProgress: (InstallProgress) -> Unit,
-    ): SafeReinstall.Outcome? = detached(app, onProgress) { progress ->
+    ): SafeReinstall.Outcome? = detached(app, Caller(onProgress) {}) { progress, _ ->
         reserved(app) {
             val staged = record.staged(stagedDir)
             log.log("reinstall ${app.id}: trying ${staged.tag} again (the app is not installed)")
@@ -519,31 +517,38 @@ class LauncherRepository private constructor(private val context: Context) {
         }
     }
 
+    /** What the screen that started a downgrade hears from it (dropped once that screen goes away). */
+    private class Caller(val onProgress: (InstallProgress) -> Unit, val onRemovalRequested: () -> Unit)
+
     /**
-     * Runs [block] in [LauncherWork.scope]; a caller that goes away asks the work to stop where it still can. Its
-     * progress also goes to [detachedProgress], and [detachedDone] hears when it ends.
+     * Runs [block] in [LauncherWork.scope]; a caller that goes away asks the work to stop where it still can, and is let
+     * go of: the work carries on reporting through [detachedProgress] (a screen opened again shows it) and never keeps
+     * the old screen's view model alive. [detachedDone] hears when it ends.
      */
     private suspend fun <T> detached(
         app: CatalogApp,
-        onProgress: (InstallProgress) -> Unit,
-        block: suspend ((InstallProgress) -> Unit) -> T,
-    ): T {
+        caller: Caller,
+        block: suspend (progress: (InstallProgress) -> Unit, removalRequested: () -> Unit) -> T,
+    ): T = ReinstallWaits.detached(LauncherWork.scope, caller, onCallerGone = { requestCancel(app.id) }) { link ->
         val publish: (InstallProgress) -> Unit = { p ->
             _detachedProgress.update { m -> if (p.isActive) m + (p.catalogId to p) else m - p.catalogId }
-            onProgress(p)
+            link.get()?.onProgress?.invoke(p)
         }
-        return ReinstallWaits.detached(LauncherWork.scope, onCallerGone = { requestCancel(app.id) }) {
-            try { block(publish) } finally {
-                _detachedProgress.update { it - app.id }
-                _detachedDone.tryEmit(app.id)
-            }
+        try { block(publish) { link.get()?.onRemovalRequested?.invoke() } } finally {
+            _detachedProgress.update { it - app.id }
+            _detachedDone.tryEmit(app.id)
         }
     }
 
-    /** Why a second downgrade of [app] isn't started while [waiting] still waits for Android's answer. */
-    private fun awaitingLine(app: CatalogApp, waiting: KeptBuild): String =
-        "Android hasn't answered the last request to remove ${app.name} yet. Answer its dialog, or use " +
-            "Delete the kept ${VersionCompare.display(waiting.tag)} in ${app.name}'s details, then try again"
+    /** The removals of an older version whose answer this process is still listening for. */
+    private val listening = AnswerWatch()
+
+    /**
+     * True while this process listens for Android's answer to removing [catalogId] (from the request until the answer,
+     * or until the late-answer window ends). A record still awaiting an answer with nothing listening is a kept build
+     * waiting on the person ([KeptLedger.waitingHint]).
+     */
+    fun answerPending(catalogId: String): Boolean = listening.isListening(catalogId)
 
     /** The kept builds on this device (each one's record), oldest first — any that couldn't be written included. */
     fun keptBuilds(): List<KeptBuild> = ledger.all()
@@ -636,9 +641,6 @@ class LauncherRepository private constructor(private val context: Context) {
         val noStop: () -> Boolean = { false }
         @Suppress("UNCHECKED_CAST")
         fun sourceOf(target: SafeReinstall.Target) = target.source as Pair<GitHubClient, ReleaseInfo>
-        // This attempt's own: its answer key, Android's answer, and the build Android was asked about.
-        var answer: Deferred<RemovalAnswer>? = null
-        var askedAbout: String? = null
         return SafeReinstall(
             resolver = { plan ->
                 if (cancelled(app, noStop)) throw DownloadCancelledException()
@@ -672,166 +674,92 @@ class LauncherRepository private constructor(private val context: Context) {
                 val pkg = checkPackage(app, staged.file, strict = true)
                 staged.copy(sha256 = Sha256Sums.sha256Hex(staged.file), packageName = pkg)
             },
-            device = object : SafeReinstall.Device {
-                override fun snapshot(appId: String) = SafeReinstall.Snapshot(
-                    installedVersion = installedVersionFor(appId),
-                    canInstall = canRequestInstalls(),
-                    showLock = settings.showLock,
-                    devChannel = settings.devChannel,
-                    cancelRequested = gate.isRequested(appId),
-                )
-
-                override suspend fun awaitForeground(appId: String): SafeReinstall.Foreground =
-                    ReinstallWaits.awaitForeground(
-                        inFront = { AppVisibility.foreground },
-                        stopped = { gate.isRequested(appId) || settings.showLock },
-                        timeoutMs = FOREGROUND_WAIT_MS,
-                        settleMs = FOREGROUND_SETTLE_MS,
-                        onWaiting = {
-                            log.log("reinstall $appId: ready, waiting for JB Theatre Tools to be open before Android is asked")
-                            // Before the removal Cancel still applies (VERIFYING); after it nothing can be taken back —
-                            // except in a retry, where a Cancel just leaves the build kept, so it's offered there too.
-                            val before = isInstalled(appId)
-                            val phase = if (before) InstallProgress.Phase.VERIFYING else InstallProgress.Phase.INSTALLING
-                            onProgress(InstallProgress(
-                                appId, phase, 1.0, message = "Ready — open JB Theatre Tools to continue",
-                                cancellable = before || !gate.isRemoving(appId),
-                            ))
-                        },
-                    )
-
-                override fun keepBeforeRemoval(plan: SafeReinstall.Plan, staged: StagedBuild) {
-                    if (!ledger.beforeRemoval(plan, kind, staged)) throw IllegalStateException("the kept build's record couldn't be written")
-                    askedAbout = staged.file.name
-                }
-
-                override fun keepForRetry(plan: SafeReinstall.Plan, staged: StagedBuild) {
-                    ledger.keep(plan, kind, staged, "the install hadn't finished", awaitingRemoval = false)
-                }
-
-                override fun requestRemoval(plan: SafeReinstall.Plan) {
-                    // From here Cancel can't stop it: a Cancel that got in first wins, and nothing is asked. This is the
-                    // real guard for a screen that went away (its Cancel arrives through [detached]).
-                    if (!gate.beginRemoval(plan.appId, blocked = settings.showLock)) throw DownloadCancelledException()
-                    val pkg = PackageIds.packageId(plan.appId) ?: throw IllegalStateException("${plan.name} has no Android package")
-                    onProgress(InstallProgress(app.id, InstallProgress.Phase.INSTALLING, 1.0))
-                    onRemovalRequested()
-                    // Every attempt has its own key, so an older dialog's answer can never be taken for this one.
-                    val key = ApkInstaller.removalKey(plan.appId, java.util.UUID.randomUUID().toString())
-                    log.log("reinstall ${plan.appId}: asked Android to remove $pkg (${plan.from})")
-                    answer = installer.uninstall(pkg, key, LauncherWork.scope)
-                }
-
-                override suspend fun awaitRemoval(appId: String): SafeReinstall.Removal {
-                    val pending = answer ?: return SafeReinstall.Removal.NO_ANSWER
-                    // Android's answer, or the app plainly gone; a cancelled dialog answers at once.
-                    val result = ReinstallWaits.awaitRemoval(pending, { isInstalled(appId) }, REMOVAL_ANSWER_MS)
-                    log.log("reinstall $appId: Android's answer to the removal: ${result?.name?.lowercase() ?: "none in time"}")
-                    if (result == null) watchLateAnswer(appId, askedAbout, pending)
-                    return when (result) {
-                        RemovalAnswer.REMOVED -> SafeReinstall.Removal.REMOVED
-                        null -> SafeReinstall.Removal.NO_ANSWER
-                        else -> SafeReinstall.Removal.NOT_REMOVED
-                    }
-                }
-
-                override suspend fun install(plan: SafeReinstall.Plan, staged: StagedBuild): InstallResult {
-                    // The bytes Android gets are the bytes that were verified.
-                    val sha = staged.sha256 ?: throw IllegalStateException("the kept download was never checked")
-                    if (!staged.file.isFile || !Sha256Sums.hexEquals(Sha256Sums.sha256Hex(staged.file), sha)) {
-                        throw IllegalStateException("the kept download changed after it was checked")
-                    }
-                    onProgress(InstallProgress(app.id, InstallProgress.Phase.INSTALLING, 1.0))
-                    return try {
-                        commitSession(
-                            app, staged.tag, staged.assetName, staged.file,
-                            staged.packageName ?: PackageIds.packageId(app.id), plan.from, unattended = false, onProgress,
-                        )
-                    } catch (e: ShowLockedException) {
-                        throw IllegalStateException("show lock is on")
-                    }
-                }
-
-                override fun discard(staged: StagedBuild) = discardStaged(staged)
-            },
+            device = DowngradeDevice(kind, downgradeEnv(app), onProgress, onRemovalRequested),
             isCancellation = { it is DownloadCancelledException || it is ShowLockedException },
             describe = { UserMessage.of(it) },
             onStep = { step -> log.debug("reinstall", "${app.id}: ${step.name.lowercase()}") },
-            recheck = { plan, staged -> recheckKept(app, plan, staged) },
+            // Built only when a retry needs it (the feed and the key as they are then).
+            recheck = { plan, staged -> keptRecheck(app).recheck(plan, staged) },
         )
     }
 
-    /**
-     * A kept build about to be retried, beyond its record's SHA-256 (already checked): the suite certificate and the
-     * package, always (both offline), and the release's signed checksum list when the feed can be reached. Kept builds
-     * are retried so they install without the network, so an unreachable feed, a release no longer listed, or a
-     * hand-picked version that predates the list is logged and the other checks stand. A list that is fetched and
-     * doesn't vouch for the bytes refuses it.
-     */
-    private fun recheckKept(app: CatalogApp, plan: SafeReinstall.Plan, staged: StagedBuild) {
-        when (val r = ApkVerifier.checkSigningCert(context, staged.file)) {
-            is ApkVerifier.Result.Failed -> throw IllegalStateException(r.reason)
-            else -> Unit
+    /** What [DowngradeDevice] needs for [app]: the launcher's state, and Android's removal and install. */
+    private fun downgradeEnv(app: CatalogApp): DowngradeDevice.Env = object : DowngradeDevice.Env {
+        override val gate get() = this@LauncherRepository.gate
+        override val ledger get() = this@LauncherRepository.ledger
+        override val listening get() = this@LauncherRepository.listening
+        override val waits = DowngradeDevice.Waits(
+            foregroundMs = FOREGROUND_WAIT_MS, settleMs = FOREGROUND_SETTLE_MS,
+            answerMs = REMOVAL_ANSWER_MS, lateMs = LATE_ANSWER_MS,
+        )
+        override fun installedVersion(appId: String) = installedVersionFor(appId)
+        override fun canInstall() = canRequestInstalls()
+        override fun showLock() = settings.showLock
+        override fun devChannel() = settings.devChannel
+        override fun inFront() = AppVisibility.foreground
+        override fun packageOf(appId: String) = PackageIds.packageId(appId)
+        override fun uninstall(packageName: String, key: String) = installer.uninstall(packageName, key, LauncherWork.scope)
+        override suspend fun commit(
+            plan: SafeReinstall.Plan,
+            staged: StagedBuild,
+            onProgress: (InstallProgress) -> Unit,
+        ): InstallResult = try {
+            commitSession(
+                app, staged.tag, staged.assetName, staged.file,
+                staged.packageName ?: PackageIds.packageId(app.id), plan.from, unattended = false, onProgress,
+            )
+        } catch (e: ShowLockedException) {
+            throw IllegalStateException("show lock is on")
         }
-        checkPackage(app, staged.file, strict = true)
-        val client = client()
-        val release = try {
-            client?.let { releaseForTag(it, app, plan.tag) }
-        } catch (e: java.io.IOException) {
-            log.log("reinstall ${app.id}: the release feed couldn't be reached (${e.message}); ${staged.tag} checked against its record, the suite certificate and the package")
-            return
-        } catch (e: IllegalStateException) {
-            log.log("reinstall ${app.id}: ${e.message}; ${staged.tag} checked against its record, the suite certificate and the package")
-            return
-        }
-        if (client == null || release == null) {
-            log.log("reinstall ${app.id}: no release feed; ${staged.tag} checked against its record, the suite certificate and the package")
-            return
-        }
-        try {
-            verify(client, app, release, staged.assetName, staged.file, plan.lenient)
-            log.log("reinstall ${app.id}: ${staged.tag} checked again against the signed checksum list")
-        } catch (e: DownloadCancelledException) {
-            throw e
-        } catch (e: java.io.IOException) {
-            log.log("reinstall ${app.id}: the signed checksum list couldn't be fetched (${e.message}); ${staged.tag} checked against its record, the suite certificate and the package")
-        }
+        override fun discard(staged: StagedBuild) = discardStaged(staged)
+        override fun background(block: suspend () -> Unit) { LauncherWork.scope.launch { block() } }
+        override fun log(line: String) = log.log(line)
     }
 
     /**
-     * A removal Android didn't answer in time: its dialog may still be on screen. A late "not removed" (the dialog
-     * cancelled) with the app still there drops THIS attempt's kept build ([fileName]); a late OK leaves it, and the
-     * details offer it once the app is seen to be gone. Nothing is deleted on silence.
+     * A kept build's second look before a retry installs it ([KeptRecheck]): the suite certificate and the package, and
+     * the release's signed checksum list, found whatever the Development builds switch says now.
      */
-    private fun watchLateAnswer(appId: String, fileName: String?, pending: Deferred<RemovalAnswer>) {
-        LauncherWork.scope.launch {
-            val late = ReinstallWaits.settleLate(
-                pending, LATE_ANSWER_MS, isInstalled = { isInstalled(appId) },
-                drop = { if (fileName != null) ledger.dropAwaiting(appId, fileName) },
-            )
-            if (late != null) log.log("reinstall $appId: Android answered the removal late: ${late.name.lowercase()}")
+    private fun keptRecheck(app: CatalogApp) = KeptRecheck(
+        app = app,
+        offline = { staged ->
+            when (val r = ApkVerifier.checkSigningCert(context, staged.file)) {
+                is ApkVerifier.Result.Failed -> throw IllegalStateException(r.reason)
+                else -> Unit
+            }
+            checkPackage(app, staged.file, strict = true)
+        },
+        feed = client()?.let { client -> keptFeed(client, app) },
+        devChannel = { settings.devChannel },
+        publicKey = verificationKey(),
+        log = { line -> log.log(line) },
+    )
+
+    /** The release feed as [KeptRecheck] reads it: [app]'s releases, and a small asset's bytes held to [max]. */
+    private fun keptFeed(client: GitHubClient, app: CatalogApp) = object : KeptRecheck.Feed {
+        override fun releasesPage(page: Int) = client.releasesPage(app.owner, app.repo, page)
+        override fun fetch(asset: com.jamesbreedon.jbtheatretools.net.ReleaseAsset, max: Long): ByteArray {
+            val dir = File(context.cacheDir, "downloads").apply { mkdirs() }
+            val file = File(dir, "${app.id}-recheck-${java.util.UUID.randomUUID()}-${PathSafe.component(asset.name)}")
+            try {
+                client.downloadAsset(app.owner, app.repo, asset.id, file, maxBytes = max, name = asset.name)
+                return DownloadLimits.readBytes(file, asset.name, max)
+            } finally {
+                file.delete()
+            }
         }
     }
 
     /**
      * The release a setup file's held [tag] names, by version equality (so "1.2.0" finds "v1.2.0"); a development
      * build only with Development builds on. Pages past the first [GitHubClient.PAGE_SIZE] releases (up to
-     * [MAX_RELEASE_PAGES] pages) for an old version, and says precisely when it still isn't there.
+     * [ReleaseLookup.MAX_PAGES] pages) for an old version, and says precisely when it still isn't there.
      */
     private fun releaseForTag(client: GitHubClient, app: CatalogApp, tag: String): ReleaseInfo {
         if (VersionCompare.isDev(tag) && !settings.devChannel) {
             throw IllegalStateException("${VersionCompare.display(tag)} is a development build (not switched on here)")
         }
-        var searched = 0
-        for (page in 1..MAX_RELEASE_PAGES) {
-            val batch = client.releasesPage(app.owner, app.repo, page)
-            searched += batch.size
-            ReleasePick.byVersion(batch.filter { !it.draft }, tag, allowDev = settings.devChannel)?.let { return it }
-            if (batch.size < GitHubClient.PAGE_SIZE) {
-                throw IllegalStateException("${VersionCompare.display(tag)} isn't one of ${app.name}'s releases")
-            }
-        }
-        throw IllegalStateException("${VersionCompare.display(tag)} isn't in ${app.name}'s last $searched releases")
+        return ReleaseLookup.forTag({ page -> client.releasesPage(app.owner, app.repo, page) }, app.name, tag, settings.devChannel)
     }
 
     private suspend fun installOnce(
@@ -1410,9 +1338,6 @@ class LauncherRepository private constructor(private val context: Context) {
 
     fun logFile(): File = log.path
 }
-
-/** How many pages of releases a setup file's held version is looked for in. */
-private const val MAX_RELEASE_PAGES = 4
 
 /** No release feed to reach (no download server set, or a debug feed with no address). */
 private const val NO_FEED = "No download server is set"

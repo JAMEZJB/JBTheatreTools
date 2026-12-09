@@ -1,0 +1,1117 @@
+{
+ "about": "Shared archive-name cases for opening a .jbtt-backup. The Mac (SuiteBundleArchiveTests) and Windows (SuiteBackupTests) test suites each write every archive by hand - stored, no extras, manifest.json first with no flags, then one entry per 'entries' item (name bytes 'name_hex', UTF-8 flag 'utf8') holding 'member' - check its SHA-256, open it, and expect the same outcome: 'refuse' (refused as not a backup, nothing unpacked) or 'open' (the list's files as 'apps', those with an unpacked copy as 'unpacked'). Layout: local header = signature, version 20, flags, method 0, time 0, date 0x0021, CRC-32, size, size, name length, 0, name, data; directory entry = signature, made by 20, then the same fields, comment 0, disk 0, internal 0, external 0, local offset, name; end record with no comment.",
+ "member": "{\"placeholder\": \"settings\"}",
+ "cases": [
+  {
+   "case": "plain ASCII name, no UTF-8 flag",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "open",
+   "apps": [
+    "a.jbtt-settings"
+   ],
+   "unpacked": [
+    "a.jbtt-settings"
+   ],
+   "sha256": "0075131e03342734860d2a0e1f7f189ff5f580226442425b40a3156abff66c6b"
+  },
+  {
+   "case": "plain ASCII name with the UTF-8 flag",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "open",
+   "apps": [
+    "a.jbtt-settings"
+   ],
+   "unpacked": [
+    "a.jbtt-settings"
+   ],
+   "sha256": "4c06f2c7a38eabcc5e6dc9c78a14b379e6c1c0fc388e263da48ae7fd0711f781"
+  },
+  {
+   "case": "UTF-8 NFC name with the flag",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"caf\\u00e9.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "636166c3a92e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "open",
+   "apps": [
+    "caf\u00e9.jbtt-settings"
+   ],
+   "unpacked": [
+    "caf\u00e9.jbtt-settings"
+   ],
+   "sha256": "47d74ed515f2102a91861096a1e4cb56387f9f6b339f3df373e687aa5a8ec8ec"
+  },
+  {
+   "case": "UTF-8 NFD name with the flag matches the list's NFC name",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"caf\\u00e9.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "63616665cc812e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "open",
+   "apps": [
+    "caf\u00e9.jbtt-settings"
+   ],
+   "unpacked": [
+    "caf\u00e9.jbtt-settings"
+   ],
+   "sha256": "5131cd6ce44152dbd58202f2a8636f0652e5e1410d471aa025aed6935238c261"
+  },
+  {
+   "case": "the list's NFD name matches an NFC name in the archive",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"cafe\\u0301.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "636166c3a92e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "open",
+   "apps": [
+    "caf\u00e9.jbtt-settings"
+   ],
+   "unpacked": [
+    "caf\u00e9.jbtt-settings"
+   ],
+   "sha256": "803297201b1856ae8323d9678d30713456a09624d5ca49a34a8cc66f3ed29997"
+  },
+  {
+   "case": "128 UTF-16 units (combining marks that stay two)",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301q\\u0301.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "71cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc812e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "open",
+   "apps": [
+    "q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301.jbtt-settings"
+   ],
+   "unpacked": [
+    "q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301q\u0301.jbtt-settings"
+   ],
+   "sha256": "4dedbf45d959a542d50c0443ce130a20c76ced82dce49ce819ed0676c60df371"
+  },
+  {
+   "case": "an NFD name over 128 UTF-16 units is checked as NFC (72)",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "65cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc8165cc812e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "open",
+   "apps": [
+    "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9.jbtt-settings"
+   ],
+   "unpacked": [
+    "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9.jbtt-settings"
+   ],
+   "sha256": "1f32bbe6a150005d041acabc396a97776940962246b636be4a4641d2e40ab18b"
+  },
+  {
+   "case": "sharp s and SS are two names",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"\\u00df.jbtt-settings\"},{\"id\":\"app1\",\"file\":\"SS.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "c39f2e6a6274742d73657474696e6773",
+     "utf8": true
+    },
+    {
+     "name_hex": "53532e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "open",
+   "apps": [
+    "\u00df.jbtt-settings",
+    "SS.jbtt-settings"
+   ],
+   "unpacked": [
+    "\u00df.jbtt-settings",
+    "SS.jbtt-settings"
+   ],
+   "sha256": "738f544bb2a3bfa220c9b3697a3c99a68a94853c3f774581f8962e44ba5c5b55"
+  },
+  {
+   "case": "names that only start like a device",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"console.jbtt-settings\"},{\"id\":\"app1\",\"file\":\"com10.jbtt-settings\"},{\"id\":\"app2\",\"file\":\"lpt.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "636f6e736f6c652e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "636f6d31302e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "6c70742e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "open",
+   "apps": [
+    "console.jbtt-settings",
+    "com10.jbtt-settings",
+    "lpt.jbtt-settings"
+   ],
+   "unpacked": [
+    "console.jbtt-settings",
+    "com10.jbtt-settings",
+    "lpt.jbtt-settings"
+   ],
+   "sha256": "8e62105b23608dbfa12b3f0191798dc5541bbf42eba9aec61984878ce9312e3d"
+  },
+  {
+   "case": "Finder's extras and folders are passed over",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "5f5f4d41434f53582f2e5f612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "666f6c6465722f",
+     "utf8": false
+    }
+   ],
+   "expect": "open",
+   "apps": [
+    "a.jbtt-settings"
+   ],
+   "unpacked": [
+    "a.jbtt-settings"
+   ],
+   "sha256": "20a6fe49140bacef0077e8a435f35fbe6c96572436ade495803c64e8077f295b"
+  },
+  {
+   "case": "a device name in the list only is left out of it",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"},{\"id\":\"app1\",\"file\":\"CON.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "open",
+   "apps": [
+    "a.jbtt-settings"
+   ],
+   "unpacked": [
+    "a.jbtt-settings"
+   ],
+   "sha256": "d371a1651d28d0ee279ffe843e52d815d36705a966b86631a699bbb2ec0c3ca7"
+  },
+  {
+   "case": "a control character in the list only is left out of it",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"},{\"id\":\"app1\",\"file\":\"a\\u0001.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "open",
+   "apps": [
+    "a.jbtt-settings"
+   ],
+   "unpacked": [
+    "a.jbtt-settings"
+   ],
+   "sha256": "9616c1c60c19726809130dd1a69967964e611873229a439f6641dff40aaa8595"
+  },
+  {
+   "case": "a name the list has but the archive lacks reads as missing",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"},{\"id\":\"app1\",\"file\":\"gone.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "open",
+   "apps": [
+    "a.jbtt-settings",
+    "gone.jbtt-settings"
+   ],
+   "unpacked": [
+    "a.jbtt-settings"
+   ],
+   "sha256": "de8255da1906319956537f3f81e63d6891d7057b6ee2b2b8fa4ae84eace48084"
+  },
+  {
+   "case": "Latin-1 byte without the UTF-8 flag",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"caf\\u00e9.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "636166e92e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "89dc5a15b1afad426225231feae545307f708d4d595c1866ca2f49761589374d"
+  },
+  {
+   "case": "UTF-8 bytes without the UTF-8 flag",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"caf\\u00e9.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "636166c3a92e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "181c63ea7be859814818250032ad2b11ceb593ba4b0f568b4df8a5a83df49d0c"
+  },
+  {
+   "case": "NFD UTF-8 bytes without the UTF-8 flag",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"caf\\u00e9.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "63616665cc812e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "7319ffd410bf621045b93b6505538a8dfa73fe5cfe1648bef508d523edfb9060"
+  },
+  {
+   "case": "invalid UTF-8 with the flag",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"caf\\u00e9.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "636166e92e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "0ec9b8e0a230d0ca659ce0f5059f9af8314c5e351b9e1c80a467e7e5a68392c3"
+  },
+  {
+   "case": "overlong UTF-8 with the flag",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "61c0ae2e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "4cb2f2f71b39ae0ecc56e2ed55be14ce944ee453e48941f603ee0487c356d823"
+  },
+  {
+   "case": "UTF-8-encoded surrogate with the flag",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "61eda0802e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "572c8db3d6cb46123fb0a684cf4118b9f2712c19ace251d16bccdb42f30a3abe"
+  },
+  {
+   "case": "truncated UTF-8 sequence with the flag",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "61e2822e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "2efe54512cb57b813b6f73561d9a56e566b492d998f4916e9b4c89ef50c6db41"
+  },
+  {
+   "case": "control character NUL",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "6100622e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "287c97010c32da20bdd598240ecd7879159210c2e8224aefb9c98ab182924a0d"
+  },
+  {
+   "case": "control character U+0001",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "6101622e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "17b7809d0b5f67051e171667d6255cef14b62b8abe7f8a9c0087144ff9515be6"
+  },
+  {
+   "case": "control character tab",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "6109622e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "d65e419b736b3cb90907d6b430bee3ffe68efb4ac3f5b7894350cfc2790dc029"
+  },
+  {
+   "case": "control character U+001F",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "611f622e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "c9b5531d08cfa114eb3a04a336f66287c00b03ed6b81f78876aa85ba8c80c766"
+  },
+  {
+   "case": "control character DEL",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "617f622e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "54344d9d8d755b41c6c6220e8b8226df2ee8ede28fd53eea948c372ca3ce80e3"
+  },
+  {
+   "case": "control character U+0085 (C1)",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "61c285622e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "247c960cd44c81e8633fd5e78446db300f4a99a9a697aab73a00c31c1b24a9e5"
+  },
+  {
+   "case": "forbidden character <",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "613c622e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "d715825dfd4ca12715b5dbdd35ebac330503c55464fe0866135e4538870d1d75"
+  },
+  {
+   "case": "forbidden character >",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "613e622e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "f9dbb6f64ae6943344cb90f22fc3c77cc09162b892992337518bd6c71d383c57"
+  },
+  {
+   "case": "forbidden character :",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "613a622e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "19f648677f177887d6eba4c93f6ad658a372790fc432a3e6b828bf6dd1cf39ee"
+  },
+  {
+   "case": "forbidden character \"",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "6122622e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "64ad1ba324b3a5c546aeb705c9b05193f6479b28fef9fd3df23b1c3640dd5721"
+  },
+  {
+   "case": "forbidden character |",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "617c622e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "694ca65a2f946952224c457c633c99b91b5e9ef02c4de1e1e5241e172aa3e5db"
+  },
+  {
+   "case": "forbidden character ?",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "613f622e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "5176bccc602c1e41e8e83987f5416986dd96c3153186d58bba66a8d2ae1d283a"
+  },
+  {
+   "case": "forbidden character *",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "612a622e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "9f2aca363c61c93560f84bcffe81922c553b29896c05cd91cd5a266aa094134f"
+  },
+  {
+   "case": "forbidden character \\",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "615c622e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "ec27077ff2b9618082927b4be5743396dbde31485264ef11d2b296266686a28e"
+  },
+  {
+   "case": "a path",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "782f612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "0725f449b615ead34d45939f1097c7e65f8014abb673b5de2908ec9365e2a65a"
+  },
+  {
+   "case": "a path that climbs",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "2e2e2f612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "b7834661475666442409e4b53c34a45c718474026537d073f0809c4a7ea21711"
+  },
+  {
+   "case": "a trailing dot",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "612e6a6274742d73657474696e67732e",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "06bc66c040b39d39b45992329a4aa0146753a47f7ddde305821c5be12fd6c0bd"
+  },
+  {
+   "case": "a trailing space",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "612e6a6274742d73657474696e677320",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "403f735e691f7d81e6ca2374b1d1aa665f2c627b666e5757dc64bcc268e5ae95"
+  },
+  {
+   "case": "a hidden file",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "2e612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "21028b6d7b561e224184f689a87ab1b9c5154a4d65b727a73787720403a40284"
+  },
+  {
+   "case": "a dot followed by a combining mark",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "2ecc81612e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "52b785e84a0780e3af57bd7f6caaf09a038c4b084280831b5b84126cecbbf41e"
+  },
+  {
+   "case": "another kind of file",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "612e747874",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "eaf46a5d255c4f654732f6d1d93515549197bfdb67d03df1887a4ffe2df3c7d3"
+  },
+  {
+   "case": "an empty name",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "b2eabc5d6cec57db2bb8bfe309169ee2d5e39d614865e1ece06617fead394c65"
+  },
+  {
+   "case": "130 UTF-16 units (72 letters as a Mac counts them)",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "71cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc8171cc812e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "03c2945ea9efcef224994036be61786e0e34eccb9501ca82af3992bc61610a8e"
+  },
+  {
+   "case": "device name 'CON'",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "434f4e2e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "28ee10b17a5991c5db493f5c528f290df988f8f119c586d9abde3dddc28f1d90"
+  },
+  {
+   "case": "device name 'con'",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "636f6e2e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "8a3973b3233df0a7638d76a3f6dde713c65d5a001f82b3aa19ad4853e0ec62b3"
+  },
+  {
+   "case": "device name 'Prn'",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "50726e2e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "289bbee1a4b145be6aabb435bac91449ee1b281bcc74fdfdb57a19f1a4a520e0"
+  },
+  {
+   "case": "device name 'AUX'",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "4155582e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "9e480dc501c0461172d8f54bbc906e3eb292198771e37a30ada121e3e4e0d150"
+  },
+  {
+   "case": "device name 'NUL'",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "4e554c2e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "1718af29f2e3bc7b3047c0a089b51d400cadd64c7ef534d485453d0733a43d9a"
+  },
+  {
+   "case": "device name 'COM1'",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "434f4d312e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "7ac51405f9a899806f4c68be422e680032c812b6dcb4e089217b042ea27f0870"
+  },
+  {
+   "case": "device name 'com9'",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "636f6d392e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "99bd4073493ab072e303ea1faeb387ad2d9a48a7cdfde7f93e91b214fdfad788"
+  },
+  {
+   "case": "device name 'LPT1'",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "4c5054312e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "43c255394fd3bce59bb9e245dab7b076b09e85e7f9965860567dcae5d72fcb3b"
+  },
+  {
+   "case": "device name 'lpt9'",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "6c7074392e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "4b24818a2ec0b76c488fcb28489e14ff88f5f99c02a0f592d998e54f18c9a0c5"
+  },
+  {
+   "case": "device name 'COM0'",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "434f4d302e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "d990bc3e0527c81a968b4742a00518c10325c94bd06b1c2d4e8eea3a82f835b3"
+  },
+  {
+   "case": "device name 'LPT0'",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "4c5054302e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "f2fcc97f9bc61096aafcd1b17a70f66af5291394d098a059cd0cddff06b3bb29"
+  },
+  {
+   "case": "device name 'CONIN$'",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "434f4e494e242e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "fd61c80b21599cff913e41bf9ea31550e15b414337b045995517bcfca3cce5fa"
+  },
+  {
+   "case": "device name 'conout$'",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "636f6e6f7574242e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "5c9b5ab4939ea8f4941219825e064311ae9f774bd77e1a304924f3be161ba3ea"
+  },
+  {
+   "case": "device name 'CON.placeholder'",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "434f4e2e706c616365686f6c6465722e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "11e947f7099066452b928f871182dbeebd522b24137d27739a5f8f5ba37e0707"
+  },
+  {
+   "case": "device name 'CON '",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "434f4e202e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "08ccb06b9fb30a64b63766e1b5c4bf6ca312e95ff5acb395f0783da74afe0ff1"
+  },
+  {
+   "case": "device name 'nul  '",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "6e756c20202e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "303e5f2ad1a9cad8ebae6f423790081c873b230cee40e323f7111244c93924ba"
+  },
+  {
+   "case": "device name COM with superscript one",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "434f4dc2b92e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "ba090e7bc98d7c17d8e0444ba694209cabfed3f719e8bafd1fdac2912b66e185"
+  },
+  {
+   "case": "a dotless i is not an I, so not a device name",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    },
+    {
+     "name_hex": "636f6ec4b16e242e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "open",
+   "apps": [
+    "a.jbtt-settings"
+   ],
+   "unpacked": [
+    "a.jbtt-settings"
+   ],
+   "sha256": "967d65a45412ff29dce8dcc34ce781aa85ed9a0ffc99913f1ba165932f470d49"
+  },
+  {
+   "case": "long s folds to S (as .NET folds), so long s and S are one name",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"S.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "c5bf2e6a6274742d73657474696e6773",
+     "utf8": true
+    },
+    {
+     "name_hex": "532e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "da50b3504ca96937a1159d99f960c2b108d1873afe21b2996882a6090e2de3fd"
+  },
+  {
+   "case": "NFC and NFD forms of one name",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"caf\\u00e9.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "636166c3a92e6a6274742d73657474696e6773",
+     "utf8": true
+    },
+    {
+     "name_hex": "63616665cc812e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "1337b4a5d80a17f666d4594d087d0db15152027351a85b73c8901f6ccc5d88a5"
+  },
+  {
+   "case": "two names that differ only in case",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"caf\\u00e9.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "636166c3a92e6a6274742d73657474696e6773",
+     "utf8": true
+    },
+    {
+     "name_hex": "434146c3892e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "7b5a985cbf490918f032d33263e3656c3065c6e9f7e22ac7835aa50e26da4e12"
+  },
+  {
+   "case": "letters outside the BMP fold too (Deseret)",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"\\ud801\\udc28.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "f09090a82e6a6274742d73657474696e6773",
+     "utf8": true
+    },
+    {
+     "name_hex": "f09090802e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "bbf01ac362228edb9d9c81786e198ba185c0933551c5646b83aac4fb0760f2f3"
+  },
+  {
+   "case": "the list names a file in another case",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"A.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "1acee8ca83b1045f90ec8108df659f63b98ad2b2f93df8ab7595d2dd452bfa7c"
+  },
+  {
+   "case": "the list names one file twice (NFC and NFD)",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"caf\\u00e9.jbtt-settings\"},{\"id\":\"app1\",\"file\":\"cafe\\u0301.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "636166c3a92e6a6274742d73657474696e6773",
+     "utf8": true
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "81e0dd56e8fe6e9af6c2ba67e878c8dee80e4cc869aefe8b79e57a63c9609d7b"
+  },
+  {
+   "case": "Kelvin sign folds to K (NFC) and meets k",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"k.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "e284aa2e6a6274742d73657474696e6773",
+     "utf8": true
+    },
+    {
+     "name_hex": "6b2e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "ceabd1878e22fc293455247068c77cd64c36ea6aafe091daceee2bfb3a52cd9a"
+  }
+ ]
+}

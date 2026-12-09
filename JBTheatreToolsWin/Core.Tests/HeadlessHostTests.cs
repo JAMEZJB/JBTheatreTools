@@ -94,13 +94,14 @@ public sealed class HeadlessHostTests
         // The window locked the launcher earlier but couldn't write claude.json: settings say on, the apps' file says off.
         bool settingsLock = true;
         bool? shared = false;
+        bool? waiting = true;   // the launcher settings' SharedShowLockWaiting, as the window left it
         bool refuse = true;
         var apps = new List<LauncherActions.App> { new("dmxtools", "DMX Tools", new[] { new LauncherActions.Slot("dmxtools", "") }) };
         // Composed as TriggerHostMain composes it, with stand-ins for the two files.
         var host = new HeadlessActionHost(apps, () => settingsLock || shared == true,
-            () => { settingsLock = true; if (!refuse) shared = true; },
+            () => { settingsLock = true; if (!refuse) shared = true; waiting = refuse ? true : null; },
             () => new List<string>(), _ => null, _ => false, _ => { }, "1.41.0", _ => { },
-            showLockWarning: () => SharedShowLock.WarningFor(settingsLock, shared),
+            showLockWarning: () => SharedShowLock.WarningFor(settingsLock, shared, waiting),
             appsShowLock: () => shared == true);
         var trigger = new LauncherTrigger(host, HeadlessTrigger.Gate(() => true, () => { }), () => "");
         Assert.Equal("", trigger.Server.Start("127.0.0.1", 0));
