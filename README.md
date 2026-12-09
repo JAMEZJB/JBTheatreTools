@@ -139,7 +139,8 @@ The same features on every launcher (the few that don't apply to Android are mar
   `--edition light|full` picks a Light/Full app's edition for `--install`, `--install-file`, `--uninstall` and
   `--download` (default: its first). Every command exits with a fixed code (listed in `--help`: 0 ok, 2 usage, 3 no access, 4 not found, 5 download,
   6 rejected, 9 the app is open, …) and a one-line `error:` message. When the download server is busy the command exits 5
-  with "The download server is busy. Try again in a minute." (or the wait it asked for).
+  with "The download server is busy. Try again in a minute." (the server's Retry-After, up to a day, changes only the
+  wording; nothing retries on its own). `--list` stops at the busy answer and marks the rest "busy".
   `--server <url>` picks another download server: https only (plain http only to this computer — 127.0.0.1, ::1,
   localhost), and it never gets the saved passphrase, which goes only to the configured download server (full releases
   only there, unless you pass `--server-pass`, which is refused for plain http to another computer).
@@ -223,7 +224,7 @@ fine-grained PAT, Contents: read) remains available in Settings → Download acc
 that already have a token keep using it.
 
 When the download server is busy (it protects its rate limit with HTTP 429, or answers 503), the app's row says
-"The download server is busy. Try again in a minute." instead of an HTTP code; a scheduled check stops asking until its
+"The download server is busy. Try again in a minute." (or the wait the server names) instead of an HTTP code; a scheduled check stops asking until its
 next turn, and Update All starts nothing more (the rest say "Not started: the server is busy.").
 
 Either secret is stored in the macOS **Keychain** / Windows **Credential Manager**, never written

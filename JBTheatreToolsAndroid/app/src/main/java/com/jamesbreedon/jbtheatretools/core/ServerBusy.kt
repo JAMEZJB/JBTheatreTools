@@ -12,11 +12,21 @@ object ServerBusy {
     /** A batch's apps after a busy answer: nothing more is started. */
     const val NOT_STARTED = "Not started: the server is busy."
 
-    /** A Retry-After value that gives whole seconds (an HTTP date, zero or anything else: null). */
+    /** The longest wait a Retry-After is read as (a day): anything longer says a day, never a wrapped number. */
+    const val MAX_SECONDS = 86_400
+
+    /**
+     * A Retry-After value that gives whole seconds, at most [MAX_SECONDS] (an HTTP date, zero, a sign or anything
+     * else: null). Clamped before any arithmetic, so no value can overflow.
+     */
     fun seconds(retryAfter: String?): Int? {
         val t = retryAfter?.trim().orEmpty()
         if (t.isEmpty() || !t.all { it in '0'..'9' }) return null
-        return t.toIntOrNull()?.takeIf { it > 0 }
+        val digits = t.trimStart('0')
+        if (digits.isEmpty()) return null   // zero
+        // More digits than a day's seconds could need: a day. Otherwise it fits an Int (at most 9 digits).
+        if (digits.length > 9) return MAX_SECONDS
+        return digits.toInt().coerceAtMost(MAX_SECONDS)
     }
 
     /**

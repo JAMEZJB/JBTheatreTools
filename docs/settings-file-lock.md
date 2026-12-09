@@ -10,55 +10,69 @@ programs write it, each in its own process:
 Every writer reads the file, changes its part and replaces the file atomically. An atomic replace stops a reader ever
 seeing half a file, but on its own it does not stop two writers from losing an edit: if A and B both read, then A
 writes and B writes, A's change is gone. The lock below makes those read → modify → replace steps take turns across
-processes.
+processes (and across threads of one process).
 
-**Rule: every program that writes `claude.json` takes this lock around its read → modify → write → replace.**
-That includes restoring the file from a settings backup and putting a damaged file back to a fresh one. Programs that
-only read the file take no lock.
+## Rules
+
+1. **Every program that writes `claude.json` takes this lock around its read → modify → write → replace.** That
+   includes restoring the file from a settings backup and replacing a damaged file at a person's request. Programs that
+   only read the file take no lock.
+2. **Hold it only for that.** No network, no dialogs, no waiting for a person while holding it.
+3. **No lock, no write.** If the lock isn't had within the wait, write nothing and report the write as failed (a
+   switch then says it couldn't be saved, with a way to try again). Never write without the lock.
+4. **Never delete the lock file.** Don't rename it, replace it or write anything in it either. It is created the first
+   time it is needed and then stays. The lock is the operating system's lock on that file, not the file itself.
+5. **Never replace an unreadable `claude.json`.** If the file exists but can't be read, isn't JSON, isn't a JSON object
+   or its `schema` isn't 1, the write fails and the file is left exactly as it is: writing a fresh file over it would
+   drop every app's permissions, every show lock and Claude's switch. Only a missing file starts a fresh one:
+   `{"schema": 1, "enabled": false, "showLock": false, "apps": {}}` plus the change.
 
 ## Files
 
 | File | What it is |
 |---|---|
 | `claude.json` | The settings. macOS: `~/Library/Application Support/JBTheatreTools/claude.json`. Windows: `%APPDATA%\JBTheatreTools\claude.json`. |
-| `claude.json.lock` | The lock, in the same folder. Exists only while a writer holds it. |
-| `claude.json.lock.stale-<random>` | A stale lock being removed. Exists for a moment only. |
+| `claude.json.lock` | The lock file, in the same folder, owner-only. Empty. Created if missing, never deleted. |
 
-The lock file holds one line, for people reading it while debugging:
+## The lock
 
-```
-<pid> <ISO-8601 UTC time> <short writer name>
-```
+The lock is an exclusive, non-blocking operating-system lock on `claude.json.lock`, tried every 20 ms until it is had
+or the wait is over. The operating system drops it when the holder closes the file or its process ends, so a writer
+that crashes or is killed leaves nothing behind and there is nothing to clean up.
 
-for example `4242 2026-12-09T10:15:30.123Z launcher`. The contents are not parsed, except that a writer compares
-them with the line it wrote before deleting the lock (see step 4).
+### macOS
+
+- Open: `open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)`.
+- Lock: `flock(fd, LOCK_EX | LOCK_NB)`; `EWOULDBLOCK` means another writer has it: try again in 20 ms.
+- Release: `flock(fd, LOCK_UN)`, then `close(fd)`.
+- Python: `fcntl.flock` on the same file is the same lock.
+
+A `flock` lock belongs to the open file, not to the process, so two opens in one process exclude each other too.
+Don't use `fcntl(F_SETLK)` or `lockf`: those are a different lock, and they don't separate threads of one process.
+
+### Windows
+
+- Open with read and write access, sharing read, write and delete, so that every writer can open the file to try:
+  .NET `new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete)`.
+- Lock byte 0, length 1, without waiting (`LockFile`): .NET `stream.Lock(0, 1)`, which throws an `IOException` while
+  another writer has it; Python `msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)` after seeking to 0, which raises `OSError`.
+  Both lock the same byte range of the same file, so they exclude each other, and two handles in one process do too.
+- Release: unlock the same range (`stream.Unlock(0, 1)`; `msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)` at position 0), then
+  close.
+
+Don't open the lock file without sharing (`FileShare.None`): the next writer couldn't open it to try.
 
 ## Steps
 
-1. **Acquire.** Create `claude.json.lock` with an atomic exclusive create, owner-only (0600):
-   - macOS / POSIX: `open(path, O_CREAT | O_EXCL | O_WRONLY, 0600)`;
-   - .NET: `new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None)`;
-   - Python: `os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)`.
-
-   Write the line and close the file. Create the folder first if it is missing.
-2. **If the lock exists**, look at its modification time.
-   - Older than **10 s**: the lock is stale (its writer crashed or was killed). Rename it to
-     `claude.json.lock.stale-<random>`, then check the renamed file's age once more. Still stale: delete it. Fresh after
-     all (a new lock was made between the age check and the rename): put it back without overwriting anything (a hard
-     link, or a move that refuses an existing target) and delete the renamed name. Then go back to step 1 at once. The
-     rename is atomic, so when two waiters find the same stale lock only one of them moves it.
-   - Otherwise wait **20 ms** and go back to step 1.
-   - On Windows a lock that is being deleted can refuse the create with "access denied" for a moment: treat that like
-     "the lock exists".
-3. **Give up waiting after 2 s.** The operator is never blocked: do the write anyway, without the lock (as before this
-   protocol existed), and log a warning that names the lock file and, if it could be read, the line in it. Any other
-   error making the lock (a read-only folder, a missing drive) is the same: write without it, and log a warning.
-4. **While holding the lock**, and only then: read `claude.json`, change it, write a temporary file in the same folder,
-   replace `claude.json` with it. Then **release**: read the lock file and, if it still holds the line this writer
-   wrote, delete it. If it holds another line, another writer took it over (this one was judged stale): leave it alone.
-   Release on every path, including a failed write, and remove the temporary file on a failed write too.
-
-Hold the lock for as short a time as possible: no network, no dialogs, no waiting for a person while holding it.
+1. Create the folder if it is missing. Open (or create) `claude.json.lock`.
+2. Take the lock, trying every 20 ms for up to the wait. Not had in time (or the file can't be opened): close it, write
+   nothing, and report the write as failed.
+3. Read `claude.json`. Missing: start from the fresh file above. Unreadable: let go of the lock and fail (rule 5).
+4. Change your part, and only your part.
+5. Write a temporary file in the same folder (owner-only) and replace `claude.json` with it. On Windows a replace can
+   be refused for a moment while a reader has the file open: try it again, up to 10 times 50 ms apart. Remove the
+   temporary file if the write fails.
+6. Let go of the lock and close the file, on every path, including a failed write.
 
 ### Timings
 
@@ -66,148 +80,170 @@ Hold the lock for as short a time as possible: no network, no dialogs, no waitin
 |---|---|
 | Retry interval | 20 ms |
 | Longest wait | 2 s |
-| Stale after | 10 s since the lock file's modification time |
+| Longest wait for a write on a UI thread that must not stall (the launchers, when their window comes forward) | about 60 ms |
+| Windows replace retries, inside the lock | up to 10, 50 ms apart (at most 0.5 s) |
 
-A writer on a UI thread that must not stall (the Windows and macOS launchers when their window comes forward) may use
-a shorter longest wait, about 60 ms. Everything else uses 2 s.
-
-### Windows
-
-On Windows a replace can be refused for a moment while another process has `claude.json` open for reading. Keep the
-short replace-retry loop (up to 40 tries, 50 ms apart) **inside** the lock.
+The longest hold (the replace retries) is well inside the longest wait, so a waiter only times out when something is
+really wrong. A program with a window makes the 2 s write off its UI thread: the switch takes effect at once in the
+program itself, and the result (saved, or the failure with a Retry) follows.
 
 ## Python reference
 
-Copy this into the bundled module and use it around every write of `claude.json`. Keep any in-process
-`threading.Lock` as well: take it first, then this.
+Copy this into the bundled module and use it for every write of `claude.json`. Keep any in-process
+`threading.Lock` as well, and take it first.
 
 ```python
 """claude.json.lock: one writer of claude.json at a time, across processes. See docs/settings-file-lock.md."""
 from __future__ import annotations
 
 import contextlib
-import logging
+import json
 import os
-import secrets
 import time
-from datetime import datetime, timezone
 
-RETRY_EVERY = 0.020   # seconds between tries
-WAIT = 2.0            # longest wait before writing without the lock
-STALE_AFTER = 10.0    # a lock older than this (mtime) is stale
-
-log = logging.getLogger("settings_file_lock")
+RETRY_EVERY = 0.020    # seconds between tries for the lock
+WAIT = 2.0             # longest wait for the lock: after that the write fails, nothing is written
+REPLACE_TRIES = 10     # Windows: a replace refused while a reader has the file open is tried again,
+REPLACE_EVERY = 0.050  # this far apart (inside the lock: at most 0.5 s)
 
 
-def _age(path: str) -> float:
-    return time.time() - os.stat(path).st_mtime
+class LockBusy(OSError):
+    """Another writer held claude.json.lock for the whole wait: nothing was written."""
 
 
-def _read(path: str) -> str:
-    try:
-        with open(path, encoding="utf-8") as f:
-            return f.read()
-    except OSError:
-        return ""
+class Unreadable(ValueError):
+    """claude.json exists but can't be read: it is never replaced (that would drop every app's settings)."""
 
 
-def _break_stale(lock: str) -> None:
-    stale = f"{lock}.stale-{secrets.token_hex(4)}"
-    try:
-        os.rename(lock, stale)          # atomic: of two waiters only one moves it
-    except OSError:
-        return                          # someone else broke it, or it was let go
-    try:
-        if _age(stale) <= STALE_AFTER:
-            # A new lock was made between the age check and the rename: put it back, never over a newer one.
-            with contextlib.suppress(OSError):
-                os.link(stale, lock)
-        else:
-            log.warning("removed a stale %s (%s)", lock, _read(stale).strip() or "unknown writer")
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(stale)
+if os.name == "nt":
+    import msvcrt
 
-
-def _acquire(lock: str, line: str, wait: float) -> bool:
-    with contextlib.suppress(OSError):
-        os.makedirs(os.path.dirname(lock), exist_ok=True)
-    started = time.monotonic()
-    while True:
+    def _try_lock(fd: int) -> bool:
+        os.lseek(fd, 0, os.SEEK_SET)
         try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            pass
-        except PermissionError as e:
-            if os.name != "nt":         # on Windows a lock being deleted refuses for a moment
-                log.warning("couldn't make %s (%s): writing without the lock", lock, e)
-                return False
-        except OSError as e:
-            log.warning("couldn't make %s (%s): writing without the lock", lock, e)
-            return False
-        else:
-            try:
-                os.write(fd, line.encode("utf-8"))
-            finally:
-                os.close(fd)
-            return True
-        again = False
-        try:
-            if _age(lock) > STALE_AFTER:
-                _break_stale(lock)
-                again = True
-        except FileNotFoundError:
-            again = True                # let go a moment ago
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # LockFile on byte 0, as .NET's FileStream.Lock(0, 1)
         except OSError:
-            pass
-        waited = time.monotonic() - started
-        if waited >= wait:
-            log.warning("%s was held for %d ms (by %s): writing without the lock",
-                        lock, waited * 1000, _read(lock).strip() or "an unknown writer")
-            return False
-        if not again:
-            time.sleep(RETRY_EVERY)
+            return False                            # another writer has it
+        return True
 
+    def _unlock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
 
-def _release(lock: str, line: str) -> None:
-    found = _read(lock)
-    if found == line:
-        with contextlib.suppress(OSError):
-            os.unlink(lock)
-    elif found:
-        log.warning("%s was taken over by another writer while this one held it", lock)
-    else:
-        log.warning("%s was already gone when this write let go of it", lock)
+    def _try_lock(fd: int) -> bool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # as the launcher's flock(LOCK_EX | LOCK_NB)
+        except BlockingIOError:
+            return False                                 # another writer has it
+        return True
+
+    def _unlock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 @contextlib.contextmanager
-def settings_file_lock(path, writer: str, wait: float = WAIT):
-    """Hold <path>.lock around a read -> modify -> write -> replace of <path>. Never blocks the caller for longer
-    than `wait`: after that the body runs without the lock (a warning is logged). Yields True when the lock is held."""
+def settings_file_lock(path, wait: float = WAIT):
+    """Hold <path>.lock around a read -> modify -> write -> replace of <path>. Raises LockBusy when another writer
+    holds it for longer than `wait`, or OSError when the lock file can't be opened: write nothing then."""
     lock = os.fspath(path) + ".lock"
-    now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    line = f"{os.getpid()} {now} {writer}\n"
-    held = _acquire(lock, line, wait)
+    os.makedirs(os.path.dirname(os.path.abspath(lock)), exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)  # created once, never deleted
     try:
-        yield held
+        deadline = time.monotonic() + wait
+        while not _try_lock(fd):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise LockBusy(f"{lock} was held by another writer for {wait:g} s: not written")
+            time.sleep(min(RETRY_EVERY, left))
+        try:
+            yield
+        finally:
+            _unlock(fd)
     finally:
-        if held:
-            _release(lock, line)
+        os.close(fd)
+
+
+def empty() -> dict:
+    """A new settings file: disconnected, unlocked."""
+    return {"schema": 1, "enabled": False, "showLock": False, "apps": {}}
+
+
+def load(path) -> dict | None:
+    """claude.json, or None when there is none. Raises Unreadable when it exists but can't be read, isn't a JSON
+    object or isn't schema 1."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise Unreadable(f"{path} can't be read ({e})") from e
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
+        raise Unreadable(f"{path} isn't JSON ({e})") from e
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        raise Unreadable(f"{path} isn't a schema 1 settings file")
+    return data
+
+
+def write_private(path, text: str) -> None:
+    """A temporary file in the same folder, owner-only, then an atomic replace (tried again on Windows)."""
+    path = os.fspath(path)
+    tmp = f"{path}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(text.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(REPLACE_TRIES):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if os.name != "nt" or attempt == REPLACE_TRIES - 1:
+                    raise
+                time.sleep(REPLACE_EVERY)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+def update(path, change, wait: float = WAIT) -> dict:
+    """Read -> change(data) -> write, holding the lock. A missing file starts from empty(); an unreadable one raises
+    Unreadable and is left as it is; LockBusy when the lock isn't had within `wait`. Nothing is written on any error."""
+    with settings_file_lock(path, wait):
+        data = load(path)
+        if data is None:
+            data = empty()
+        change(data)
+        write_private(path, json.dumps(data, indent=2))
+        return data
 ```
 
-Use:
+Use (an app's own show lock):
 
 ```python
-with _write_lock, settings_file_lock(settings_file(), "stagehand"):
-    data = _load() or empty()
-    change(data)
-    write_private(settings_file(), json.dumps(data, indent=2))
+def set_app_show_lock(app_id: str, on: bool) -> None:
+    def change(d):
+        app = d.setdefault("apps", {}).setdefault(app_id, {})
+        app["showLock"] = bool(on)
+    with _write_lock:
+        update(settings_file(), change)   # LockBusy / Unreadable: say the switch wasn't saved
 ```
+
+A caller turns `LockBusy` and `Unreadable` into "couldn't be saved" for the person, as it would any other failed
+write. Replacing a damaged file (a person asked for it) is `write_private(settings_file(), json.dumps(empty()))` inside
+`settings_file_lock(...)`.
 
 ## Where it is implemented
 
 - macOS launcher: `JBTheatreTools/Sources/JBTheatreTools/SettingsFileLock.swift`, used by
-  `ClaudeSettingsFile.setSuiteShowLock` and `setAppShowLock`.
+  `ClaudeSettingsFile.setSuiteShowLock` and `setAppShowLock` (`ClaudeLink.swift`).
 - Windows launcher: `JBTheatreToolsWin/Core/SettingsFileLock.cs`, used by `ClaudeSettingsFile.SetSuiteShowLock` and
-  `SetAppShowLock`.
-- The macOS launcher's tests run the Python reference above, as a second process, against the Swift writer.
+  `SetAppShowLock` (`Core/ClaudeLink.cs`). Where tests run it on macOS it takes the same `flock` lock.
+- Both launchers' tests run the Python reference above as a second process against their own writer, where a Python
+  is available without installing anything.

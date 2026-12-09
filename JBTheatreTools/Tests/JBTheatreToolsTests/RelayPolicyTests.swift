@@ -1,7 +1,7 @@
 import XCTest
 @testable import JBTheatreTools
 
-/// F2: the invisible relay-URL override must be clamped to https on a jamesbreedon.com host, so a stray
+/// The invisible relay-URL override must be clamped to https on a jamesbreedon.com host, so a stray
 /// `defaults write` can't redirect the passphrase to an attacker (or crash the client with a bad URL).
 final class RelayPolicyTests: XCTestCase {
     func testAllowsHttpsJamesbreedonHosts() {

@@ -387,8 +387,14 @@ enum HeadlessTriggerHost {
             showLock: lockOn,
             turnShowLockOn: { source in
                 d.set(true, forKey: AppState.showLockKey)
-                if ClaudeSettingsFile.setSuiteShowLock(true, at: claude) { log("show lock on (\(source))") }
-                else { log("show lock on for the launcher only (\(source)): claude.json couldn't be written") }
+                // Recorded either way, so the warning below tells a failed write from a choice made in Stagehand.
+                if ClaudeSettingsFile.setSuiteShowLock(true, at: claude) {
+                    d.removeObject(forKey: SharedShowLock.waitingKey)
+                    log("show lock on (\(source))")
+                } else {
+                    d.set(true, forKey: SharedShowLock.waitingKey)
+                    log("show lock on for the launcher only (\(source)): claude.json couldn't be written")
+                }
                 return 0   // the hidden copy runs no downloads
             },
             apps: { apps },
@@ -402,11 +408,13 @@ enum HeadlessTriggerHost {
                 return LauncherActions.Facts(showLock: lockOn(), installed: installed, updates: 0, lastCheck: nil, version: deps.version)
             },
             log: log,
-            // From the two files as they are now, whoever wrote them: the launcher's settings have show lock on but
-            // claude.json doesn't (this copy's write failed, or the window's did earlier).
+            // From the files as they are now, whoever wrote them: the launcher's settings have show lock on but
+            // claude.json doesn't. "Couldn't turn on" only when a write failed (this copy's, or the window's earlier);
+            // otherwise it was turned off in Stagehand, and the warning says just that.
             showLockWarning: {
                 SharedShowLock.warningFor(launcherLock: d.bool(forKey: AppState.showLockKey),
-                                          shared: ClaudeSettingsFile.suiteShowLock(at: claude))
+                                          shared: ClaudeSettingsFile.suiteShowLock(at: claude),
+                                          waiting: d.object(forKey: SharedShowLock.waitingKey) as? Bool)
             },
             appsShowLock: { ClaudeSettingsFile.suiteShowLock(at: claude) == true })
     }

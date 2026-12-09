@@ -119,7 +119,8 @@ public static class DownloadAccess
     /// only) and the saved one isn't read. An explicit <c>--server-pass</c> goes to <c>--server</c> (else the built-in
     /// server) only over https, or plain http to this computer (127.0.0.1, ::1, localhost); anything else is refused, as is
     /// any other plain-http <c>--server</c>. No flags: a token goes direct to GitHub; else download-server mode uses the
-    /// built-in server, with the saved passphrase when it is the configured server and there is one.
+    /// built-in server, with the saved passphrase when it is the configured server and there is one; a built-in server (from a
+    /// <c>--catalog</c> file) that is plain http to another computer is refused like a plain-http <c>--server</c>.
     /// <paramref name="savedPassphrase"/> is only called when it may be sent (it reads the credential store).</summary>
     public static CliChoice ResolveCli(string? serverFlag, string? passFlag, string? token, string? authMode,
                                        string? builtInServer, string? configuredServer, Func<string?> savedPassphrase)
@@ -136,7 +137,8 @@ public static class DownloadAccess
             return ServerUrl.SecureEnough(server) ? SavedFor(server) : new CliChoice(null, null, Refused: ServerUrl.ServerRefused);
         }
         if (token == null && IsServer(authMode) && builtInServer != null)
-            return SavedFor(builtInServer);
+            // A --catalog file names the server here: plain http to another computer is refused as --server's would be.
+            return ServerUrl.SecureEnough(builtInServer) ? SavedFor(builtInServer) : new CliChoice(null, null, Refused: ServerUrl.CatalogRefused);
         return new CliChoice(null, null);
     }
 }

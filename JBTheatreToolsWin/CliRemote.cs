@@ -91,6 +91,9 @@ public static partial class Cli
     {
         using var client = HasAuth(token) ? MakeClient(token) : null;
         var apps = new JsonArray();
+        // The download server said it's busy: the apps after it aren't asked (status "busy", like the one that answered
+        // busy, which also carries the busy line), and the command exits 5 after printing the list.
+        string? busy = null;
         foreach (var app in catalog.Apps)
         {
             var o = new JsonObject
@@ -100,7 +103,8 @@ public static partial class Cli
                 // Every platform's file name, per edition: what another computer fetches for this one (--download).
                 ["assets"] = AssetsJson(app.Assets), ["editions"] = EditionsJson(app),
             };
-            if (client != null)
+            if (client != null && busy != null) o["status"] = ServerBusy.ListStatus;
+            else if (client != null)
             {
                 try
                 {
@@ -121,11 +125,22 @@ public static partial class Cli
                 {
                     o["status"] = DownloadAccess.ListStatusForRefusal(ServerConfigured, client.SendsCredential);
                 }
+                catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Busy)
+                {
+                    busy = ge.Message;
+                    o["status"] = ServerBusy.ListStatus;
+                    o["error"] = ge.Message;
+                }
                 catch (Exception ex) { o["status"] = "error"; o["error"] = ex.Message; }
             }
             apps.Add(o);
         }
         PrintJson(new JsonObject { ["schema"] = 1, ["platform"] = Platform.NativeKey, ["apps"] = apps });
+        if (busy != null)
+        {
+            Log.Write($"cli: --list --json stopped: the download server is busy ({busy})");
+            return Fail(ExitCode.Download, busy);
+        }
         return ExitCode.Ok;
     }
 

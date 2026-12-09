@@ -1,7 +1,7 @@
 import XCTest
 @testable import JBTheatreTools
 
-/// F3: after an `await`, a row must be addressed by id — a concurrent drag/Move can permute `rows`, so a
+/// After an `await`, a row must be addressed by id — a concurrent drag/Move can permute `rows`, so a
 /// captured index would write to the wrong app. `AppState.write` re-finds by id.
 final class RowUpdateTests: XCTestCase {
     private func app(_ id: String) -> CatalogApp {

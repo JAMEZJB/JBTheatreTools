@@ -1,157 +1,113 @@
 using System.Diagnostics;
-using System.Globalization;
-using System.Security.Cryptography;
-using System.Text;
 
 namespace JBTheatreTools;
 
 /// <summary>The lock every writer of a shared settings file takes around its read → modify → write → replace, so two
 /// writers in different processes (Stagehand, the apps, this launcher) never lose each other's edits. The protocol,
-/// with a Python copy for the apps, is in docs/settings-file-lock.md; keep the two in step.
+/// with Python reference code for the apps, is in docs/settings-file-lock.md; keep the two in step.
 /// <list type="bullet">
-/// <item><c>&lt;file&gt;.lock</c> next to the file, made by an exclusive create (<see cref="FileMode.CreateNew"/>),
-/// holding one line: <c>&lt;pid&gt; &lt;ISO-8601 UTC time&gt; &lt;writer&gt;</c>.</item>
-/// <item>Held only around the read → modify → write tmp → replace, then deleted (only if it is still ours).</item>
-/// <item>Waiters try again every 20 ms for up to 2 s. A lock older than 10 s (last write time) is stale: it is renamed
-/// to <c>&lt;file&gt;.lock.stale-&lt;random&gt;</c> and deleted, then the create is tried again.</item>
-/// <item>No lock within the wait: the write goes ahead without it (the operator is never blocked) and a warning names
-/// the lock file. Reads take no lock.</item>
+/// <item><c>&lt;file&gt;.lock</c> next to the file, opened (created if missing) and locked by the OS, tried every 20 ms
+/// within the wait. The file is never deleted and nothing is written in it; the OS drops the lock when the holder
+/// closes it or its process ends.</item>
+/// <item>Windows: opened ReadWrite, shared ReadWrite | Delete, then <see cref="FileStream.Lock"/>(0, 1): LockFile on byte
+/// 0, the same range Python's <c>msvcrt.locking(fd, LK_NBLCK, 1)</c> locks at position 0.</item>
+/// <item>Elsewhere (the tests on macOS), where <see cref="FileStream.Lock"/> isn't supported: opened with
+/// <see cref="FileShare.None"/>, which .NET takes as <c>flock(LOCK_EX | LOCK_NB)</c> on the file: the lock the macOS
+/// launcher and Python's <c>fcntl.flock</c> take.</item>
+/// <item>Held only around the read → modify → write tmp → replace. Not had within the wait (or the lock file can't be
+/// opened): nothing is written, the write fails and a warning says why. Reads take no lock.</item>
 /// </list></summary>
 public static class SettingsFileLock
 {
     public static readonly TimeSpan RetryEvery = TimeSpan.FromMilliseconds(20);
+    /// <summary>For a write a person made (off the UI thread): long enough for any holder's read → replace (the replace
+    /// retries inside the lock are at most <see cref="ClaudeSettingsFile.ReplaceTries"/> × 50 ms).</summary>
     public static readonly TimeSpan DefaultWait = TimeSpan.FromSeconds(2);
-    public static readonly TimeSpan StaleAfter = TimeSpan.FromSeconds(10);
-    /// <summary>For a write made on the UI thread every time the window comes forward: never a noticeable stall.</summary>
+    /// <summary>For a write on the UI thread when the window comes forward: never a noticeable stall.</summary>
     public static readonly TimeSpan QuickWait = TimeSpan.FromMilliseconds(60);
 
-    /// <summary>A lock this process made, and the line it wrote (how it knows the file is still its own when letting go).</summary>
-    public sealed record Held(string Path, string Line);
+    /// <summary>The lock, while held: the open lock file. Dispose lets go.</summary>
+    public sealed class Held : IDisposable
+    {
+        private FileStream? _stream;
+        public string Path { get; }
+
+        internal Held(FileStream stream, string path)
+        {
+            _stream = stream;
+            Path = path;
+        }
+
+        public void Dispose()
+        {
+            var s = Interlocked.Exchange(ref _stream, null);
+            if (s == null) return;
+            try { if (OperatingSystem.IsWindows()) s.Unlock(0, 1); }
+            catch (IOException) { }   // closing lets go anyway
+            finally { s.Dispose(); }
+        }
+    }
 
     public static string LockPath(string file) => file + ".lock";
 
-    /// <summary><c>&lt;pid&gt; &lt;ISO-8601 UTC time&gt; &lt;writer&gt;</c> and a newline.</summary>
-    public static string Line(string writer) =>
-        $"{Environment.ProcessId} {DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture)} {writer}\n";
-
     private static void DefaultWarn(string message) => Log.Warn("claude", message);
 
-    /// <summary>Runs <paramref name="body"/> holding the lock for <paramref name="file"/>. When the lock can't be had
-    /// within <paramref name="wait"/> (or can't be made at all) the body still runs, unlocked, and <paramref name="warn"/>
-    /// says so. The lock is let go whether the body succeeds or throws.</summary>
-    public static T With<T>(string file, Func<T> body, TimeSpan? wait = null, string writer = "launcher", Action<string>? warn = null)
+    /// <summary>Runs <paramref name="body"/> holding the lock for <paramref name="file"/> and lets go whether it returns
+    /// or throws. False (and the body never runs) when the lock can't be had within <paramref name="wait"/> or the lock
+    /// file can't be opened: <paramref name="warn"/> has said why. Otherwise the body's result.</summary>
+    public static bool With(string file, Func<bool> body, TimeSpan? wait = null, Action<string>? warn = null)
     {
-        warn ??= DefaultWarn;
-        var held = Acquire(file, wait ?? DefaultWait, writer, warn);
-        try { return body(); }
-        finally { if (held != null) Release(held, warn); }
+        using var held = Acquire(file, wait ?? DefaultWait, warn);
+        return held != null && body();
     }
 
-    /// <summary>The lock, or null after <paramref name="warn"/> when it couldn't be had (busy for the whole wait, or the
-    /// folder refuses it).</summary>
-    public static Held? Acquire(string file, TimeSpan wait, string writer = "launcher", Action<string>? warn = null)
+    /// <summary>The lock, or null after <paramref name="warn"/> (another writer held it for the whole wait, or the lock
+    /// file can't be opened: a missing drive, a folder that refuses it, a folder where the lock file should be).</summary>
+    public static Held? Acquire(string file, TimeSpan wait, Action<string>? warn = null)
     {
         warn ??= DefaultWarn;
-        var path = LockPath(Path.GetFullPath(file));
-        var name = Path.GetFileName(file);
-        var line = Line(writer);
-        try { Directory.CreateDirectory(Path.GetDirectoryName(path)!); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        var path = LockPath(System.IO.Path.GetFullPath(file));
+        var name = System.IO.Path.GetFileName(file);
+        try { Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
-            warn($"couldn't make {path} ({ex.Message}): writing {name} without the lock");
+            warn($"couldn't make the folder for {path} ({ex.Message}): {name} not written");
             return null;
         }
         var clock = Stopwatch.StartNew();
-        var bytes = Encoding.UTF8.GetBytes(line);
         while (true)
         {
+            FileStream? fs = null;
             try
             {
-                using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    fs.Write(bytes, 0, bytes.Length);
-                return new Held(path, line);
+                if (OperatingSystem.IsWindows())
+                {
+                    fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                    fs.Lock(0, 1);
+                }
+                else
+                {
+                    fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                }
+                return new Held(fs, path);
             }
-            catch (Exception ex) when (ex is DirectoryNotFoundException or PathTooLongException or DriveNotFoundException)
+            catch (Exception ex) when (ex is DirectoryNotFoundException or PathTooLongException or DriveNotFoundException
+                                           or UnauthorizedAccessException or NotSupportedException)
             {
-                warn($"couldn't make {path} ({ex.Message}): writing {name} without the lock");
+                fs?.Dispose();
+                warn($"couldn't open {path} ({ex.Message}): {name} not written");
                 return null;
             }
-            // The lock exists (IOException), or is being deleted: Windows refuses a create then (access denied). A folder
-            // that refuses every create looks the same, and ends after the wait like a busy lock.
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-            bool again = Age(path) is { } age && age > StaleAfter && BreakStale(path, age, warn);
-            if (clock.Elapsed >= wait)
+            // Held by another writer: the byte-range lock (Windows) or the flock (elsewhere) is refused, or another
+            // program has the file open without sharing for a moment. Tried again until the wait is over.
+            catch (IOException) { fs?.Dispose(); }
+            var left = wait - clock.Elapsed;
+            if (left <= TimeSpan.Zero)
             {
-                var holder = ReadLine(path);
-                warn($"{path} was held for {(int)clock.Elapsed.TotalMilliseconds} ms (by {(holder.Length == 0 ? "an unknown writer" : holder)}): "
-                     + $"writing {name} without the lock");
+                warn($"{path} was held by another writer for {(int)clock.Elapsed.TotalMilliseconds} ms: {name} not written");
                 return null;
             }
-            if (!again) Thread.Sleep(RetryEvery);
+            Thread.Sleep(left < RetryEvery ? left : RetryEvery);
         }
-    }
-
-    /// <summary>Deletes the lock only while it still says this process's line: a lock taken over meanwhile (we were
-    /// thought stale) belongs to its new holder.</summary>
-    public static void Release(Held held, Action<string>? warn = null)
-    {
-        warn ??= DefaultWarn;
-        string? found;
-        try { found = File.ReadAllText(held.Path, Encoding.UTF8); }
-        catch (FileNotFoundException) { found = null; }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { found = ""; }
-        if (found == held.Line)
-        {
-            try { File.Delete(held.Path); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { warn($"{held.Path} couldn't be deleted ({ex.Message})"); }
-        }
-        else if (found == null) warn($"{held.Path} was already gone when this write let go of it");
-        else warn($"{held.Path} was taken over by another writer while this one held it");
-    }
-
-    /// <summary>Time since the file was last written, or null when it isn't there.</summary>
-    public static TimeSpan? Age(string path)
-    {
-        try
-        {
-            var info = new FileInfo(path);
-            if (!info.Exists) return null;
-            return DateTime.UtcNow - info.LastWriteTimeUtc;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return TimeSpan.Zero; }
-    }
-
-    /// <summary>Renames a stale lock out of the way (atomic: of two waiters only one succeeds) and deletes it. If what
-    /// was renamed turns out to be fresh (a new lock was made between the age check and the rename) it is put back,
-    /// never over a newer one. True when the create should be tried again at once.</summary>
-    public static bool BreakStale(string path, TimeSpan age, Action<string>? warn = null)
-    {
-        warn ??= DefaultWarn;
-        var stale = path + ".stale-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
-        try { File.Move(path, stale, overwrite: false); }
-        catch (FileNotFoundException) { return true; }              // someone else broke it, or it was let go
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
-        var holder = ReadLine(stale);
-        if (Age(stale) is { } now && now <= StaleAfter)
-        {
-            try { File.Move(stale, path, overwrite: false); return true; }   // fails if a newer lock is there: that one stands
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-            TryDelete(stale);
-            return true;
-        }
-        TryDelete(stale);
-        warn($"removed a stale {path} ({(int)age.TotalSeconds} s old, left by {(holder.Length == 0 ? "an unknown writer" : holder)})");
-        return true;
-    }
-
-    private static void TryDelete(string path)
-    {
-        try { File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-    }
-
-    private static string ReadLine(string path)
-    {
-        try { return File.ReadAllText(path, Encoding.UTF8).Trim(); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return ""; }
     }
 }

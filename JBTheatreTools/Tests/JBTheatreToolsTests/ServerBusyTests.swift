@@ -58,6 +58,36 @@ final class ServerBusyTests: XCTestCase {
         XCTAssertEqual(ServerBusy.message(retryAfter: "3600"), "The download server is busy. Try again in 60 minutes.")
     }
 
+    func testExtremeRetryAfterValuesAreHeldToADayAndNeverOverflow() {
+        let day = "The download server is busy. Try again in 1440 minutes."
+        XCTAssertEqual(ServerBusy.maxSeconds, 86_400)
+        // Fits an Int but n + 59 would not: clamped before any arithmetic.
+        XCTAssertEqual(ServerBusy.seconds("9223372036854775800"), 86_400)
+        XCTAssertEqual(ServerBusy.message(retryAfter: "9223372036854775800"), day)
+        XCTAssertEqual(ServerBusy.message(retryAfter: "\(Int.max)"), day)
+        // Too long for any Int: a day too, not "a minute".
+        XCTAssertEqual(ServerBusy.message(retryAfter: "99999999999999999999999999"), day)
+        // A year reads as a day, not "in 525600 minutes".
+        XCTAssertEqual(ServerBusy.message(retryAfter: "31536000"), day)
+        XCTAssertEqual(ServerBusy.message(retryAfter: "86401"), day)
+        XCTAssertEqual(ServerBusy.message(retryAfter: "86400"), day)
+        XCTAssertEqual(ServerBusy.message(retryAfter: "86399"), day)
+        XCTAssertEqual(ServerBusy.message(retryAfter: "0000000000000000000000000090"), "The download server is busy. Try again in 90 seconds.")
+        // Negative, zero and anything that isn't plain ASCII digits: "a minute".
+        for odd in ["-1", "-9223372036854775808", "-99999999999999999999999", "0", "00000000000000000000000", "+30", "30s",
+                    "1e9", "0x10", "\u{0661}\u{0662}", "placeholder", "9223372036854775800 ", " 1 2"] {
+            let expected = odd == "9223372036854775800 " ? day : "The download server is busy. Try again in a minute."
+            XCTAssertEqual(ServerBusy.message(retryAfter: odd), expected, odd)
+        }
+    }
+
+    func testAnOverflowingRetryAfterOnTheWireIsADay() async throws {
+        let stand = try Stand(status: 429, headers: ["Retry-After: 9223372036854775800"])
+        defer { stand.stop() }
+        let error = await listError(stand)
+        XCTAssertEqual(error?.localizedDescription, "The download server is busy. Try again in 1440 minutes.")
+    }
+
     func testOnly429And503AndGitHubsRateLimit403AreBusy() {
         let limit = Data(#"{"message":"API rate limit exceeded for placeholder."}"#.utf8)
         XCTAssertNotNil(ServerBusy.classify(status: 429, retryAfter: nil, body: nil, direct: false, sentToken: false))
@@ -114,12 +144,45 @@ final class ServerBusyTests: XCTestCase {
         let dest = root.appendingPathComponent("busy-\(UUID().uuidString).zip")
         defer { try? FileManager.default.removeItem(at: dest) }
         do {
-            try await GitHubClient(serverBase: stand.base).downloadAsset(owner: "placeholder", repo: "demo", assetId: 1, to: dest)
+            try await GitHubClient(serverBase: stand.base).downloadReleaseFile(owner: "placeholder", repo: "demo",
+                                                                               asset: ReleaseAsset(id: 1, name: "Demo-macOS.zip", size: 0), to: dest)
             XCTFail("expected busy")
         } catch {
             XCTAssertEqual(error.localizedDescription, "The download server is busy. Try again in 20 seconds.")
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+    }
+
+    func testGitHubsRateLimit403OnAnAssetIsBusy() async throws {
+        // Straight to "GitHub" (a stand-in on 127.0.0.1): the 403's words are read, so the rate limit isn't a bare 403.
+        let limit = #"{"message":"API rate limit exceeded for placeholder.","documentation_url":"https://docs.github.com/rest"}"#
+        let stand = try LoopbackStand { _, _ in .init(403, text: limit) }
+        defer { stand.stop() }
+        let dir = try LoopbackStand.scratch(self, "asset-403")
+        let asset = ReleaseAsset(id: 7, name: "Demo-macOS.zip", size: 0)
+        let base = "http://127.0.0.1:\(stand.port)"
+        for (token, expected) in [("placeholder-token", ServerBusy.tokenLimit),
+                                  (nil, "The download server is busy. Try again in a minute.")] as [(String?, String)] {
+            let dest = dir.appendingPathComponent("demo.zip")
+            do {
+                try await GitHubClient(directBase: base, token: token).downloadReleaseFile(owner: "placeholder", repo: "demo", asset: asset, to: dest)
+                XCTFail("expected busy")
+            } catch {
+                guard case GitHubError.busy(let m) = error else { return XCTFail("expected busy, got \(error)") }
+                XCTAssertEqual(m, expected)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+        }
+        // A 403 that isn't about the rate limit stays a plain HTTP 403.
+        let forbidden = try LoopbackStand { _, _ in .init(403, text: #"{"message":"Forbidden"}"#) }
+        defer { forbidden.stop() }
+        do {
+            try await GitHubClient(directBase: "http://127.0.0.1:\(forbidden.port)", token: "placeholder-token")
+                .downloadReleaseFile(owner: "placeholder", repo: "demo", asset: asset, to: dir.appendingPathComponent("x.zip"))
+            XCTFail("expected HTTP 403")
+        } catch {
+            guard case GitHubError.http(403) = error else { return XCTFail("expected HTTP 403, got \(error)") }
+        }
     }
 
     // MARK: - What the launcher does with it

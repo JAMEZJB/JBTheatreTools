@@ -686,6 +686,11 @@ struct SettingsView: View {
             openCancel = nil
             switch result {
             case .success(let (opened, infos)):
+                // Cancel pressed after the unpacking finished but before this ran: still cancelled, nothing kept.
+                guard !cancel.isCancelled else {
+                    try? FileManager.default.removeItem(at: opened.folder)
+                    break
+                }
                 backupSheet = .restore(RestoreAllModel(opened: opened, apps: state.rows.map(\.app), targets: backupTargets(),
                                                        infos: infos))
             case .failure(let error as SuiteBackup.Failure):

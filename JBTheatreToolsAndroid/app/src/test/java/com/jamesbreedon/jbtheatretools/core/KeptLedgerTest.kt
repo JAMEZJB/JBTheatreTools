@@ -1,0 +1,259 @@
+package com.jamesbreedon.jbtheatretools.core
+
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+/**
+ * A downgrade's kept build and its record: written before Android is asked to remove the app, a retry once it's gone,
+ * still found by a launcher that stopped meanwhile, and never lost from the screen when the disk refuses a write.
+ * Synthetic files in a temporary folder; nothing reaches Android.
+ */
+class KeptLedgerTest {
+
+    @get:Rule val tmp = TemporaryFolder()
+
+    private val plan = SafeReinstall.Plan(
+        appId = "dmx", name = "DMX Tools", tag = "v1.2.0", from = "1.3.0-dev.2", lenient = false, devChannel = false,
+    )
+
+    private var now = 1_700_000_000_000L
+    private val day = 24 * 60 * 60 * 1000L
+
+    private fun build(dir: File, name: String = "dmx-v1.2.0-placeholder.apk"): StagedBuild {
+        val file = File(dir, name).apply { writeBytes(ByteArray(64) { 5 }) }
+        return StagedBuild("dmx", "v1.2.0", "DMXTools-1.2.0-android-arm64.apk", file, Sha256Sums.sha256Hex(file), "com.example.placeholder")
+    }
+
+    /** A store whose writes can be made to fail (a full disk). */
+    private class FlakyStore(val real: KeptBuildStore) : KeptLedger.Store by real {
+        var failSaves = false
+        override fun save(record: KeptBuild) {
+            if (failSaves) throw java.io.IOException("no space left (placeholder)")
+            real.save(record)
+        }
+    }
+
+    private fun ledger(store: KeptLedger.Store, log: MutableList<String> = mutableListOf()) = KeptLedger(store, { log += it }, { now })
+
+    // ── written before the removal ───────────────────────────────────────────
+
+    @Test fun theRecordBeforeTheRemovalAwaitsTheAnswer() {
+        val dir = tmp.newFolder("staged")
+        val staged = build(dir)
+        val l = ledger(KeptBuildStore(dir))
+        assertTrue(l.beforeRemoval(plan, "PICKED", staged))
+        val record = KeptBuildStore(dir).load().single()
+        assertTrue(record.awaitingRemoval)
+        assertEquals(staged.file.name, record.fileName)
+        assertEquals(staged.sha256, record.sha256)
+        assertEquals(KeptLedger.AWAITING_REASON, record.reason)
+        assertEquals(record, l.awaitingFor("dmx"))
+    }
+
+    @Test fun aRecordThatCantBeWrittenBeforeTheRemovalSaysSo() {
+        val dir = tmp.newFolder("staged")
+        val log = mutableListOf<String>()
+        val l = ledger(FlakyStore(KeptBuildStore(dir)).apply { failSaves = true }, log)
+        assertFalse(l.beforeRemoval(plan, "PICKED", build(dir)))
+        assertTrue(log.single().contains("couldn't write"))
+        assertNull("nothing in memory either: nothing may be removed", l.awaitingFor("dmx"))
+    }
+
+    /**
+     * The process stops at each point after the removal was asked: a fresh process (a new ledger over the same
+     * folder) finds the record, and the sweep keeps the build.
+     */
+    @Test fun aLauncherStoppedDuringTheRemoveDialogFindsTheBuildAfterwards() {
+        val dir = tmp.newFolder("staged")
+        val staged = build(dir)
+        ledger(KeptBuildStore(dir)).beforeRemoval(plan, "ROLL_BACK", staged)
+        // …the process dies while Android's dialog is up. Hours later the launcher opens again:
+        for (f in dir.listFiles()!!) f.setLastModified(System.currentTimeMillis() - 10 * 60 * 60 * 1000L)
+        KeptBuildStore(dir).sweep(6 * 60 * 60 * 1000L, System.currentTimeMillis())
+        assertTrue("the sweep never deletes a recorded build", staged.file.isFile)
+
+        val restarted = ledger(KeptBuildStore(dir))
+        val records = restarted.all()
+
+        // The person had said OK: the app is gone → the retry is offered.
+        val gone = KeptLedger.review(records, isInstalled = { false }, isInstalling = { false })
+        assertEquals(records, gone.nowRemoved)
+        val retry = restarted.nowRemoved(gone.nowRemoved.single())
+        assertFalse(retry.awaitingRemoval)
+        assertTrue(SafeReinstall.intact(retry.staged(dir)))
+        assertFalse(KeptBuildStore(dir).load().single().awaitingRemoval)
+
+        // Or the app is still there → it's offered as "Delete the kept v1.2.0" (awaiting), never deleted unasked.
+        val dir2 = tmp.newFolder("staged2")
+        val staged2 = build(dir2)
+        ledger(KeptBuildStore(dir2)).beforeRemoval(plan, "ROLL_BACK", staged2)
+        val still = KeptLedger.review(ledger(KeptBuildStore(dir2)).all(), isInstalled = { true }, isInstalling = { false })
+        assertEquals(1, still.offered.size)
+        assertTrue(still.offered.single().awaitingRemoval)
+        assertEquals(emptyList<KeptBuild>(), still.discard)
+        assertTrue(staged2.file.isFile)
+    }
+
+    /** Stands for the process stopping: nothing after it runs (an Error, so no `catch (e: Exception)` takes it). */
+    private class ProcessStopped : Error("the launcher's process stopped (placeholder)")
+
+    @Test fun aLauncherStoppedDuringTheWaitForTheFrontOrTheInstallDialogOffersTheRetry() = runBlocking {
+        for (where in listOf("front", "install")) {
+            val dir = tmp.newFolder("staged-$where")
+            val store = KeptBuildStore(dir)
+            val l = ledger(store)
+            var installed: String? = "1.3.0-dev.2"
+            val device = object : SafeReinstall.Device {
+                override fun snapshot(appId: String) = SafeReinstall.Snapshot(installed, canInstall = true, showLock = false, devChannel = false)
+                override suspend fun awaitForeground(appId: String): SafeReinstall.Foreground {
+                    if (installed == null && where == "front") {
+                        assertFalse("the app is gone: the record already offers the retry", store.load().single().awaitingRemoval)
+                        throw ProcessStopped()
+                    }
+                    return SafeReinstall.Foreground.IN_FRONT
+                }
+                override fun keepBeforeRemoval(plan: SafeReinstall.Plan, staged: StagedBuild) {
+                    check(l.beforeRemoval(plan, "PICKED", staged))
+                }
+                override fun keepForRetry(plan: SafeReinstall.Plan, staged: StagedBuild) {
+                    l.keep(plan, "PICKED", staged, "the install hadn't finished", awaitingRemoval = false)
+                }
+                override fun requestRemoval(plan: SafeReinstall.Plan) {
+                    assertTrue("written before the removal", store.load().single().awaitingRemoval)
+                }
+                override suspend fun awaitRemoval(appId: String): SafeReinstall.Removal { installed = null; return SafeReinstall.Removal.REMOVED }
+                override suspend fun install(plan: SafeReinstall.Plan, staged: StagedBuild): InstallResult {
+                    assertFalse(store.load().single().awaitingRemoval)
+                    throw ProcessStopped()   // while Android's install dialog is up
+                }
+                override fun discard(staged: StagedBuild) { l.drop(staged.file.name); staged.file.delete() }
+            }
+            val flow = SafeReinstall(
+                resolver = { SafeReinstall.Target("v1.2.0", "DMXTools-1.2.0-android-arm64.apk", 64) },
+                downloader = { p, _ -> build(dir).let { StagedBuild(p.appId, it.tag, it.assetName, it.file) } },
+                verifier = { _, _, st -> st.copy(sha256 = Sha256Sums.sha256Hex(st.file), packageName = "com.example.placeholder") },
+                device = device, isCancellation = { false }, describe = { it.message ?: "x" },
+            )
+            try { flow.run(plan); fail("expected the stop") } catch (_: ProcessStopped) { }
+
+            // A fresh process: the app is gone, the checked build is offered to install.
+            val review = KeptLedger.review(ledger(KeptBuildStore(dir)).all(), isInstalled = { false }, isInstalling = { false })
+            assertEquals(where, "v1.2.0", review.offered.single().tag)
+            assertTrue(where, SafeReinstall.intact(review.offered.single().staged(dir)))
+        }
+    }
+
+    // ── the outcome's record (what reported() keeps) ─────────────────────────
+
+    @Test fun afterTheOutcomeARetryOrAnUnansweredRemovalIsKept() {
+        val dir = tmp.newFolder("staged")
+        val staged = build(dir)
+        val l = ledger(KeptBuildStore(dir))
+        l.afterOutcome(plan, "PICKED", SafeReinstall.Outcome.NotInstalled(staged, "the install was cancelled", InstallResult.CANCELLED))
+        assertEquals("the install was cancelled", l.all().single().reason)
+        assertFalse(l.all().single().awaitingRemoval)
+
+        l.afterOutcome(plan, "PICKED", SafeReinstall.Outcome.Unanswered(staged, "Android hasn't answered yet"))
+        assertTrue(l.all().single().awaitingRemoval)
+
+        // Installed / Kept / Lost write nothing (the discard already dropped the record).
+        l.drop(staged.file.name)
+        l.afterOutcome(plan, "PICKED", SafeReinstall.Outcome.Installed("v1.2.0"))
+        l.afterOutcome(plan, "PICKED", SafeReinstall.Outcome.Kept(SafeReinstall.Why.CANCELLED, "cancelled"))
+        l.afterOutcome(plan, "PICKED", SafeReinstall.Outcome.Lost("v1.2.0", "gone"))
+        assertEquals(emptyList<KeptBuild>(), l.all())
+    }
+
+    @Test fun aRetryThatCantBeWrittenStaysOnScreenAndARereadNeverReplacesIt() {
+        val dir = tmp.newFolder("staged")
+        val staged = build(dir)
+        val store = FlakyStore(KeptBuildStore(dir))
+        val log = mutableListOf<String>()
+        val l = ledger(store, log)
+        assertTrue(l.beforeRemoval(plan, "PICKED", staged))   // on disk: awaiting
+        store.failSaves = true
+        assertFalse(l.keep(plan, "PICKED", staged, "the install was cancelled", awaitingRemoval = false))
+        assertTrue(log.last().contains("couldn't keep"))
+
+        // The disk still says "awaiting"; every re-read gives the retry the screen is showing.
+        assertTrue(KeptBuildStore(dir).load().single().awaitingRemoval)
+        repeat(2) {
+            val r = l.all().single()
+            assertFalse(r.awaitingRemoval)
+            assertEquals("the install was cancelled", r.reason)
+        }
+        val review = KeptLedger.review(l.all(), isInstalled = { false }, isInstalling = { false })
+        assertEquals("offered as a retry, not turned back into an awaiting one", 1, review.offered.size)
+
+        // Once a write works again, the disk catches up and memory lets go.
+        store.failSaves = false
+        assertTrue(l.keep(plan, "PICKED", staged, "the install didn't finish", awaitingRemoval = false))
+        assertEquals("the install didn't finish", KeptBuildStore(dir).load().single().reason)
+        l.discard(l.all().single())
+        assertEquals(emptyList<KeptBuild>(), l.all())
+        assertFalse(staged.file.exists())
+    }
+
+    // ── a second attempt, a late answer, the expiry ──────────────────────────
+
+    @Test fun aLateNotRemovedDropsOnlyThatAttemptsRecord() {
+        val dir = tmp.newFolder("staged")
+        val l = ledger(KeptBuildStore(dir))
+        val newer = build(dir, "dmx-newer-placeholder.apk")
+        l.beforeRemoval(plan, "PICKED", newer)
+        l.dropAwaiting("dmx", "dmx-older-placeholder.apk")
+        assertNotNull("another attempt's record is never touched", l.awaitingFor("dmx"))
+        l.dropAwaiting("dmx", newer.file.name)
+        assertNull(l.awaitingFor("dmx"))
+        assertFalse(newer.file.exists())
+    }
+
+    @Test fun anAwaitingRecordExpiresAfterSevenDays() {
+        val dir = tmp.newFolder("staged")
+        val l = ledger(KeptBuildStore(dir))
+        l.beforeRemoval(plan, "PICKED", build(dir))
+        val record = l.all().single()
+        assertTrue(record.holdsApp(now))
+        now += 7 * day - 1
+        assertNotNull("still waiting: a second downgrade is refused", l.awaitingFor("dmx"))
+        assertTrue("Update all still leaves it alone", record.holdsApp(now))
+        now += 1
+        assertNull("expired: no longer refuses a downgrade", l.awaitingFor("dmx"))
+        assertFalse("expired: Update all no longer skips the app", record.holdsApp(now))
+        // It is still there to delete ("Delete the kept v1.2.0"), and still a retry should the app turn out gone.
+        assertEquals(1, KeptLedger.review(l.all(), { true }, { false }).offered.size)
+        assertEquals(1, KeptLedger.review(l.all(), { false }, { false }).nowRemoved.size)
+        // A retry (not awaiting) always holds the app: it installs that exact version, never "the latest".
+        assertTrue(record.copy(awaitingRemoval = false).holdsApp(now + 365 * day))
+    }
+
+    @Test fun reviewSortsEveryCase() {
+        fun rec(app: String, awaiting: Boolean) = KeptBuild(
+            appId = app, name = app, tag = "v1.0.0", assetName = "a.apk", sha256 = "00", fileName = "$app-placeholder.apk",
+            from = "1.1.0", kind = "PICKED", awaitingRemoval = awaiting,
+        )
+        val installedAgain = rec("a", awaiting = false)
+        val retry = rec("b", awaiting = false)
+        val removedAfterAll = rec("c", awaiting = true)
+        val stillThere = rec("d", awaiting = true)
+        val running = rec("e", awaiting = true)
+        val r = KeptLedger.review(
+            listOf(installedAgain, retry, removedAfterAll, stillThere, running),
+            isInstalled = { it == "a" || it == "d" || it == "e" },
+            isInstalling = { it == "e" },
+        )
+        assertEquals(listOf(installedAgain), r.discard)
+        assertEquals(listOf(retry, stillThere), r.offered)
+        assertEquals(listOf(removedAfterAll), r.nowRemoved)
+        assertEquals(listOf("e"), r.running)
+    }
+}

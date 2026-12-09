@@ -81,6 +81,10 @@ class SafeReinstallTest {
         /** False = the launcher never comes back to the front. */
         var inFront: Boolean = true,
     ) : SafeReinstall.Device {
+        /** How each wait for the front ends, in turn (then [inFront] decides). */
+        val fronts = ArrayDeque<SafeReinstall.Foreground>()
+        /** Thrown by [keepBeforeRemoval] (the record couldn't be written). */
+        var recordFails = false
         val discarded = mutableListOf<File>()
         var removals = 0
         var installs = 0
@@ -94,7 +98,18 @@ class SafeReinstallTest {
             return SafeReinstall.Snapshot(installed, canInstall, showLock, devChannel, cancelRequested)
         }
 
-        override suspend fun awaitForeground(appId: String): Boolean = inFront
+        override suspend fun awaitForeground(appId: String): SafeReinstall.Foreground {
+            calls += "front"
+            return fronts.removeFirstOrNull()
+                ?: if (inFront) SafeReinstall.Foreground.IN_FRONT else SafeReinstall.Foreground.GAVE_UP
+        }
+
+        override fun keepBeforeRemoval(plan: SafeReinstall.Plan, staged: StagedBuild) {
+            calls += "record awaiting ${staged.tag}"
+            if (recordFails) throw IllegalStateException("disk full (placeholder)")
+        }
+
+        override fun keepForRetry(plan: SafeReinstall.Plan, staged: StagedBuild) { calls += "record retry ${staged.tag}" }
 
         override fun requestRemoval(plan: SafeReinstall.Plan) {
             removals++; calls += "remove ${plan.appId}"; onRemovalRequested()
@@ -127,11 +142,13 @@ class SafeReinstallTest {
         downloader: SafeReinstall.Downloader = FakeDownloader(),
         verifier: SafeReinstall.Verifier = FakeVerifier(),
         device: SafeReinstall.Device,
+        recheck: SafeReinstall.Recheck? = null,
     ) = SafeReinstall(
         resolver, downloader, verifier, device,
         isCancellation = { it is Cancelled },
         describe = { it.message ?: "failed" },
         onStep = { steps += it },
+        recheck = recheck,
     )
 
     private fun stagedFiles(): List<File> = tmp.root.listFiles()?.filter { it.isFile }.orEmpty()
@@ -160,7 +177,7 @@ class SafeReinstallTest {
         )
         assertEquals(
             listOf("resolve v1.2.0", "download DMXTools-1.2.0-android-arm64.apk", "verify DMXTools-1.2.0-android-arm64.apk",
-                "remove dmx", "install v1.2.0"),
+                "front", "record awaiting v1.2.0", "remove dmx", "record retry v1.2.0", "front", "install v1.2.0"),
             calls,
         )
         assertEquals(1, device.removals)
@@ -312,7 +329,7 @@ class SafeReinstallTest {
         calls.clear()
         val again = flow(device = device).retry(plan, outcome.staged)
         assertEquals(SafeReinstall.Outcome.Installed("v1.2.0"), again)
-        assertEquals(listOf("install v1.2.0"), calls)
+        assertEquals(listOf("front", "install v1.2.0"), calls)
     }
 
     @Test fun noAnswerButTheAppIsGoneAnywayInstallsTheBuild() = runBlocking {
@@ -322,12 +339,17 @@ class SafeReinstallTest {
         assertEquals(1, device.installs)
     }
 
-    @Test fun cancelledRightBeforeTheRemovalAsksForNoRemoval() = runBlocking {
+    @Test fun aCallerCancelledDuringThePrepareStillDiscardsTheDownload() = runBlocking {
         val device = FakeDevice()
         lateinit var job: Deferred<SafeReinstall.Outcome>
-        // Cancelled during the last check (no suspension point after it): only the ensureActive() can catch it.
-        device.onSnapshot = { job.cancel() }
-        job = async { flow(device = device).run(plan) }
+        val wrapped = object : SafeReinstall.Device by device {
+            override suspend fun awaitForeground(appId: String): SafeReinstall.Foreground {
+                job.cancel()
+                delay(10_000)   // cancelled here: never actually waited
+                return SafeReinstall.Foreground.IN_FRONT
+            }
+        }
+        job = async { flow(device = wrapped).run(plan) }
         try {
             job.await()
             fail("expected the cancellation")
@@ -338,6 +360,157 @@ class SafeReinstallTest {
         assertEquals("1.3.0-dev.2", device.installed)
         assertEquals("the checked build is discarded", 1, device.discarded.size)
         assertEquals(emptyList<File>(), stagedFiles())
+    }
+
+    /**
+     * The real guard (the screen's coroutine never reaches the detached work): a screen that goes away asks for a
+     * Cancel through [ReinstallWaits.detached], and the removal re-checks the [CancelGate] at the point of no return.
+     */
+    @Test fun aScreenThatGoesAwayBeforeTheRemovalStopsItThroughTheCancelGate() = runBlocking {
+        val gate = CancelGate()
+        val device = FakeDevice()
+        val atConfirm = CompletableDeferred<Unit>()
+        val goOn = CompletableDeferred<Unit>()
+        val guarded = object : SafeReinstall.Device by device {
+            override fun snapshot(appId: String) = device.snapshot(appId)   // without the Cancel: only the gate sees it
+            override suspend fun awaitForeground(appId: String): SafeReinstall.Foreground {
+                atConfirm.complete(Unit)
+                goOn.await()
+                return SafeReinstall.Foreground.IN_FRONT
+            }
+            override fun requestRemoval(plan: SafeReinstall.Plan) {
+                if (!gate.beginRemoval(plan.appId, blocked = false)) throw Cancelled()
+                device.requestRemoval(plan)
+            }
+        }
+        val work = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        var outcome: SafeReinstall.Outcome? = null
+        val screen = async(kotlinx.coroutines.Dispatchers.Default) {
+            ReinstallWaits.detached(work, onCallerGone = { gate.requestCancel("dmx") }) {
+                flow(device = guarded).run(plan).also { outcome = it }
+            }
+        }
+        atConfirm.await()
+        screen.cancel()                     // Back: the screen's coroutine goes
+        try { screen.await() } catch (_: CancellationException) { }
+        assertTrue("the screen's Cancel reached the gate", gate.isRequested("dmx"))
+        goOn.complete(Unit)                 // the detached work carries on to the removal…
+        work.coroutineContext[kotlinx.coroutines.Job]!!.children.forEach { it.join() }
+        assertKept(outcome!!, device, SafeReinstall.Why.CANCELLED)   // …which the gate refuses
+        assertFalse(gate.isRemoving("dmx"))
+    }
+
+    @Test fun aCancelAfterTheRemovalWasAskedIsIgnoredByTheGate() {
+        val gate = CancelGate()
+        assertTrue(gate.beginRemoval("dmx", blocked = false))
+        gate.requestCancel("dmx")
+        assertFalse("nothing can take the removal back", gate.isRequested("dmx"))
+        gate.finish("dmx")
+        assertFalse(gate.isRemoving("dmx"))
+        gate.requestCancel("dmx")
+        assertFalse("show lock blocks the removal", gate.beginRemoval("other", blocked = true))
+        assertFalse("a Cancel that got in first wins", gate.beginRemoval("dmx", blocked = false))
+    }
+
+    // ── the kept build's record ────────────────────────────────────────────────
+
+    @Test fun theRecordIsWrittenBeforeTheRemovalAndBecomesARetryBeforeTheInstallDialog() = runBlocking {
+        val device = FakeDevice()
+        flow(device = device).run(plan)
+        val awaiting = calls.indexOf("record awaiting v1.2.0")
+        val removed = calls.indexOf("remove dmx")
+        val retry = calls.indexOf("record retry v1.2.0")
+        val installed = calls.indexOf("install v1.2.0")
+        assertTrue(calls.toString(), awaiting in 0 until removed)
+        assertTrue(calls.toString(), retry in (removed + 1) until installed)
+        // The wait for the front comes after the retry record: a launcher stopped there still has it.
+        assertTrue(calls.toString(), calls.subList(retry, installed).contains("front"))
+    }
+
+    @Test fun aRecordThatCantBeWrittenRemovesNothing() = runBlocking {
+        val device = FakeDevice().apply { recordFails = true }
+        val outcome = flow(device = device).run(plan)
+        assertKept(outcome, device, SafeReinstall.Why.REFUSED)
+        assertTrue((outcome as SafeReinstall.Outcome.Kept).reason.contains("nothing was removed"))
+    }
+
+    @Test fun aNotRemovedAnswerWritesNoRetryRecord() = runBlocking {
+        val device = FakeDevice(answer = SafeReinstall.Removal.NOT_REMOVED)
+        flow(device = device).run(plan)
+        assertFalse(calls.contains("record retry v1.2.0"))
+        assertEquals("the build (and its record) are discarded", 1, device.discarded.size)
+    }
+
+    // ── a retry ────────────────────────────────────────────────────────────────
+
+    private suspend fun keptForRetry(device: FakeDevice): StagedBuild {
+        device.installResults = ArrayDeque(listOf(InstallResult.CANCELLED))
+        val outcome = flow(device = device).run(plan) as SafeReinstall.Outcome.NotInstalled
+        calls.clear()
+        return outcome.staged
+    }
+
+    @Test fun aCancelDuringARetrysWaitForTheFrontStopsTheInstall() = runBlocking {
+        val device = FakeDevice()
+        val staged = keptForRetry(device)
+        device.fronts += SafeReinstall.Foreground.STOPPED
+        val again = flow(device = device).retry(plan, staged)
+        assertTrue("expected NotInstalled, got $again", again is SafeReinstall.Outcome.NotInstalled)
+        again as SafeReinstall.Outcome.NotInstalled
+        assertEquals("the install was cancelled", again.reason)
+        assertEquals(InstallResult.CANCELLED, again.result)
+        assertFalse("nothing went to the installer", calls.any { it.startsWith("install") })
+        assertTrue("the kept build stays for another try", staged.file.isFile)
+    }
+
+    @Test fun aCancelAlreadyAskedForStopsARetryBeforeAnything() = runBlocking {
+        val device = FakeDevice()
+        val staged = keptForRetry(device)
+        device.cancelRequested = true
+        val again = flow(device = device).retry(plan, staged) as SafeReinstall.Outcome.NotInstalled
+        assertEquals("the install was cancelled", again.reason)
+        assertEquals(emptyList<String>(), calls.filter { it.startsWith("install") || it == "front" })
+    }
+
+    @Test fun showLockDuringARetrysWaitSaysSo() = runBlocking {
+        val device = FakeDevice()
+        val staged = keptForRetry(device)
+        val wrapped = object : SafeReinstall.Device by device {
+            override suspend fun awaitForeground(appId: String): SafeReinstall.Foreground {
+                device.showLock = true
+                return SafeReinstall.Foreground.STOPPED
+            }
+        }
+        val again = flow(device = wrapped).retry(plan, staged) as SafeReinstall.Outcome.NotInstalled
+        assertEquals("show lock is on", again.reason)
+        assertEquals("only the first attempt reached the installer", 1, device.installs)
+    }
+
+    @Test fun aRetryIsCheckedAgainBeyondItsRecordBeforeItInstalls() = runBlocking {
+        val device = FakeDevice()
+        val staged = keptForRetry(device)
+        val seen = mutableListOf<String>()
+        val again = flow(device = device, recheck = { p, s -> seen += "${p.tag} ${s.file.name}" }).retry(plan, staged)
+        assertEquals(SafeReinstall.Outcome.Installed("v1.2.0"), again)
+        assertEquals(listOf("v1.2.0 ${staged.file.name}"), seen)
+    }
+
+    @Test fun aRetryThatFailsItsSecondCheckIsDeletedNotInstalled() = runBlocking {
+        val device = FakeDevice()
+        val staged = keptForRetry(device)
+        val again = flow(device = device, recheck = { _, _ -> throw IllegalStateException("checksum mismatch (placeholder)") })
+            .retry(plan, staged)
+        assertTrue("expected Lost, got $again", again is SafeReinstall.Outcome.Lost)
+        assertTrue((again as SafeReinstall.Outcome.Lost).reason, again.reason.contains("checksum mismatch"))
+        assertFalse(calls.any { it.startsWith("install") })
+        assertFalse(staged.file.exists())
+    }
+
+    @Test fun theFirstAttemptIsNotCheckedTwice() = runBlocking {
+        val device = FakeDevice()
+        var rechecks = 0
+        assertEquals(SafeReinstall.Outcome.Installed("v1.2.0"), flow(device = device, recheck = { _, _ -> rechecks++ }).run(plan))
+        assertEquals("the build was verified moments ago", 0, rechecks)
     }
 
     @Test fun aCallerCancelledOnceTheRemovalWasAskedDoesNotStrandTheApp() = runBlocking {
@@ -387,7 +560,7 @@ class SafeReinstallTest {
         calls.clear()
         val again = flow(device = device).retry(plan, outcome.staged)
         assertEquals(SafeReinstall.Outcome.Installed("v1.2.0"), again)
-        assertEquals(listOf("install v1.2.0"), calls)
+        assertEquals(listOf("front", "install v1.2.0"), calls)
         assertEquals(1, device.removals)
         assertFalse(outcome.staged.file.exists())
     }

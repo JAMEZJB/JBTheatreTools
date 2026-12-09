@@ -278,8 +278,8 @@ final class DownloadServerAccessTests: XCTestCase {
         defer { stand.stop() }
         let dest = try scratch().appendingPathComponent("SHA256SUMS.minisig")
         do {
-            try await GitHubClient(serverBase: stand.base).downloadAsset(owner: "example", repo: "demo", assetId: 1, to: dest,
-                                                                         maxBytes: DownloadLimits.signatureMax, name: "SHA256SUMS.minisig")
+            try await GitHubClient(serverBase: stand.base).downloadReleaseFile(owner: "example", repo: "demo",
+                                                                               asset: ReleaseAsset(id: 1, name: "SHA256SUMS.minisig", size: 0), to: dest)
             XCTFail("expected HTTP 500")
         } catch {
             guard case GitHubError.http(500) = error else { return XCTFail("expected HTTP 500, got \(error)") }
@@ -292,8 +292,8 @@ final class DownloadServerAccessTests: XCTestCase {
         defer { stand.stop() }
         let dest = try scratch().appendingPathComponent("SHA256SUMS.minisig")
         do {
-            try await GitHubClient(serverBase: stand.base).downloadAsset(owner: "example", repo: "demo", assetId: 1, to: dest,
-                                                                         maxBytes: DownloadLimits.signatureMax, name: "SHA256SUMS.minisig")
+            try await GitHubClient(serverBase: stand.base).downloadReleaseFile(owner: "example", repo: "demo",
+                                                                               asset: ReleaseAsset(id: 1, name: "SHA256SUMS.minisig", size: 0), to: dest)
             XCTFail("expected a refusal")
         } catch {
             XCTAssertTrue(error is DownloadLimits.TooLarge, "\(error)")
@@ -306,9 +306,8 @@ final class DownloadServerAccessTests: XCTestCase {
         let stand = try Stand(status: 200, body: "untrusted comment: placeholder")
         defer { stand.stop() }
         let dest = try scratch().appendingPathComponent("SHA256SUMS.minisig")
-        try await GitHubClient(serverBase: stand.base).downloadAsset(owner: "example", repo: "demo", assetId: 1, to: dest,
-                                                                     maxBytes: DownloadLimits.maxFor("SHA256SUMS.minisig", listedSize: 0),
-                                                                     name: "SHA256SUMS.minisig")
+        try await GitHubClient(serverBase: stand.base).downloadReleaseFile(owner: "example", repo: "demo",
+                                                                           asset: ReleaseAsset(id: 1, name: "SHA256SUMS.minisig", size: 0), to: dest)
         XCTAssertEqual(try Data(contentsOf: dest), Data("untrusted comment: placeholder".utf8))
     }
 

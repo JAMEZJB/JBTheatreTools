@@ -21,8 +21,8 @@ class InstallResultReceiver : BroadcastReceiver() {
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         val sessionKey = intent.getStringExtra(EXTRA_SESSION_KEY).orEmpty()
         val packageName = intent.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME)
-        when (status) {
-            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+        when (stateOf(status, intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE))) {
+            State.NEEDS_CONFIRMATION -> {
                 @Suppress("DEPRECATION")
                 val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
                 // An automatic update never pops a dialog: the installer abandons the session and leaves it for later.
@@ -33,15 +33,19 @@ class InstallResultReceiver : BroadcastReceiver() {
                 emit(Event(sessionKey, State.NEEDS_CONFIRMATION, packageName, null))
             }
 
-            PackageInstaller.STATUS_SUCCESS ->
+            State.SUCCEEDED ->
                 emit(Event(sessionKey, State.SUCCEEDED, packageName, null))
 
-            else -> {
+            State.CANCELLED -> {
+                // The user cancelled the system's dialog (or backed out of it): not a failure.
+                val detail = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "cancelled (status $status)"
+                emit(Event(sessionKey, State.CANCELLED, packageName, null, detail))
+            }
+
+            State.FAILED -> {
                 val detail = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
                     ?: "install failed (status $status)"
-                // The user cancelled the system's install dialog (or backed out of it): not a failure.
-                if (isUserCancel(status, detail)) emit(Event(sessionKey, State.CANCELLED, packageName, null, detail))
-                else emit(Event(sessionKey, State.FAILED, packageName, messageFor(status), detail))
+                emit(Event(sessionKey, State.FAILED, packageName, messageFor(status), detail))
             }
         }
     }
@@ -69,6 +73,14 @@ class InstallResultReceiver : BroadcastReceiver() {
 
         private fun emit(event: Event) {
             _events.tryEmit(event)
+        }
+
+        /** What a session's (or a removal's) raw [status] means; [detail] is Android's own status text. */
+        fun stateOf(status: Int, detail: String?): State = when {
+            status == PackageInstaller.STATUS_PENDING_USER_ACTION -> State.NEEDS_CONFIRMATION
+            status == PackageInstaller.STATUS_SUCCESS -> State.SUCCEEDED
+            isUserCancel(status, detail) -> State.CANCELLED
+            else -> State.FAILED
         }
 
         fun isUserCancel(status: Int, detail: String?): Boolean =

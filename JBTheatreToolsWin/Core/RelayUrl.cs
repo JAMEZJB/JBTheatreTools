@@ -34,6 +34,8 @@ public static class ServerUrl
         "--server-pass is only sent over https (or plain http to this computer: 127.0.0.1, ::1 or localhost). Use an https --server.";
     public const string ServerRefused =
         "--server must be an https address (plain http only to this computer: 127.0.0.1, ::1 or localhost).";
+    public const string CatalogRefused =
+        "The download server named by --catalog must be an https address (plain http only to this computer: 127.0.0.1, ::1 or localhost).";
 
     /// <summary>Scheme + host + port + path, normalised: scheme and host lower-cased, the scheme's default port dropped,
     /// trailing slashes dropped (a query, if any, kept as it is). Null when <paramref name="raw"/> isn't an absolute http
@@ -59,19 +61,43 @@ public static class ServerUrl
         return x != null && y != null && string.Equals(x, y, StringComparison.Ordinal);
     }
 
-    /// <summary>This computer: 127.0.0.1, ::1 or localhost.</summary>
+    /// <summary>This computer, written exactly one of three ways: 127.0.0.1, ::1 (in brackets in an address) or
+    /// localhost, in any case. Other spellings of the same address (0:0:0:0:0:0:0:1, 127.1, a trailing dot) are not: the
+    /// Mac compares the host as written, and the two must refuse the same addresses.</summary>
     public static bool IsLoopbackHost(string host)
     {
         var h = host.Trim('[', ']').ToLowerInvariant();
         return h is "127.0.0.1" or "::1" or "localhost";
     }
 
-    /// <summary>https, or plain http to this computer (the tests' stand-ins). Anything else (plain http to another host,
-    /// another scheme, not an address) is not.</summary>
+    /// <summary>The host of an absolute address as it is written (no normalising: .NET's parsed host turns
+    /// [0:0:0:0:0:0:0:1] into [::1] and 127.1 into 127.0.0.1). Null when there is none.</summary>
+    internal static string? HostAsWritten(string raw)
+    {
+        int scheme = raw.IndexOf("://", StringComparison.Ordinal);
+        if (scheme < 0) return null;
+        var rest = raw[(scheme + 3)..];
+        int end = rest.IndexOfAny(new[] { '/', '?', '#', '\\' });
+        var authority = end < 0 ? rest : rest[..end];
+        authority = authority[(authority.LastIndexOf('@') + 1)..];
+        if (authority.StartsWith('['))
+        {
+            int close = authority.IndexOf(']');
+            return close < 0 ? null : authority[..(close + 1)];
+        }
+        int colon = authority.IndexOf(':');
+        return colon < 0 ? authority : authority[..colon];
+    }
+
+    /// <summary>https, or plain http to this computer (the tests' stand-ins) written as 127.0.0.1, [::1] or localhost.
+    /// Anything else (plain http to another host or another spelling of this one, another scheme, not an address) is
+    /// not.</summary>
     public static bool SecureEnough(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw) || !Uri.TryCreate(raw.Trim(), UriKind.Absolute, out var u)) return false;
         if (string.IsNullOrEmpty(u.Host)) return false;
-        return u.Scheme == Uri.UriSchemeHttps || (u.Scheme == Uri.UriSchemeHttp && IsLoopbackHost(u.Host));
+        if (u.Scheme == Uri.UriSchemeHttps) return true;
+        return u.Scheme == Uri.UriSchemeHttp && IsLoopbackHost(u.Host)
+               && HostAsWritten(raw.Trim()) is { } written && IsLoopbackHost(written);
     }
 }

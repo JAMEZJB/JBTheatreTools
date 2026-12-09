@@ -31,11 +31,25 @@ data class KeptBuild(
     val devChannel: Boolean = false,
     /** Why the install didn't finish, for the wording. */
     val reason: String = "",
-    /** Android never answered the removal: the app may still be installed (the retry is offered once it's gone). */
+    /**
+     * Android has been asked to remove the app and its answer isn't known (it is written just BEFORE the removal is
+     * asked, so a launcher that stops meanwhile still finds it): the app may still be installed, and the retry is
+     * offered once it's gone.
+     */
     val awaitingRemoval: Boolean = false,
     val savedAt: Long = 0,
 ) {
     fun plan(): SafeReinstall.Plan = SafeReinstall.Plan(appId, name, tag, from, lenient, devChannel)
+
+    /**
+     * Still waiting for Android's answer, and not for so long that it can't be waiting any more: a second downgrade of
+     * the app is refused meanwhile, and Update all leaves the app alone. After [AWAITING_EXPIRES_MS] the record only
+     * offers "Delete the kept vX" (and still the retry, should the app turn out to be gone).
+     */
+    fun awaitingNow(now: Long): Boolean = awaitingRemoval && now - savedAt < AWAITING_EXPIRES_MS
+
+    /** Update all (and Install all) leave the app alone: a retry of exactly this version, or an answer still due. */
+    fun holdsApp(now: Long): Boolean = !awaitingRemoval || awaitingNow(now)
 
     fun staged(dir: File): StagedBuild = StagedBuild(appId, tag, assetName, File(dir, fileName), sha256, packageName)
 
@@ -47,19 +61,30 @@ data class KeptBuild(
                 from = plan.from, kind = kind, lenient = plan.lenient, devChannel = plan.devChannel,
                 reason = reason, awaitingRemoval = awaitingRemoval, savedAt = now,
             )
+
+        /** How long a removal Android never answered still counts as waiting for its answer. */
+        const val AWAITING_EXPIRES_MS = 7 * 24 * 60 * 60 * 1000L
+
+        /** A plain file name in the folder itself: never empty, ".", ".." or a path. */
+        fun safeFileName(name: String): Boolean =
+            name.isNotEmpty() && name != "." && name != ".." && name == File(name).name && '/' !in name && '\\' !in name
     }
 }
 
-/** The kept-build records in [dir] (the private staging folder). One record per app; every write is atomic. */
-class KeptBuildStore(private val dir: File) {
+/**
+ * The kept-build records in [dir] (the private staging folder). One record per app; every write is atomic. Every
+ * store in the process takes the same lock, so a sweep run by one screen can't race a record written by work another
+ * started.
+ */
+class KeptBuildStore(private val dir: File) : KeptLedger.Store {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private fun recordFile(fileName: String) = File(dir, "$fileName$SUFFIX")
 
     /** Writes [record], replacing any other record (and its build) for the same app. */
-    @Synchronized
-    fun save(record: KeptBuild) {
+    override fun save(record: KeptBuild): Unit = synchronized(LOCK) {
+        require(KeptBuild.safeFileName(record.fileName)) { "not a kept build's name" }
         dir.mkdirs()
         for (other in load().filter { it.appId == record.appId && it.fileName != record.fileName }) forget(other, deleteBuild = true)
         val target = recordFile(record.fileName)
@@ -69,41 +94,50 @@ class KeptBuildStore(private val dir: File) {
     }
 
     /** Every readable record, oldest first (a record whose build has gone is still returned: its retry says so). */
-    @Synchronized
-    fun load(): List<KeptBuild> = dir.listFiles { f -> f.isFile && f.name.endsWith(SUFFIX) }.orEmpty()
-        .mapNotNull { f -> runCatching { json.decodeFromString(KeptBuild.serializer(), f.readText()) }.getOrNull() }
-        .filter { it.appId.isNotEmpty() && it.fileName == File(it.fileName).name }   // never a path out of the folder
-        .sortedBy { it.savedAt }
+    override fun load(): List<KeptBuild> = synchronized(LOCK) {
+        dir.listFiles { f -> f.isFile && f.name.endsWith(SUFFIX) }.orEmpty()
+            .mapNotNull { f -> runCatching { json.decodeFromString(KeptBuild.serializer(), f.readText()) }.getOrNull() }
+            .filter { it.appId.isNotEmpty() && KeptBuild.safeFileName(it.fileName) }   // never a path out of the folder
+            .sortedBy { it.savedAt }
+    }
 
     fun forApp(appId: String): KeptBuild? = load().lastOrNull { it.appId == appId }
 
     /** Drops [record] (and with [deleteBuild], its build file). */
-    @Synchronized
-    fun forget(record: KeptBuild, deleteBuild: Boolean) {
+    override fun forget(record: KeptBuild, deleteBuild: Boolean): Unit = synchronized(LOCK) {
+        if (!KeptBuild.safeFileName(record.fileName)) return
         recordFile(record.fileName).delete()
         if (deleteBuild) File(dir, record.fileName).delete()
     }
 
     /** Drops the record of the build file [fileName], if there is one. */
-    @Synchronized
-    fun forgetFile(fileName: String) { recordFile(fileName).delete() }
+    override fun forgetFile(fileName: String): Unit = synchronized(LOCK) {
+        if (KeptBuild.safeFileName(fileName)) recordFile(fileName).delete()
+    }
 
     /**
      * Deletes left-overs older than [olderThanMs]: a build with no record (a download that never finished) and an
-     * unreadable record. A build with a record stays until it's installed or dismissed.
+     * unreadable record. A build that has a record file beside it is never deleted here, readable or not: it stays
+     * until it's installed or dismissed (an unreadable record goes first, and only a later sweep sees its build as
+     * a left-over).
      */
-    @Synchronized
-    fun sweep(olderThanMs: Long, now: Long) {
+    fun sweep(olderThanMs: Long, now: Long): Unit = synchronized(LOCK) {
         val cutoff = now - olderThanMs
-        val keep = load().map { it.fileName }.toSet()
-        for (f in dir.listFiles().orEmpty()) {
-            if (!f.isFile || f.lastModified() >= cutoff) continue
-            val base = f.name.removeSuffix(".tmp").removeSuffix(SUFFIX)
-            if (base !in keep) runCatching { f.delete() }
+        val files = dir.listFiles().orEmpty().filter { it.isFile }
+        val recorded = load().map { it.fileName }.toSet() +
+            files.filter { it.name.endsWith(SUFFIX) }.map { it.name.removeSuffix(SUFFIX) }
+        val readable = load().map { "${it.fileName}$SUFFIX" }.toSet()
+        for (f in files) {
+            if (f.lastModified() >= cutoff) continue
+            val isRecord = f.name.endsWith(SUFFIX) || f.name.endsWith("$SUFFIX.tmp")
+            val deletable = if (isRecord) f.name !in readable else f.name !in recorded
+            if (deletable) runCatching { f.delete() }
         }
     }
 
     companion object {
         const val SUFFIX = ".json"
+        /** One lock for every store in the process (each screen and background job used to make its own). */
+        private val LOCK = Any()
     }
 }

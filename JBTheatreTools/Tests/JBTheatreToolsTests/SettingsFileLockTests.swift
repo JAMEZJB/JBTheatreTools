@@ -1,9 +1,10 @@
 import XCTest
 @testable import JBTheatreTools
 
-/// claude.json.lock (docs/settings-file-lock.md): writers of claude.json take turns across threads and processes, a
-/// stale lock is broken, a fresh one is waited for and then written past (with a warning), and nothing is left behind.
-/// Every file is in a throwaway folder; the real claude.json is never touched.
+/// claude.json.lock (docs/settings-file-lock.md): writers of claude.json take turns across threads and processes through
+/// an OS lock (flock) on a lock file that is never deleted; no lock within the wait = the write fails and nothing is
+/// written; a holder that dies lets go; an unreadable claude.json is never replaced. Every file is in a throwaway folder;
+/// the real claude.json is never touched.
 final class SettingsFileLockTests: XCTestCase {
     private var dir: URL!
     private var file: URL { dir.appendingPathComponent("claude.json") }
@@ -27,55 +28,61 @@ final class SettingsFileLockTests: XCTestCase {
 
     override func tearDown() {
         chmod(dir.path, 0o700)
+        chmod(file.path, 0o600)
         try? FileManager.default.removeItem(at: dir)
     }
 
-    /// Everything in the folder but claude.json itself (a lock, a stale lock, a temporary file).
+    /// Everything in the folder but claude.json itself (the lock file, a temporary file).
     private func leftovers() -> [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0 != "claude.json" }.sorted()
     }
 
-    private func placeLock(_ line: String, age: TimeInterval = 0) throws {
-        try Data(line.utf8).write(to: lock)
-        if age > 0 {
-            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-age)], ofItemAtPath: lock.path)
-        }
+    private func uptime() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    private func seed(_ text: String = #"{"schema": 1, "enabled": true, "showLock": false, "apps": {"placeholder-kept": {"showLock": true}}}"#) throws -> Data {
+        let data = Data(text.utf8)
+        try data.write(to: file)
+        return data
     }
 
-    private func uptime() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private func inode(_ url: URL) -> UInt64? {
+        var st = stat()
+        return lstat(url.path, &st) == 0 ? UInt64(st.st_ino) : nil
+    }
 
     // MARK: - one writer
 
-    func testTheLockFileIsRemovedAfterAWrite() {
+    func testTheLockFileStaysEmptyAndIsFreeAfterAWrite() throws {
         XCTAssertTrue(ClaudeSettingsFile.setSuiteShowLock(true, at: file, warn: warnings.add))
+        let first = inode(lock)
         XCTAssertTrue(ClaudeSettingsFile.setAppShowLock("placeholder-app", true, at: file, warn: warnings.add))
         XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true)
         XCTAssertEqual(ClaudeSettingsFile.appShowLocks(at: file), ["placeholder-app"])
-        XCTAssertEqual(leftovers(), [])
+        XCTAssertEqual(leftovers(), ["claude.json.lock"], "the lock file stays; no temporary file is left")
+        XCTAssertNotNil(first)
+        XCTAssertEqual(inode(lock), first, "the same lock file every time: never deleted or replaced")
+        XCTAssertEqual(try Data(contentsOf: lock).count, 0, "nothing is written in the lock file")
+        let mode = (try FileManager.default.attributesOfItem(atPath: lock.path)[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(mode, 0o600)
+        // Let go: taken again at once.
+        let held = try XCTUnwrap(SettingsFileLock.acquire(file, wait: 0, warn: warnings.add))
+        SettingsFileLock.release(held)
         XCTAssertEqual(warnings.all, [])
     }
 
-    func testTheLockHoldsOneLineWhileTheWriteRuns() throws {
-        var seen = ""
-        SettingsFileLock.withLock(file, writer: "placeholder-writer", warn: warnings.add) {
-            seen = (try? String(contentsOf: lock, encoding: .utf8)) ?? ""
-        }
-        XCTAssertTrue(seen.hasSuffix("\n"))
-        let parts = seen.trimmingCharacters(in: .newlines).split(separator: " ").map(String.init)
-        XCTAssertEqual(parts.count, 3, seen)
-        XCTAssertEqual(parts.first, String(getpid()))
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        XCTAssertNotNil(iso.date(from: parts[1]), parts[1])
-        XCTAssertTrue(parts[1].hasSuffix("Z"))
-        XCTAssertEqual(parts.last, "placeholder-writer")
-        XCTAssertEqual(leftovers(), [])
-        XCTAssertEqual(warnings.all, [])
+    func testAMissingFileStartsFreshAndAnExistingOneKeepsEverythingElse() throws {
+        XCTAssertTrue(ClaudeSettingsFile.setAppShowLock("placeholder-app", true, at: file, warn: warnings.add))
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), false)
+        _ = try seed()
+        XCTAssertTrue(ClaudeSettingsFile.setSuiteShowLock(true, at: file, warn: warnings.add))
+        let d = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        XCTAssertEqual(d["enabled"] as? Bool, true)
+        XCTAssertEqual(ClaudeSettingsFile.appShowLocks(at: file), ["placeholder-kept"])
     }
 
     // MARK: - two writers
 
-    func testConcurrentDisjointEditsAllSurvive() {
+    func testConcurrentDisjointEditsFromThreadsAllSurvive() {
         let n = 24
         let url = file, w = warnings
         DispatchQueue.concurrentPerform(iterations: n + 1) { i in
@@ -84,170 +91,295 @@ final class SettingsFileLockTests: XCTestCase {
         }
         XCTAssertEqual(ClaudeSettingsFile.appShowLocks(at: url), Set((0..<n).map { "placeholder-app-\($0)" }))
         XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: url), true)
-        XCTAssertEqual(leftovers(), [])
-        XCTAssertEqual(w.all, [], "no writer had to go without the lock")
+        XCTAssertEqual(leftovers(), ["claude.json.lock"])
+        XCTAssertEqual(w.all, [], "no writer timed out")
     }
 
     /// The Python reference in docs/settings-file-lock.md, run as a second process (never the launcher itself), makes
     /// its edits while this process makes others: none is lost.
     func testAPythonWriterInASecondProcessAndThisOneKeepEachOthersEdits() throws {
-        let python = "/usr/bin/python3"
-        guard FileManager.default.isExecutableFile(atPath: python) else { throw XCTSkip("no python3 here") }
-        let doc = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("docs/settings-file-lock.md")
-        let text = try String(contentsOf: doc, encoding: .utf8)
-        guard let start = text.range(of: "```python\n"), let end = text.range(of: "\n```", range: start.upperBound..<text.endIndex)
-        else { return XCTFail("no Python reference in \(doc.path)") }
-        let reference = String(text[start.upperBound..<end.lowerBound])
         let n = 30
-        let script = reference + """
-
-        import json, sys
-        path, count, ready = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-        open(ready, "w").close()
-        unlocked = 0
-        for i in range(count):
-            with settings_file_lock(path, "placeholder-py") as held:
-                unlocked += 0 if held else 1
-                try:
-                    with open(path, encoding="utf-8") as f:
-                        d = json.load(f)
-                except (OSError, ValueError):
-                    d = {"schema": 1, "enabled": False, "showLock": False, "apps": {}}
-                d.setdefault("apps", {}).setdefault(f"placeholder-py-{i}", {})["showLock"] = True
-                tmp = f"{path}.{os.getpid()}.tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(d, f)
-                os.replace(tmp, path)
-        print(f"unlocked={unlocked}")
-
-        """
         let ready = dir.appendingPathComponent("python-ready")
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: python)
-        p.arguments = ["-I", "-c", script, file.path, String(n), ready.path]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = out
-        try p.run()
-        let watchdog = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: watchdog)
-        defer { watchdog.cancel(); if p.isRunning { p.terminate() } }
-        // Start our edits once the second process is running its loop.
-        let until = uptime() + 20
-        while !FileManager.default.fileExists(atPath: ready.path) && uptime() < until { Thread.sleep(forTimeInterval: 0.01) }
+        let child = try PythonChild.start(["edits", file.path, String(n), ready.path, "placeholder-py"])
+        defer { child.stop() }
+        XCTAssertTrue(child.waitFor(ready, seconds: 20), child.output())
         let url = file, w = warnings
         DispatchQueue.concurrentPerform(iterations: 4) { t in
             for i in stride(from: t, to: n, by: 4) {
                 XCTAssertTrue(ClaudeSettingsFile.setAppShowLock("placeholder-swift-\(i)", true, at: url, warn: w.add))
             }
         }
-        p.waitUntilExit()
-        let said = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        XCTAssertEqual(p.terminationStatus, 0, said)
-        XCTAssertTrue(said.contains("unlocked=0"), said)
+        XCTAssertTrue(child.waitForExit(seconds: 60))
+        let said = child.output()
+        XCTAssertEqual(child.status, 0, said)
+        XCTAssertTrue(said.contains("done"), said)
         try? FileManager.default.removeItem(at: ready)
         let want = Set((0..<n).map { "placeholder-py-\($0)" } + (0..<n).map { "placeholder-swift-\($0)" })
         XCTAssertEqual(ClaudeSettingsFile.appShowLocks(at: url), want)
-        XCTAssertEqual(leftovers(), [])
+        XCTAssertEqual(leftovers(), ["claude.json.lock"])
         XCTAssertEqual(w.all, [])
     }
 
-    // MARK: - stale and fresh locks
+    // MARK: - no lock, no write
 
-    func testAStaleLockIsBroken() throws {
-        try placeLock("999999 2026-01-01T00:00:00.000Z placeholder-crashed\n", age: 60)
+    func testALockHeldElsewhereMakesTheWriteFailAfterTheWaitAndWritesNothing() throws {
+        let before = try seed()
+        let held = try XCTUnwrap(SettingsFileLock.acquire(file, wait: 0, warn: warnings.add))   // another open file: another writer
+        defer { SettingsFileLock.release(held) }
         let t = uptime()
-        XCTAssertTrue(ClaudeSettingsFile.setSuiteShowLock(true, at: file, warn: warnings.add))
-        XCTAssertLessThan(uptime() - t, 1, "a stale lock is not waited for")
-        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true)
-        XCTAssertEqual(leftovers(), [], "neither the lock nor the renamed stale lock is left")
-        XCTAssertEqual(warnings.all.count, 1, "\(warnings.all)")
-        XCTAssertTrue(warnings.all[0].contains("removed a stale \(lock.path)"), warnings.all[0])
-        XCTAssertTrue(warnings.all[0].contains("placeholder-crashed"), warnings.all[0])
-    }
-
-    func testAFreshLockIsRespectedUntilTheWaitEndsThenTheWriteHappensAndIsLogged() throws {
-        let line = "4242 2026-12-09T10:00:00.000Z placeholder-holder\n"
-        try placeLock(line)
-        let t = uptime()
-        XCTAssertTrue(ClaudeSettingsFile.setSuiteShowLock(true, at: file, warn: warnings.add))
+        XCTAssertFalse(ClaudeSettingsFile.setSuiteShowLock(true, at: file, warn: warnings.add))
         let waited = uptime() - t
         XCTAssertGreaterThanOrEqual(waited, SettingsFileLock.defaultWait - 0.05)
-        XCTAssertLessThan(waited, SettingsFileLock.defaultWait + 2)
-        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true, "the operator is never blocked")
-        XCTAssertEqual(warnings.all.count, 1, "\(warnings.all)")
-        XCTAssertTrue(warnings.all[0].contains(lock.path), warnings.all[0])
-        XCTAssertTrue(warnings.all[0].contains("placeholder-holder"), warnings.all[0])
-        XCTAssertTrue(warnings.all[0].contains("without the lock"), warnings.all[0])
-        // Another writer's lock is theirs to delete.
-        XCTAssertEqual(try String(contentsOf: lock, encoding: .utf8), line)
+        XCTAssertLessThan(waited, SettingsFileLock.defaultWait + 1)
+        XCTAssertFalse(ClaudeSettingsFile.setAppShowLock("placeholder-app", true, at: file, lockWait: 0.2, warn: warnings.add))
+        XCTAssertEqual(try Data(contentsOf: file), before, "nothing was written")
+        XCTAssertEqual(leftovers(), ["claude.json.lock"])
+        XCTAssertEqual(warnings.all.count, 2, "\(warnings.all)")
+        XCTAssertTrue(warnings.all.allSatisfy { $0.contains(lock.path) && $0.contains("not written") }, "\(warnings.all)")
     }
 
-    func testTheQuickWaitIsShort() throws {
-        try placeLock("4242 2026-12-09T10:00:00.000Z placeholder-holder\n")
+    func testALockHeldByAnotherProcessMakesTheWriteFailAndWritesNothing() throws {
+        let before = try seed()
+        let ready = dir.appendingPathComponent("python-holding")
+        let child = try PythonChild.start(["hold", file.path, ready.path, "30"])
+        defer { child.stop() }
+        XCTAssertTrue(child.waitFor(ready, seconds: 20), child.output())
         let t = uptime()
-        XCTAssertTrue(ClaudeSettingsFile.setSuiteShowLock(true, at: file, lockWait: SettingsFileLock.quickWait, warn: warnings.add))
-        XCTAssertLessThan(uptime() - t, 0.1 + 0.15, "under about 100 ms on the main thread")
+        XCTAssertFalse(ClaudeSettingsFile.setSuiteShowLock(true, at: file, lockWait: 0.5, warn: warnings.add))
+        XCTAssertGreaterThanOrEqual(uptime() - t, 0.45)
+        XCTAssertEqual(try Data(contentsOf: file), before, "nothing was written")
+        XCTAssertEqual(warnings.all.count, 1)
+    }
+
+    func testTheLockIsLetGoWhenItsHolderProcessEnds() throws {
+        _ = try seed()
+        let ready = dir.appendingPathComponent("python-holding")
+        let child = try PythonChild.start(["hold", file.path, ready.path, "60"])
+        defer { child.stop() }
+        XCTAssertTrue(child.waitFor(ready, seconds: 20), child.output())
+        XCTAssertNil(SettingsFileLock.acquire(file, wait: 0.1, warn: warnings.add), "held by the child")
+        child.kill()   // SIGKILL: no clean-up runs in the holder
+        XCTAssertTrue(child.waitForExit(seconds: 10))
+        let t = uptime()
+        XCTAssertTrue(ClaudeSettingsFile.setSuiteShowLock(true, at: file, warn: warnings.add))
+        XCTAssertLessThan(uptime() - t, 0.5, "nothing stale to wait out")
         XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true)
+    }
+
+    func testTheActivationWriteUnderAnotherHolderFailsFast() throws {
+        let before = try seed()
+        let held = try XCTUnwrap(SettingsFileLock.acquire(file, wait: 0, warn: warnings.add))
+        defer { SettingsFileLock.release(held) }
+        let t = uptime()
+        XCTAssertFalse(ClaudeSettingsFile.setSuiteShowLock(true, at: file, lockWait: SettingsFileLock.quickWait, warn: warnings.add))
+        XCTAssertLessThan(uptime() - t, 0.1 + 0.05, "about 60 ms on the main thread, never a stall")
+        XCTAssertEqual(try Data(contentsOf: file), before)
         XCTAssertEqual(warnings.all.count, 1)
     }
 
     func testALockLetGoWhileWaitingIsTaken() throws {
-        try placeLock("4242 2026-12-09T10:00:00.000Z placeholder-holder\n")
-        let path = lock.path
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) { unlink(path) }
+        let held = try XCTUnwrap(SettingsFileLock.acquire(file, wait: 0, warn: warnings.add))
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) { SettingsFileLock.release(held) }
         let t = uptime()
         XCTAssertTrue(ClaudeSettingsFile.setAppShowLock("placeholder-app", true, at: file, warn: warnings.add))
         XCTAssertGreaterThanOrEqual(uptime() - t, 0.1, "waited for the holder")
         XCTAssertEqual(ClaudeSettingsFile.appShowLocks(at: file), ["placeholder-app"])
-        XCTAssertEqual(leftovers(), [])
         XCTAssertEqual(warnings.all, [])
     }
 
-    func testBreakingALockThatTurnsOutFreshPutsItBack() throws {
-        // A waiter judged the lock stale, but by its rename a new holder had made a fresh one: it goes back.
-        let line = "4242 2026-12-09T10:00:00.000Z placeholder-new-holder\n"
-        try placeLock(line)
-        SettingsFileLock.breakStale(lock.path, age: 60, warn: warnings.add)
-        XCTAssertEqual(try String(contentsOf: lock, encoding: .utf8), line)
-        XCTAssertEqual(leftovers(), ["claude.json.lock"])
-        XCTAssertEqual(warnings.all, [])
+    // MARK: - an unreadable claude.json is never replaced
+
+    func testAnUnreadableClaudeJsonIsLeftAsItIs() throws {
+        for text in ["{ not json (placeholder)", "[1, 2]", #"{"schema": 2, "showLock": false, "apps": {}}"#, ""] {
+            let before = try seed(text)
+            XCTAssertFalse(ClaudeSettingsFile.setSuiteShowLock(true, at: file, warn: warnings.add), text)
+            XCTAssertFalse(ClaudeSettingsFile.setAppShowLock("placeholder-app", true, at: file, warn: warnings.add), text)
+            XCTAssertEqual(try Data(contentsOf: file), before, "\(text): left exactly as it was")
+        }
+        XCTAssertEqual(warnings.all.count, 8, "\(warnings.all)")
+        XCTAssertTrue(warnings.all.allSatisfy { $0.contains("left as it is") }, "\(warnings.all)")
     }
 
-    func testALockTakenOverWhileHeldIsLeftToItsNewHolder() throws {
-        let held = try XCTUnwrap(SettingsFileLock.acquire(file, warn: warnings.add))
-        let other = "4242 2026-12-09T10:00:00.000Z placeholder-other\n"
-        try Data(other.utf8).write(to: lock)
-        SettingsFileLock.release(held, warn: warnings.add)
-        XCTAssertEqual(try String(contentsOf: lock, encoding: .utf8), other)
+    func testAClaudeJsonThatCantBeOpenedIsLeftAsItIs() throws {
+        let before = try seed()
+        chmod(file.path, 0o000)
+        XCTAssertFalse(ClaudeSettingsFile.setSuiteShowLock(true, at: file, warn: warnings.add))
+        chmod(file.path, 0o600)
+        XCTAssertEqual(try Data(contentsOf: file), before)
         XCTAssertEqual(warnings.all.count, 1)
-        XCTAssertTrue(warnings.all[0].contains("taken over"), warnings.all[0])
     }
 
-    // MARK: - failures leave nothing behind
+    // MARK: - other failures
 
-    func testAFailedWriteLetsGoOfTheLock() {
+    func testAFailedBodyLetsGoOfTheLock() throws {
         struct Placeholder: Error {}
         XCTAssertThrowsError(try SettingsFileLock.withLock(file, warn: warnings.add) { () -> Void in
-            XCTAssertTrue(FileManager.default.fileExists(atPath: lock.path))
+            XCTAssertNil(SettingsFileLock.acquire(file, wait: 0, warn: { _ in }), "held while the body runs")
             throw Placeholder()
         })
-        XCTAssertEqual(leftovers(), [])
+        let held = try XCTUnwrap(SettingsFileLock.acquire(file, wait: 0, warn: warnings.add))
+        SettingsFileLock.release(held)
         XCTAssertEqual(warnings.all, [])
     }
 
-    func testAFolderThatRefusesWritesFailsAtOnceAndLeavesNothing() throws {
-        try Data(#"{"schema": 1, "enabled": false, "showLock": false, "apps": {}}"#.utf8).write(to: file)
+    func testAFolderThatRefusesWritesFailsAtOnce() throws {
+        let before = try seed()
         chmod(dir.path, 0o500)
         let t = uptime()
         XCTAssertFalse(ClaudeSettingsFile.setSuiteShowLock(true, at: file, warn: warnings.add))
         XCTAssertFalse(ClaudeSettingsFile.setAppShowLock("placeholder-app", true, at: file, warn: warnings.add))
-        XCTAssertLessThan(uptime() - t, 1, "a folder that can't take the lock is not waited on")
+        XCTAssertLessThan(uptime() - t, 1, "a lock file that can't be made is not waited on")
         chmod(dir.path, 0o700)
-        XCTAssertEqual(leftovers(), [])
-        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), false)
+        XCTAssertEqual(try Data(contentsOf: file), before)
         XCTAssertEqual(warnings.all.count, 2, "\(warnings.all)")
-        XCTAssertTrue(warnings.all.allSatisfy { $0.contains(lock.path) && $0.contains("without the lock") }, "\(warnings.all)")
+        XCTAssertTrue(warnings.all.allSatisfy { $0.contains(lock.path) && $0.contains("not written") }, "\(warnings.all)")
+    }
+
+    func testALockPathThatIsAFolderFailsAtOnce() throws {
+        let before = try seed()
+        try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: true)
+        let t = uptime()
+        XCTAssertFalse(ClaudeSettingsFile.setSuiteShowLock(true, at: file, warn: warnings.add))
+        XCTAssertLessThan(uptime() - t, 1)
+        XCTAssertEqual(try Data(contentsOf: file), before)
+        XCTAssertEqual(warnings.all.count, 1)
+    }
+
+    func testAWriteTiedToAStampIsRefusedOnceSomeoneElseHasWritten() throws {
+        _ = try seed()
+        let stamp = ClaudeSettingsFile.stamp(at: file)
+        XCTAssertEqual(ClaudeSettingsFile.stamp(at: file), stamp, "the same copy, the same stamp")
+        XCTAssertTrue(ClaudeSettingsFile.setAppShowLock("placeholder-other", true, at: file, warn: warnings.add))
+        XCTAssertNotEqual(ClaudeSettingsFile.stamp(at: file), stamp)
+        XCTAssertFalse(ClaudeSettingsFile.setSuiteShowLock(true, at: file, onlyIfStamp: stamp, warn: warnings.add))
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), false)
+        XCTAssertTrue(ClaudeSettingsFile.setSuiteShowLock(true, at: file, onlyIfStamp: ClaudeSettingsFile.stamp(at: file), warn: warnings.add))
+        XCTAssertEqual(ClaudeSettingsFile.stamp(at: dir.appendingPathComponent("absent.json")), "none")
+    }
+}
+
+/// The Python reference from docs/settings-file-lock.md run as a second process, with a small driver: "edits" (n edits
+/// of claude.json through `update`) or "hold" (hold the lock for some seconds). Only a Python that runs without ever
+/// raising macOS's "install the command line developer tools" dialog is used: one outside /usr/bin, or /usr/bin's when
+/// `xcode-select -p` says the tools are installed. Otherwise the test is skipped (and says so).
+final class PythonChild {
+    private let process = Process()
+    private let out = Pipe()
+    private var collected = Data()
+    private let gate = NSLock()
+
+    static let python: String? = {
+        let fm = FileManager.default
+        var tools = false
+        let x = Process()
+        x.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+        x.arguments = ["-p"]
+        x.standardOutput = FileHandle.nullDevice
+        x.standardError = FileHandle.nullDevice
+        if (try? x.run()) != nil { x.waitUntilExit(); tools = x.terminationStatus == 0 }
+        for dir in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init) {
+            let p = (dir as NSString).appendingPathComponent("python3")
+            guard fm.isExecutableFile(atPath: p) else { continue }
+            let real = (p as NSString).resolvingSymlinksInPath
+            if real.hasPrefix("/usr/bin/") || p.contains("/shims/") { if tools { return p } else { continue } }
+            return p
+        }
+        return tools && fm.isExecutableFile(atPath: "/usr/bin/python3") ? "/usr/bin/python3" : nil
+    }()
+
+    static let driver = """
+
+    import sys
+    mode, path = sys.argv[1], sys.argv[2]
+    if mode == "edits":
+        count, ready, prefix = int(sys.argv[3]), sys.argv[4], sys.argv[5]
+        open(ready, "w").close()
+        for i in range(count):
+            def change(d, i=i):
+                d.setdefault("apps", {}).setdefault(f"{prefix}-{i}", {})["showLock"] = True
+            update(path, change)
+        print("done", flush=True)
+    elif mode == "hold":
+        ready, seconds = sys.argv[3], float(sys.argv[4])
+        with settings_file_lock(path):
+            open(ready, "w").close()
+            time.sleep(seconds)
+        print("released", flush=True)
+
+    """
+
+    static func reference() throws -> String {
+        let doc = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("docs/settings-file-lock.md")
+        let text = try String(contentsOf: doc, encoding: .utf8)
+        guard let start = text.range(of: "```python\n"),
+              let end = text.range(of: "\n```", range: start.upperBound..<text.endIndex) else {
+            throw XCTSkip("no Python reference in \(doc.path)")   // never: the doc test below fails on it too
+        }
+        return String(text[start.upperBound..<end.lowerBound])
+    }
+
+    static func start(_ args: [String]) throws -> PythonChild {
+        guard let python else {
+            throw XCTSkip("no Python that runs without installing the developer tools: the second-process lock test is skipped")
+        }
+        let child = PythonChild()
+        child.process.executableURL = URL(fileURLWithPath: python)
+        child.process.arguments = ["-I", "-c", try reference() + driver] + args
+        child.process.standardOutput = child.out
+        child.process.standardError = child.out
+        child.out.fileHandleForReading.readabilityHandler = { [weak child] h in
+            let d = h.availableData
+            guard let child, !d.isEmpty else { return }
+            child.gate.lock(); child.collected.append(d); child.gate.unlock()
+        }
+        try child.process.run()
+        return child
+    }
+
+    func waitFor(_ file: URL, seconds: TimeInterval) -> Bool {
+        let until = Date().addingTimeInterval(seconds)
+        while Date() < until {
+            if FileManager.default.fileExists(atPath: file.path) { return true }
+            if !process.isRunning { return false }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return false
+    }
+
+    func waitForExit(seconds: TimeInterval) -> Bool {
+        let until = Date().addingTimeInterval(seconds)
+        while process.isRunning && Date() < until { Thread.sleep(forTimeInterval: 0.01) }
+        return !process.isRunning
+    }
+
+    var status: Int32 { process.terminationStatus }
+
+    func output() -> String {
+        Thread.sleep(forTimeInterval: 0.05)
+        gate.lock(); defer { gate.unlock() }
+        return String(decoding: collected, as: UTF8.self)
+    }
+
+    func kill() { if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) } }
+
+    func stop() {
+        kill()
+        _ = waitForExit(seconds: 5)
+        out.fileHandleForReading.readabilityHandler = nil
+    }
+}
+
+/// The doc and the launchers agree on the timings that make the protocol work.
+final class SettingsFileLockDocTests: XCTestCase {
+    func testTheDocHasThePythonReferenceAndTheTimings() throws {
+        let reference = try PythonChild.reference()
+        XCTAssertTrue(reference.contains("fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)"))
+        XCTAssertTrue(reference.contains("msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)"))
+        XCTAssertTrue(reference.contains("RETRY_EVERY = 0.020"))
+        XCTAssertTrue(reference.contains("WAIT = 2.0"))
+        XCTAssertFalse(reference.contains("unlink(lock"), "the lock file is never deleted")
+        XCTAssertEqual(SettingsFileLock.retryEvery, 0.020)
+        XCTAssertEqual(SettingsFileLock.defaultWait, 2)
     }
 }

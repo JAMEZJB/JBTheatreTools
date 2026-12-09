@@ -583,12 +583,34 @@ public sealed record BundleManifest(string Created, JsonObject Source, string La
         return o;
     }
 
-    /// <summary>A file inside the bundle is only ever a plain name ending .jbtt-settings — never a path.</summary>
+    /// <summary>A file inside the bundle is only ever a plain name ending .jbtt-settings — never a path, never a name
+    /// Windows keeps for a device (CON, NUL, COM1… whatever follows the first dot), never a character a Windows file name
+    /// can't hold.</summary>
     public static bool SafeName(string? name) =>
         !string.IsNullOrEmpty(name) && name.Length <= 128 && !name.StartsWith('.') && name.EndsWith("." + SuiteBackup.SettingsExt, StringComparison.Ordinal)
-        && name.IndexOfAny(new[] { '/', '\\', ':', '\0' }) < 0;
+        && name.IndexOfAny(new[] { '/', '\\', ':', '\0', '<', '>', '"', '|', '?', '*' }) < 0 && !name.Any(char.IsControl)
+        && !IsDeviceName(name);
 
+    /// <summary>The part before the first dot is one of Windows's reserved device names (CON, PRN, AUX, NUL, COM0-9,
+    /// LPT0-9, with the superscript digits too), in any case and with any trailing spaces.</summary>
+    internal static bool IsDeviceName(string name)
+    {
+        var stem = name.Split('.')[0].TrimEnd(' ').ToUpperInvariant();
+        if (stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$") return true;
+        return stem.Length == 4 && (stem.StartsWith("COM", StringComparison.Ordinal) || stem.StartsWith("LPT", StringComparison.Ordinal))
+               && (char.IsAsciiDigit(stem[3]) || stem[3] is '\u00B9' or '\u00B2' or '\u00B3');
+    }
+
+    /// <summary>Reads a backup's manifest.json. Anything that isn't the shape a backup writes (no list of apps, or one that
+    /// isn't a list; an app entry or the launcher entry that isn't an object or lacks its file; an id, name or file that
+    /// isn't text) refuses the whole file as not a backup.</summary>
     public static BundleManifest Parse(byte[] data)
+    {
+        try { return ParseChecked(data); }
+        catch (InvalidOperationException) { throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup); }   // never a raw .NET message
+    }
+
+    private static BundleManifest ParseChecked(byte[] data)
     {
         if (SuiteBackup.ParseObject(data) is not { } d || SuiteBackup.Str(d["format"]) != SuiteBackup.BundleFormat)
             throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup);
@@ -596,17 +618,39 @@ public sealed record BundleManifest(string Created, JsonObject Source, string La
             throw new SuiteBackup.Failure(SuiteBackup.FailureKind.Newer, "This backup was made by a newer JB Theatre Tools. Update it, then restore.");
         var apps = new List<BundleApp>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var a in d["apps"] as JsonArray ?? new JsonArray())
+        // The same rule as the Mac: "apps" missing or not a list, an entry that isn't an object or has no id or file, or a
+        // field of the wrong kind refuses the whole file — never read as a backup with fewer (or no) apps.
+        if (d["apps"] is not JsonArray list) throw Malformed();
+        foreach (var node in list)
         {
-            var id = SuiteBackup.Str(a?["id"]);
-            var file = SuiteBackup.Str(a?["file"]);
-            if (string.IsNullOrEmpty(id) || !SafeName(file) || !seen.Add(id)) continue;
-            apps.Add(new BundleApp(id, SuiteBackup.Str(a?["name"]) ?? id, SuiteBackup.Str(a?["version"]) ?? "", file!, SuiteBackup.Str(a?["edition"])));
+            if (node is not JsonObject a || Text(a, "id") is not { Length: > 0 } id || Text(a, "file") is not { } file) throw Malformed();
+            var name = Text(a, "name");
+            var version = Text(a, "version");
+            var edition = Text(a, "edition");
+            if (!SafeName(file) || !seen.Add(id)) continue;
+            apps.Add(new BundleApp(id, name ?? id, version ?? "", file, edition));
         }
-        var launcher = SuiteBackup.Str(d["launcher"]?["file"]);
+        string? launcher = null;
+        switch (d["launcher"])
+        {
+            case null: break;
+            case JsonObject l: launcher = Text(l, "file") ?? throw Malformed(); break;
+            default: throw Malformed();
+        }
         return new BundleManifest(SuiteBackup.Str(d["created"]) ?? "", d["source"] as JsonObject ?? new JsonObject(),
             SuiteBackup.Str(d["launcher_version"]) ?? "", apps, SafeName(launcher) ? launcher : null);
     }
+
+    /// <summary>A text member of <paramref name="o"/>: null when it's missing or null; anything but a string refuses the file.</summary>
+    private static string? Text(JsonObject o, string key)
+    {
+        var v = o[key];
+        if (v == null) return null;
+        if (v is JsonValue value && value.GetValueKind() == JsonValueKind.String) return value.GetValue<string>();
+        throw Malformed();
+    }
+
+    private static SuiteBackup.Failure Malformed() => new(SuiteBackup.FailureKind.NotABackup);
 }
 
 /// <summary>How much a backup may hold — the same numbers when one is made and when one is opened, so a backup made
@@ -746,17 +790,24 @@ public static class SuiteBundle
     /// <summary>An opened backup: the manifest, read from the archive, and the files it names, unpacked into a private
     /// scratch folder under names this launcher chose (<c>m001.jbtt-settings</c>…), so nothing in the archive picks a
     /// path on this computer. <see cref="PathOf"/> maps a manifest name to its unpacked copy; a file the manifest names
-    /// that the archive doesn't hold maps to a path that never exists.</summary>
+    /// that the archive doesn't hold maps to a path that never exists (under a name chosen here, not the archive's).</summary>
     public sealed record Opened(string Folder, BundleManifest Manifest, IReadOnlyDictionary<string, string> Staged)
     {
         public string PathOf(string file) =>
-            Staged.TryGetValue(file, out var name) ? Path.Combine(Folder, name) : Path.Combine(Folder, "absent", file);
+            Staged.TryGetValue(file, out var name) ? Path.Combine(Folder, name) : Path.Combine(Folder, "absent", "m000." + SuiteBackup.SettingsExt);
     }
 
     /// <summary>The archive's central directory as its end record states it: the entry count and the directory's size.
     /// Read before the zip library sees the file, so a directory too big to hold is refused before it's loaded.
     /// Backups never need zip64, so an archive that uses it (or claims "no count") is refused as not a backup.</summary>
     public static (int Entries, long Bytes) CentralDirectory(Stream archive)
+    {
+        var (entries, bytes, _) = EndRecord(archive);
+        return (entries, bytes);
+    }
+
+    /// <summary><see cref="CentralDirectory"/> with the directory's offset too.</summary>
+    internal static (int Entries, long Bytes, long Offset) EndRecord(Stream archive)
     {
         const int EndRecord = 22;
         long length = archive.Length;
@@ -777,9 +828,58 @@ public static class SuiteBundle
             if (zip64 || entries == 0xFFFF || size == 0xFFFFFFFF || offset == 0xFFFFFFFF) throw NotABackup();
             long at = length - tailLength + i;
             if (offset > at || size > at - offset) throw Damaged();
-            return (entries, size);
+            return (entries, size, offset);
         }
         throw NotABackup();
+    }
+
+    /// <summary>One entry of the archive's central directory as it is written there.</summary>
+    internal readonly record struct DirectoryEntry(string Name, byte[] RawName, ushort Flags, ushort Method, long Packed, long LocalOffset);
+
+    private static ushort U16(ReadOnlySpan<byte> b, int at) => System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(b[at..]);
+    private static uint U32(ReadOnlySpan<byte> b, int at) => System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(b[at..]);
+
+    /// <summary>Reads the central directory (already held to its limits) the way the Mac's reader does: exactly
+    /// <paramref name="count"/> entries, each one whole. Sizes or an offset that need zip64 are refused as not a backup.</summary>
+    internal static List<DirectoryEntry> ReadDirectory(Stream archive, int count, long bytes, long offset)
+    {
+        var dir = new byte[bytes];
+        archive.Position = offset;
+        archive.ReadExactly(dir);
+        var list = new List<DirectoryEntry>(count);
+        int p = 0;
+        while (list.Count < count)
+        {
+            if (p + 46 > dir.Length || U32(dir, p) != 0x02014b50) throw Damaged();
+            int n = U16(dir, p + 28), extra = U16(dir, p + 30), note = U16(dir, p + 32);
+            if (p + 46 + n + extra + note > dir.Length) throw Damaged();
+            uint packed = U32(dir, p + 20), size = U32(dir, p + 24), local = U32(dir, p + 42);
+            if (packed == 0xFFFFFFFF || size == 0xFFFFFFFF || local == 0xFFFFFFFF) throw NotABackup();
+            var raw = dir.AsSpan(p + 46, n).ToArray();
+            list.Add(new DirectoryEntry(Encoding.UTF8.GetString(raw), raw, U16(dir, p + 8), U16(dir, p + 10), packed, local));
+            p += 46 + n + extra + note;
+        }
+        if (p != dir.Length) throw Damaged();   // the directory is its entries and nothing else
+        return list;
+    }
+
+    /// <summary>Before an entry is read: it is stored or deflated (no other method, no encryption), and its local header
+    /// agrees with the directory on the name and the way it's packed, with its data before the directory. The same
+    /// checks as the Mac's reader, so the two refuse the same archives.</summary>
+    internal static void CheckEntry(Stream archive, DirectoryEntry e, long directoryOffset)
+    {
+        if ((e.Flags & 0x0001) != 0 || e.Method is not (0 or 8)) throw Damaged();
+        if (e.LocalOffset > directoryOffset - 30) throw Damaged();
+        var head = new byte[30];
+        archive.Position = e.LocalOffset;
+        archive.ReadExactly(head);
+        if (U32(head, 0) != 0x04034b50 || U16(head, 8) != e.Method || (U16(head, 6) & 0x0001) != 0) throw Damaged();
+        int n = U16(head, 26), extra = U16(head, 28);
+        var name = new byte[n];
+        archive.ReadExactly(name);
+        if (!name.AsSpan().SequenceEqual(e.RawName)) throw Damaged();
+        long start = e.LocalOffset + 30 + n + extra;
+        if (start > directoryOffset || e.Packed > directoryOffset - start) throw Damaged();
     }
 
     /// <summary>Opens a backup without changing anything installed. The archive is opened once: its size, entry count and
@@ -814,12 +914,21 @@ public static class SuiteBundle
             long length = archive.Length;
             if (length == 0) throw NotABackup();
             if (length > limits.PackedBytes) throw BundleBudget.TooLarge($"over {ByteSize.Format(limits.PackedBytes)}");
-            var (count, directoryBytes) = CentralDirectory(archive);
+            var (count, directoryBytes, directoryOffset) = EndRecord(archive);
             if (count > limits.Entries) throw BundleBudget.TooLarge($"more than {limits.Entries} files");
             if (directoryBytes > limits.DirectoryBytes) throw BundleBudget.TooLarge($"a file list over {ByteSize.Format(limits.DirectoryBytes)}");
+            var directory = ReadDirectory(archive, count, directoryBytes, directoryOffset);
             archive.Position = 0;
             using var zip = new ZipArchive(archive, ZipArchiveMode.Read, leaveOpen: true);
             if (zip.Entries.Count > limits.Entries) throw BundleBudget.TooLarge($"more than {limits.Entries} files");
+            // The zip library's list and the directory read above must be the same list.
+            if (zip.Entries.Count != directory.Count) throw Damaged();
+            var raw = new Dictionary<ZipArchiveEntry, DirectoryEntry>();
+            for (int i = 0; i < directory.Count; i++)
+            {
+                if (zip.Entries[i].FullName != directory[i].Name) throw Damaged();
+                raw[zip.Entries[i]] = directory[i];
+            }
 
             // Every name is checked, and no two may land on the same file on a case-insensitive disk.
             ZipArchiveEntry? manifestEntry = null;
@@ -839,6 +948,7 @@ public static class SuiteBundle
             // The manifest first: a small bounded read, then its schema and the files it names.
             var budget = new BundleBudget(limits);
             budget.Admit(manifestEntry.Length, limits.ManifestBytes);
+            CheckEntry(archive, raw[manifestEntry], directoryOffset);
             var manifestData = new MemoryStream();
             using (var s = manifestEntry.Open()) budget.Copy(s, manifestData, manifestEntry.Length, limits.ManifestBytes, token, manifestEntry.Crc32);
             var manifest = BundleManifest.Parse(manifestData.ToArray());
@@ -856,6 +966,7 @@ public static class SuiteBundle
 
             // Admit every named file by its declared size before anything is written.
             foreach (var (_, e) in members) budget.Admit(e.Length, limits.MemberBytes);
+            foreach (var (_, e) in members) CheckEntry(archive, raw[e], directoryOffset);
 
             folder = Path.Combine(scratchRoot ?? Path.GetTempPath(), "jbtt-restore-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
@@ -878,7 +989,7 @@ public static class SuiteBundle
         catch (Exception ex)
         {
             if (folder != null) { try { Directory.Delete(folder, true); } catch (Exception) { } }
-            if (ex is InvalidDataException or EndOfStreamException) throw Damaged();
+            if (ex is InvalidDataException or EndOfStreamException or InvalidOperationException) throw Damaged();   // never a raw .NET message
             if (ex is IOException or UnauthorizedAccessException)
                 throw new SuiteBackup.Failure(SuiteBackup.FailureKind.Other, $"The backup couldn't be unpacked ({ex.Message}). Nothing was changed.");
             throw;

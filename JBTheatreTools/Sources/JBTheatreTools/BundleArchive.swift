@@ -114,9 +114,25 @@ struct DataArchiveSource: BundleArchiveSource {
 final class FileArchiveSource: BundleArchiveSource {
     private let handle: FileHandle
     let length: Int64
+
+    /// Only an ordinary file is read. Opened without waiting (a FIFO named *.jbtt-backup would otherwise hold the open
+    /// until something writes to it), then checked on the open file itself, so nothing can be swapped in between.
+    struct NotAFile: LocalizedError {
+        var errorDescription: String? { "it isn't an ordinary file" }
+    }
+
     init(_ url: URL) throws {
-        handle = try FileHandle(forReadingFrom: url)
-        length = Int64(try handle.seekToEnd())
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
+            close(fd)
+            throw NotAFile()
+        }
+        let flags = fcntl(fd, F_GETFL)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) }
+        handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        length = Int64(st.st_size)
     }
     deinit { try? handle.close() }
     func read(at offset: Int64, count: Int) throws -> Data {
@@ -208,7 +224,9 @@ struct BundleZip {
     func reader(for e: Entry) throws -> EntryReader {
         guard e.flags & 0x0001 == 0, e.method == 0 || e.method == 8 else { throw BundleBudget.damaged }
         let head = try source.read(at: e.localOffset, count: 30)
-        guard head.count == 30, Self.u32(head, 0) == 0x04034b50 else { throw BundleBudget.damaged }
+        // The local header must agree with the directory on the name and the way it's packed.
+        guard head.count == 30, Self.u32(head, 0) == 0x04034b50, Self.u16(head, 8) == e.method,
+              Self.u16(head, 6) & 0x0001 == 0 else { throw BundleBudget.damaged }
         let n = Int(Self.u16(head, 26)), extra = Int(Self.u16(head, 28))
         guard try source.read(at: e.localOffset + 30, count: n) == e.rawName else { throw BundleBudget.damaged }
         let start = e.localOffset + 30 + Int64(n) + Int64(extra)

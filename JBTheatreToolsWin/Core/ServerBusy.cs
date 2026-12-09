@@ -12,12 +12,25 @@ public static class ServerBusy
     /// <summary>A batch's items after a busy answer: nothing more is started.</summary>
     public const string NotStarted = "Not started: the server is busy.";
 
-    /// <summary>A Retry-After value that gives whole seconds (an HTTP date, zero or anything else: null).</summary>
+    /// <summary><c>--list --json</c>'s status for the app that answered busy and every app after it (not asked); the
+    /// plain <c>--list</c> shows the same word as the latest version. The Mac command line uses the same word.</summary>
+    public const string ListStatus = "busy";
+
+    /// <summary>The longest wait a Retry-After is taken at: a day. Anything longer (up to any number of digits) reads as a
+    /// day, so the minutes below never overflow.</summary>
+    public const int MaxSeconds = 86_400;
+
+    /// <summary>A Retry-After value that gives whole seconds, at most <see cref="MaxSeconds"/> (an HTTP date, zero or
+    /// anything else: null). Clamped before any arithmetic: a value too long for any integer is a day too.</summary>
     public static int? Seconds(string? retryAfter)
     {
         var t = retryAfter?.Trim();
         if (string.IsNullOrEmpty(t) || !t.All(char.IsAsciiDigit)) return null;
-        return int.TryParse(t, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) && n > 0 ? n : null;
+        var digits = t.TrimStart('0');
+        if (digits.Length == 0) return null;                        // zero
+        if (digits.Length > 9) return MaxSeconds;                   // at least 1,000,000,000 seconds
+        int n = int.Parse(digits, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture);
+        return Math.Min(n, MaxSeconds);
     }
 
     /// <summary>"The download server is busy. Try again in a minute." — or in N seconds when Retry-After says so (whole

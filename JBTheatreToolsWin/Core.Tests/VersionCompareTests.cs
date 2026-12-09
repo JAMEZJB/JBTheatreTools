@@ -2,7 +2,7 @@ using Xunit;
 
 namespace JBTheatreTools.Tests;
 
-/// <summary>F13: one overflow-safe version comparator. The key regression is a long numeric tag that a
+/// <summary>One overflow-safe version comparator. The key regression is a long numeric tag that a
 /// 32-bit int would wrap (and then compare as OLDER, silently hiding an update).</summary>
 public class VersionCompareTests
 {

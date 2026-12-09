@@ -373,6 +373,34 @@ final class HeadlessTriggerHostTests: XCTestCase {
         XCTAssertEqual(reply["apps_show_lock"] as? Bool, true)
     }
 
+    func testHiddenCopyDoesNotCallADeliberateStagehandUnlockAFailedWrite() async throws {
+        let support = root.appendingPathComponent("support-unlocked", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let installs = InstallManager(supportDir: support)
+        let claude = root.appendingPathComponent("claude.json")
+        let deps = HeadlessTriggerHost.Deps(defaults: defaults, claudeURL: claude, installs: installs,
+                                            isOpen: { _ in false }, launch: { _ in }, version: "1.37.0")
+        let host = HeadlessTriggerHost.make(apps: apps, deps: deps, log: { _ in })
+        let run = HeadlessTriggerHost.runner(host: host, enabled: { true }, reload: { installs.reloadFromDisk() })
+        // Locked everywhere, then turned off in Stagehand while the window isn't open: no write failed.
+        var (status, reply) = await press(run, "show-lock-on")
+        XCTAssertEqual(status, 200)
+        XCTAssertNil(defaults.object(forKey: SharedShowLock.waitingKey))
+        XCTAssertTrue(ClaudeSettingsFile.setSuiteShowLock(false, at: claude))
+        (status, reply) = await press(run, "status")
+        XCTAssertEqual(status, 200)
+        let summary = reply["summary"] as? String ?? ""
+        XCTAssertFalse(summary.contains("Couldn't"), summary)
+        XCTAssertEqual(SharedShowLock.warningFor(launcherLock: true, shared: false, waiting: nil), SharedShowLock.appsOff)
+        XCTAssertEqual(SharedShowLock.warningFor(launcherLock: true, shared: false, waiting: true), SharedShowLock.onFailed)
+        XCTAssertNil(SharedShowLock.warningFor(launcherLock: true, shared: true, waiting: true))
+        XCTAssertNil(SharedShowLock.warningFor(launcherLock: false, shared: false, waiting: nil))
+        // A press still gets the lock back to the apps.
+        (status, reply) = await press(run, "show-lock-on")
+        XCTAssertEqual(status, 200)
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: claude), true)
+    }
+
     func testHiddenCopyTokenWord() {
         XCTAssertEqual(WebTriggerStore.hiddenWord(.none), "")
         XCTAssertEqual(WebTriggerStore.hiddenWord(.token("synthetic-trigger-word")), "synthetic-trigger-word")

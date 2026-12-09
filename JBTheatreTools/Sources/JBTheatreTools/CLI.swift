@@ -69,11 +69,12 @@ enum CLI {
     /// - An explicit `--server-pass` goes to `--server` (else the built-in server) only over https, or plain http to
     ///   this computer (127.0.0.1, ::1, localhost); anything else is refused. So is any other plain-http `--server`.
     /// - No flags: a token goes straight to GitHub; else download-server mode uses the built-in server, with the saved
-    ///   passphrase when it is the configured server.
+    ///   passphrase when it is the configured server. A built-in server named by a --catalog file
+    ///   (`builtInFromCatalogFile`) must be https too (plain http only to this computer), as a --server must.
     /// A passphrase that is empty after normalising (`--server-pass ""`, spaces or punctuation only) counts as none.
     /// `savedPassphrase` is only called when it may be sent (it reads the Keychain).
     static func resolveServer(serverFlag: String?, passFlag: String?, token: String?, serverMode: Bool,
-                              builtInServer: String?, configuredServer: String?,
+                              builtInServer: String?, configuredServer: String?, builtInFromCatalogFile: Bool = false,
                               savedPassphrase: () -> String?) -> ServerResolution {
         func usable(_ pass: String?) -> String? { Passphrase.usable(pass) == nil ? nil : pass }
         func savedFor(_ server: String) -> ServerChoice {
@@ -90,8 +91,32 @@ enum CLI {
             guard ServerURL.secureEnough(server) else { return .refused(ServerURL.serverRefused) }
             return .use(savedFor(server))
         }
-        if token == nil, serverMode, let builtInServer { return .use(savedFor(builtInServer)) }
+        if token == nil, serverMode, let builtInServer {
+            if builtInFromCatalogFile, !ServerURL.secureEnough(builtInServer) { return .refused(ServerURL.catalogRefused) }
+            return .use(savedFor(builtInServer))
+        }
         return .use(ServerChoice(server: nil, passphrase: nil))
+    }
+
+    /// The download access for one command line, with the --catalog rules: the built-in server is the settings override,
+    /// else the loaded catalog's `downloadServer` (a --catalog file's, when one is given); the configured server (the
+    /// only one the saved passphrase goes to) is the override, else the app's OWN catalog's (`appCatalog`), never one a
+    /// --catalog file names. So `--catalog x.json --server-pass P` sends P to the https server x.json names.
+    static func access(serverFlag: String?, passFlag: String?, token: String?, serverMode: Bool, catalogPath: String?,
+                       catalog: Catalog, serverOverride: String?, appCatalog: () -> Catalog?,
+                       savedPassphrase: () -> String?) -> ServerResolution {
+        let configuredServer = serverOverride
+            ?? (catalogPath == nil ? catalog.downloadServer : appCatalog()?.downloadServer)
+        return resolveServer(serverFlag: serverFlag, passFlag: passFlag, token: token, serverMode: serverMode,
+                             builtInServer: serverOverride ?? catalog.downloadServer, configuredServer: configuredServer,
+                             builtInFromCatalogFile: catalogPath != nil && serverOverride == nil,
+                             savedPassphrase: savedPassphrase)
+    }
+
+    /// The exit code for refused download access: 2 (usage), as for a plain-http --server. Nil when it may go ahead.
+    static func exitCode(for resolution: ServerResolution) -> Int32? {
+        if case .refused = resolution { return ExitCode.usage }
+        return nil
     }
 
     /// Applies the command line's download access, or exits 2 when it was refused.
@@ -99,7 +124,7 @@ enum CLI {
         switch resolution {
         case .refused(let message):
             AppLog.shared.log("cli: \(cmd) refused: \(message)")
-            exit(fail(ExitCode.usage, message))
+            exit(fail(exitCode(for: resolution) ?? ExitCode.usage, message))
         case .use(let choice):
             if choice.savedWithheld, let server = choice.server {
                 AppLog.shared.log("cli: \(cmd): \(AppLog.hostPath(URL(string: server))) isn't the configured download server, so the saved passphrase isn't sent to it (full releases only)")
@@ -181,24 +206,22 @@ enum CLI {
         // Resolve download auth: explicit server flags win (either flag implies server mode, the URL
         // defaulting to the built-in relay); then a usable token; then the GUI-configured server mode
         // (built-in URL + saved passphrase) so a machine set up in the app works with no flags at all.
-        let builtInServer = AppState.serverOverride ?? catalog.downloadServer
         // The configured download server — the only one the saved passphrase goes to — is the app's own catalog's (or
-        // the settings override), never one named by a --catalog file.
-        let configuredServer = AppState.serverOverride
-            ?? (catalogPath == nil ? catalog.downloadServer : (try? Catalog.load())?.downloadServer)
+        // the settings override), never one named by a --catalog file (see `access`).
         if cmd == "--self-update" {
             // Only what's on the command line (no Keychain): `--server <url>` alone is that download server without a
             // passphrase, as on Windows; no server flag goes straight to GitHub (the launcher's repo is public).
-            use(resolveServer(serverFlag: serverBase, passFlag: serverPass, token: token, serverMode: false,
-                              builtInServer: builtInServer, configuredServer: configuredServer, savedPassphrase: { nil }),
+            use(access(serverFlag: serverBase, passFlag: serverPass, token: token, serverMode: false, catalogPath: catalogPath,
+                       catalog: catalog, serverOverride: AppState.serverOverride, appCatalog: { try? Catalog.load() },
+                       savedPassphrase: { nil }),
                 cmd: cmd)
         } else if !needsAuth {
             // Local verb — dispatch with no credentials resolved (and no Keychain access).
         } else {
-            use(resolveServer(serverFlag: serverBase, passFlag: serverPass, token: token,
-                              serverMode: AppState.authMode == .server, builtInServer: builtInServer,
-                              configuredServer: configuredServer,
-                              savedPassphrase: { ServerAuthStore.exists() ? ServerAuthStore.load() : nil }),
+            use(access(serverFlag: serverBase, passFlag: serverPass, token: token, serverMode: AppState.authMode == .server,
+                       catalogPath: catalogPath, catalog: catalog, serverOverride: AppState.serverOverride,
+                       appCatalog: { try? Catalog.load() },
+                       savedPassphrase: { ServerAuthStore.exists() ? ServerAuthStore.load() : nil }),
                 cmd: cmd)
         }
 
@@ -239,16 +262,32 @@ enum CLI {
         return o
     }
 
-    /// --list --json: the catalog with what's installed, the build this Mac would get, and every platform's file names.
-    private static func listJSON(catalog: Catalog, token: String?) {
-        let im = InstallManager.shared
+    /// What --list found: one `listEntry` per app with its release filled in, and the download server's busy answer
+    /// (its friendly line) when it gave one.
+    struct ListResult {
         var apps: [[String: Any]] = []
-        runBlocking {
-            let client: GitHubClient? = hasAuth(token: token) ? makeClient(token: token) : nil
-            for app in catalog.apps {
-                var o = listEntry(app, installed: im.installedVersion(app.id))
-                if let client {
+        var busy: String?
+        /// The app that got the busy answer (every app after it wasn't asked).
+        var busyIndex: Int?
+        /// 0, or 5 when the download server was busy (as --download).
+        var exitCode: Int32 { busy == nil ? ExitCode.ok : ExitCode.download }
+    }
+
+    /// Asks for each app's releases in turn (`client` nil: none asked, each says "no-auth"). A busy answer stops the
+    /// pass: that app (with the busy line as its "error") and every one after it get the status "busy", and the ones
+    /// after it are not asked, since asking again now only adds to the server's load. The same words as the Windows
+    /// command line.
+    static func listing(catalog: Catalog, client: GitHubClient?, installed: (String) -> String?) async -> ListResult {
+        var out = ListResult()
+        for (index, app) in catalog.apps.enumerated() {
+            var o = listEntry(app, installed: installed(app.id))
+            if let client {
+                if out.busy != nil {
+                    o["status"] = "busy"
+                } else {
                     do {
+                        // The releases LIST endpoint tells "no access" (404, hidden in the window) apart from
+                        // "accessible but no release yet" (200 []).
                         let all = try await client.releases(owner: app.owner, repo: app.repo)
                         if let rel = AppState.latest(from: all) {
                             o["latest"] = rel.tagName
@@ -259,56 +298,68 @@ enum CLI {
                     } catch GitHubError.notAccessible { o["status"] = "no-access" }
                     catch GitHubError.unauthorized { o["status"] = "unauthorized" }
                     catch GitHubError.needsPassphrase { o["status"] = "needs-passphrase" }
+                    catch let e as GitHubError where e.isBusy {
+                        o["status"] = "busy"
+                        o["error"] = e.localizedDescription   // only the app that got the answer carries its line
+                        out.busy = e.localizedDescription
+                        out.busyIndex = index
+                        AppLog.shared.log("cli: --list: the download server is busy at \(app.id); the apps after it are not asked")
+                    }
                     catch { o["status"] = "error"; o["error"] = error.localizedDescription }
                 }
-                apps.append(o)
             }
+            out.apps.append(o)
         }
-        let doc: [String: Any] = ["schema": 1, "platform": "macos", "apps": apps]
+        return out
+    }
+
+    /// --list --json: the catalog with what's installed, the build this Mac would get, and every platform's file names.
+    /// A busy download server: the JSON still prints (status "busy"), then one "error:" line, exit 5.
+    private static func listJSON(catalog: Catalog, token: String?) {
+        let im = InstallManager.shared
+        var result = ListResult()
+        runBlocking {
+            let client: GitHubClient? = hasAuth(token: token) ? makeClient(token: token) : nil
+            result = await listing(catalog: catalog, client: client, installed: { im.installedVersion($0) })
+        }
+        let doc: [String: Any] = ["schema": 1, "platform": "macos", "apps": result.apps]
         guard let data = try? JSONSerialization.data(withJSONObject: doc, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else {
             exit(fail(ExitCode.failed, "couldn't write the list as JSON."))
         }
         print(String(decoding: data, as: UTF8.self))
+        if let busy = result.busy { exit(fail(result.exitCode, busy)) }
     }
 
     private static func list(catalog: Catalog, token: String?) {
         print("JBTheatreTools — \(catalog.apps.count) apps (platform: macOS)\n")
         let im = InstallManager.shared
+        var result = ListResult()
         runBlocking {
             let client: GitHubClient? = hasAuth(token: token) ? makeClient(token: token) : nil
-            for app in catalog.apps {
-                let installed = im.installedVersion(app.id) ?? "—"
-                var latest = "?", note = ""
-                if let client = client {
-                    do {
-                        // Use the releases LIST endpoint so we can tell "no access" (404 → hidden in
-                        // the GUI) apart from "accessible but no release yet" (200 []).
-                        let all = try await client.releases(owner: app.owner, repo: app.repo)
-                        if let rel = AppState.latest(from: all) {
-                            latest = rel.tagName
-                            if let a = rel.assets.first(where: { $0.name == app.macAssetName }) {
-                                note = "\(a.name) (\(byteString(a.size)))"
-                            } else {
-                                note = "⚠︎ no macOS asset (\(app.macAssetName ?? "?"))"
-                            }
-                        } else {
-                            latest = "none"; note = "accessible, no release yet"
-                        }
-                    } catch GitHubError.notAccessible {
-                        latest = "—"; note = "HIDDEN — token has no access to this repo"
-                    } catch GitHubError.unauthorized {
-                        latest = "—"; note = "passphrase or token not accepted"
-                    } catch GitHubError.needsPassphrase {
-                        latest = "—"; note = "needs the suite passphrase (--server-pass)"
-                    } catch {
-                        latest = "error"; note = error.localizedDescription
-                    }
-                } else {
-                    note = "no auth — set $GITHUB_TOKEN, pass --token, or --server + --server-pass"
-                }
-                print("  \(pad(app.name, 20))  installed=\(pad(installed, 8))  latest=\(pad(latest, 10))  \(note)")
-            }
+            result = await listing(catalog: catalog, client: client, installed: { im.installedVersion($0) })
         }
+        for (index, (app, o)) in zip(catalog.apps, result.apps).enumerated() {
+            let installed = o["installed"] as? String ?? "—"
+            let tag = o["latest"] as? String
+            let latest: String, note: String
+            switch o["status"] as? String {
+            case "ok":
+                latest = tag ?? "?"
+                note = "\(app.macAssetName ?? "?") (\(byteString(o["size"] as? Int ?? 0)))"
+            case "no-build": latest = tag ?? "?"; note = "⚠︎ no macOS asset (\(app.macAssetName ?? "?"))"
+            case "no-release": latest = "none"; note = "accessible, no release yet"
+            case "no-access": latest = "—"; note = "HIDDEN — token has no access to this repo"
+            case "unauthorized": latest = "—"; note = "passphrase or token not accepted"
+            case "needs-passphrase": latest = "—"; note = "needs the suite passphrase (--server-pass)"
+            case "busy":
+                latest = "busy"
+                note = index == result.busyIndex ? (result.busy ?? "") : ServerBusy.notStarted
+            case "error": latest = "error"; note = o["error"] as? String ?? ""
+            default: latest = "?"; note = "no auth — set $GITHUB_TOKEN, pass --token, or --server + --server-pass"
+            }
+            print("  \(pad(app.name, 20))  installed=\(pad(installed, 8))  latest=\(pad(latest, 10))  \(note)")
+        }
+        if let busy = result.busy { exit(fail(result.exitCode, busy)) }
     }
 
     private static func installed(catalog: Catalog) {
@@ -406,19 +457,14 @@ enum CLI {
                 final class PctBox: @unchecked Sendable { var last = -1 }
                 let pctBox = PctBox()
                 var signedHash: String?
-                let verification: VerifyResult
-                do {
-                    try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: asset.id, to: zip,
-                                                   maxBytes: DownloadLimits.maxFor(asset.name, listedSize: Int64(asset.size)),
-                                                   name: asset.name) { p in
-                        let pct = Int(p * 100)
-                        if pct != pctBox.last, pct % 10 == 0 { pctBox.last = pct; print("  \(pct)%") }
-                    }
-                    verification = try await AppState.verifyDownload(zip, asset: asset, release: rel, app: app, client: client,
-                                                                     onVerifiedHash: { signedHash = $0 })
-                } catch {
-                    try? FileManager.default.removeItem(at: zip)   // refused (too big, a bad signature…): nothing stays
-                    throw error
+                // Refused (too big, a bad signature…): nothing stays (downloadVerified deletes it).
+                let verification = try await client.downloadVerified(owner: app.owner, repo: app.repo, asset: asset, to: zip,
+                                                                     progress: { p in
+                    let pct = Int(p * 100)
+                    if pct != pctBox.last, pct % 10 == 0 { pctBox.last = pct; print("  \(pct)%") }
+                }) { file in
+                    try await AppState.verifyDownload(file, asset: asset, release: rel, app: app, client: client,
+                                                      onVerifiedHash: { signedHash = $0 })
                 }
                 // Strict for current releases (no --tag): must checksum-verify. An explicit --tag install
                 // (older build) stays verify-if-present. A hash mismatch always aborts (throws above).
@@ -473,13 +519,21 @@ enum CLI {
         return code
     }
 
-    /// A network verb's failure: one "error:" line. The download server's busy answer exits 5 (download failed: retry
-    /// later) with its friendly line; anything else exits 1 as before.
+    /// A network verb's failure: one "error:" line, exiting `failureCode(for:)`.
     private static func failed(_ error: Error) -> Int32 {
-        fail((error as? GitHubError)?.isBusy == true ? ExitCode.download : ExitCode.failed, error.localizedDescription)
+        fail(failureCode(for: error), error.localizedDescription)
     }
 
-    private static func exitCode(for error: Error) -> Int32 {
+    /// The exit code of a failed --install, --releases, --self-check, --self-download or --self-update: the download
+    /// server's busy answer exits 5 (download failed: retry later), a file bigger than its release lists exits 6
+    /// (rejected, as --download does), anything else 1.
+    static func failureCode(for error: Error) -> Int32 {
+        if (error as? GitHubError)?.isBusy == true { return ExitCode.download }
+        if error is DownloadLimits.TooLarge { return ExitCode.rejected }
+        return ExitCode.failed
+    }
+
+    static func exitCode(for error: Error) -> Int32 {
         switch error {
         case ReleaseDownload.Failure.missingFile: return ExitCode.download
         case ReleaseDownload.Failure.badAssetName: return ExitCode.usage
@@ -543,8 +597,7 @@ enum CLI {
                 let result = try await ReleaseDownload.run(folder: dir, assetName: asset.name, expectedSize: asset.size,
                                                            repo: app.repo, tag: rel.tagName) { name, dest in
                     guard let a = files.first(where: { $0.name == name }) else { throw GitHubError.assetNotFound(name) }
-                    try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: a.id, to: dest,
-                                                   maxBytes: DownloadLimits.maxFor(name, listedSize: Int64(a.size)), name: name)
+                    try await client.downloadReleaseFile(owner: app.owner, repo: app.repo, asset: a, to: dest)
                 }
                 AppLog.shared.log("cli: downloaded \(app.id) \(rel.tagName) \(asset.name) (sha256 ok)")
                 if json {
@@ -624,16 +677,8 @@ enum CLI {
                 print("Downloading \(asset.name) (\(byteString(asset.size))) @ \(info.tagName)…")
                 // Strict verify, exactly like the GUI self-update: size + suite-signed SHA256SUMS + hash. A failure
                 // deletes the download and exits non-zero.
-                let verification: VerifyResult
-                do {
-                    try await client.downloadAsset(owner: s.owner, repo: s.repo, assetId: asset.id, to: dest,
-                                                   maxBytes: DownloadLimits.maxFor(asset.name, listedSize: Int64(asset.size)),
-                                                   name: asset.name)
-                    verification = try await AppState.verifyDownload(dest, asset: asset, release: info,
-                                                                     app: CatalogApp.forSelf(s), client: client)
-                } catch {
-                    try? FileManager.default.removeItem(at: dest)
-                    throw error
+                let verification = try await client.downloadVerified(owner: s.owner, repo: s.repo, asset: asset, to: dest) { file in
+                    try await AppState.verifyDownload(file, asset: asset, release: info, app: CatalogApp.forSelf(s), client: client)
                 }
                 guard verification == .verified else {
                     try? FileManager.default.removeItem(at: dest)
@@ -718,7 +763,9 @@ enum CLI {
                  --to-applications   Install into the Applications folder (with --install)
                  --edition <e>       An app's Light or Full edition (light / full; default: its first) — with
                                      --install, --uninstall and --download
-                 --catalog <path>    Use a specific catalog.json
+                 --catalog <path>    Use a specific catalog.json. Its download server must be https (plain http
+                                     only to this computer), and it never gets the saved passphrase:
+                                     --catalog x.json --server-pass P sends P to the https server x.json names
                  --json              Machine-readable answer (with --list, --installed, --download)
                  --include-passwords Also back up saved passwords (with --backup-all)
                  --no-passwords      Leave this computer's passwords as they are (with --restore-all)
@@ -729,10 +776,13 @@ enum CLI {
         Note: a secret passed via --token / --server-pass is visible to other local users (process
               list / shell history). Prefer $GITHUB_TOKEN or the saved Keychain values where possible.
 
-        Exit codes (--download, --list --json): 0 ok · 1 failed · 2 usage · 3 no access · 4 not found
+        Exit codes (--download): 0 ok · 1 failed · 2 usage · 3 no access · 4 not found
                     5 download failed (retry; also when the download server is busy) · 6 verification failed
                     9 the app is open (--install and --uninstall never close it: close it, then retry).
-                    Errors are one line on stderr, "error: ".
+                    Every network command: 2 when a server address is refused (plain http to another
+                    computer), 5 when the download server is busy (--list stops asking and marks the
+                    rest "busy"), 6 when a file is bigger than its release lists (--install,
+                    --self-download, --self-update, --download). Errors are one line on stderr, "error: ".
         """)
     }
 

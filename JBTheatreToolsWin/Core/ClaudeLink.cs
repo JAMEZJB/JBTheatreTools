@@ -3,43 +3,41 @@ using System.Text.Json.Nodes;
 namespace JBTheatreTools;
 
 /// <summary><c>claude.json</c> — Claude's switch, show lock and permissions, shared by Stagehand (the suite app that sets
-/// what Claude may do in each app), every app and this launcher, which writes only the suite-wide <c>showLock</c> so
-/// the three show locks stay in step. %APPDATA%\JBTheatreTools\claude.json, written atomically under claude.json.lock
-/// (<see cref="SettingsFileLock"/>, docs/settings-file-lock.md).</summary>
+/// what Claude may do in each app), every app and this launcher, which writes only the suite-wide <c>showLock</c> and an
+/// app's own <c>showLock</c>, so the show locks stay in step. %APPDATA%\JBTheatreTools\claude.json, written atomically
+/// under claude.json.lock (<see cref="SettingsFileLock"/>, docs/settings-file-lock.md).</summary>
 public static class ClaudeSettingsFile
 {
     public static string DefaultPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "JBTheatreTools", "claude.json");
 
+    /// <summary>Tries of a replace refused while a reader has the file open, <see cref="ReplaceEvery"/> apart, inside the
+    /// lock: at most 0.5 s, well inside another writer's 2 s wait.</summary>
+    public const int ReplaceTries = 10;
+    public static readonly TimeSpan ReplaceEvery = TimeSpan.FromMilliseconds(50);
+
+    public enum State { Missing, Unreadable, Document }
+
+    /// <summary>claude.json as it is on disk. <c>Unreadable</c> (it exists but can't be read, isn't a JSON object or
+    /// isn't schema 1) is never replaced by a writer; <c>Why</c> says why, for the log.</summary>
+    public static (State State, JsonObject? Document, string Why) Load(string? path = null)
+    {
+        var p = path ?? DefaultPath;
+        byte[] data;
+        try { data = File.ReadAllBytes(p); }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return (State.Missing, null, ""); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        { return (State.Unreadable, null, ex.Message); }
+        if (SuiteBackup.ParseObject(data) is not { } d) return (State.Unreadable, null, "it isn't a JSON object");
+        if (SuiteBackup.Int(d["schema"]) != 1) return (State.Unreadable, null, "its schema isn't 1");
+        return (State.Document, d, "");
+    }
+
     /// <summary>The suite-wide show lock, or null when there's no file or it can't be read.</summary>
     public static bool? SuiteShowLock(string? path = null)
     {
-        try
-        {
-            var p = path ?? DefaultPath;
-            if (!File.Exists(p) || SuiteBackup.ParseObject(File.ReadAllBytes(p)) is not { } d || SuiteBackup.Int(d["schema"]) != 1)
-                return null;
-            return SuiteBackup.Bool(d["showLock"]) ?? false;
-        }
+        try { return Load(path) is (State.Document, { } d, _) ? SuiteBackup.Bool(d["showLock"]) ?? false : null; }
         catch (Exception) { return null; }
-    }
-
-    /// <summary>Sets the suite-wide show lock and keeps the rest of the file. An unreadable file becomes a fresh,
-    /// disconnected one rather than refusing the switch: the operator is never blocked. Never throws (false = not saved;
-    /// the launcher's own show lock still holds). A refused replace is tried again up to <paramref name="retries"/> times,
-    /// 50 ms apart (0 = one try only, for code on the UI thread that mustn't wait). The read and the write happen under
-    /// <see cref="SettingsFileLock"/>, waiting at most <paramref name="lockWait"/> for another writer (default: 2 s, or
-    /// <see cref="SettingsFileLock.QuickWait"/> when <paramref name="retries"/> is 0).</summary>
-    public static bool SetSuiteShowLock(bool on, string? path = null, int retries = 40, TimeSpan? lockWait = null,
-                                        Action<string>? warn = null)
-    {
-        try
-        {
-            var p = path ?? DefaultPath;
-            var wait = lockWait ?? (retries == 0 ? SettingsFileLock.QuickWait : SettingsFileLock.DefaultWait);
-            return SettingsFileLock.With(p, () => { Write(on, p, retries); return true; }, wait, warn: warn);
-        }
-        catch (Exception) { return false; }
     }
 
     /// <summary>Apps whose own Show lock is on (their in-window switch, Stagehand, or the launcher's app details).</summary>
@@ -48,56 +46,97 @@ public static class ClaudeSettingsFile
         var set = new HashSet<string>(StringComparer.Ordinal);
         try
         {
-            var p = path ?? DefaultPath;
-            if (File.Exists(p) && SuiteBackup.ParseObject(File.ReadAllBytes(p)) is { } d && SuiteBackup.Int(d["schema"]) == 1
-                && d["apps"] is JsonObject apps)
-                foreach (var (id, v) in apps) if (SuiteBackup.Bool(v?["showLock"]) == true) set.Add(id);
+            if (Load(path) is (State.Document, { } d, _) && d["apps"] is JsonObject apps)
+                foreach (var (id, v) in apps) if (v is JsonObject o && SuiteBackup.Bool(o["showLock"]) == true) set.Add(id);
         }
         catch (Exception) { }
         return set;
     }
 
-    /// <summary>One app's own Show lock (the launcher's app details), keeping the rest of the file, under
-    /// <see cref="SettingsFileLock"/>. Never throws.</summary>
-    public static bool SetAppShowLock(string appId, bool on, string? path = null, TimeSpan? lockWait = null,
-                                      Action<string>? warn = null)
+    /// <summary>Which copy of claude.json is on disk: every writer replaces the file, so any write by anyone changes this.
+    /// "none" when there's no file.</summary>
+    public static string Stamp(string? path = null)
     {
         try
         {
-            var p = path ?? DefaultPath;
-            return SettingsFileLock.With(p, () =>
-            {
-                JsonObject d = new() { ["schema"] = 1, ["enabled"] = false, ["showLock"] = false, ["apps"] = new JsonObject() };
-                if (File.Exists(p) && SuiteBackup.ParseObject(File.ReadAllBytes(p)) is { } old && SuiteBackup.Int(old["schema"]) == 1) d = old;
-                if (d["apps"] is not JsonObject apps) d["apps"] = apps = new JsonObject();
-                if (apps[appId] is not JsonObject app) apps[appId] = app = new JsonObject();
-                app["showLock"] = on;
-                // Readers hold the file for milliseconds; a refused replace is tried again, inside the lock.
-                for (int attempt = 0; ; attempt++)
-                {
-                    try { SuiteBackup.AtomicWrite(p, SuiteBackup.Json(d)); return true; }
-                    catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < 40) { Thread.Sleep(50); }
-                }
-            }, lockWait ?? SettingsFileLock.DefaultWait, warn: warn);
+            var info = new FileInfo(path ?? DefaultPath);
+            return info.Exists ? $"{info.LastWriteTimeUtc.Ticks}:{info.CreationTimeUtc.Ticks}:{info.Length}" : "none";
         }
-        catch (Exception) { return false; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        { return "none"; }
     }
 
-    private static void Write(bool on, string p, int retries)
+    /// <summary>Sets the suite-wide show lock and keeps the rest of the file. Never throws: true when the file now says
+    /// <paramref name="on"/>; false when nothing was written (the launcher's own show lock still holds): another writer
+    /// held claude.json.lock for the whole wait, the file exists but can't be read (it is left as it is), the replace kept
+    /// being refused, or <paramref name="onlyIfStamp"/> was given and the file has been written by someone else since.
+    /// <paramref name="quick"/>: one try with a short wait (<see cref="SettingsFileLock.QuickWait"/>), for the UI thread;
+    /// otherwise up to 2 s for the lock and <see cref="ReplaceTries"/> tries of the replace.</summary>
+    public static bool SetSuiteShowLock(bool on, string? path = null, bool quick = false, string? onlyIfStamp = null,
+                                        TimeSpan? lockWait = null, Action<string>? warn = null)
     {
-        JsonObject d = new() { ["schema"] = 1, ["enabled"] = false, ["showLock"] = false, ["apps"] = new JsonObject() };
+        var ok = Edit(path ?? DefaultPath, d =>
+        {
+            if (SuiteBackup.Bool(d["showLock"]) == on) return false;
+            d["showLock"] = on;
+            return true;
+        }, $"show lock {(on ? "on" : "off")}", quick ? 1 : ReplaceTries,
+           lockWait ?? (quick ? SettingsFileLock.QuickWait : SettingsFileLock.DefaultWait), onlyIfStamp, warn);
+        if (ok) Log.Debug("claude", $"claude.json: suite show lock is {(on ? "on" : "off")} (shared with Stagehand and the apps)");
+        return ok;
+    }
+
+    /// <summary>One app's own Show lock (the launcher's app details), keeping the rest of the file. Never throws; false
+    /// for the same reasons as <see cref="SetSuiteShowLock"/>.</summary>
+    public static bool SetAppShowLock(string appId, bool on, string? path = null, TimeSpan? lockWait = null,
+                                      Action<string>? warn = null) =>
+        Edit(path ?? DefaultPath, d =>
+        {
+            if (d["apps"] is not JsonObject apps) d["apps"] = apps = new JsonObject();
+            if (apps[appId] is not JsonObject app) apps[appId] = app = new JsonObject();
+            if (SuiteBackup.Bool(app["showLock"]) == on) return false;
+            app["showLock"] = on;
+            return true;
+        }, $"{appId}'s show lock", ReplaceTries, lockWait ?? SettingsFileLock.DefaultWait, null, warn);
+
+    /// <summary>Read → change → write tmp → replace, holding claude.json.lock. <paramref name="change"/> returns false
+    /// when the file already says what it should (nothing is written). A missing file starts fresh (disconnected,
+    /// unlocked); one that exists but can't be read is never replaced, because that would drop every app's permissions,
+    /// its show locks and Claude's switch: the write fails instead. A replace refused while a reader has the file open is
+    /// tried again, inside the lock, up to <paramref name="tries"/> times.</summary>
+    private static bool Edit(string p, Func<JsonObject, bool> change, string what, int tries, TimeSpan wait,
+                             string? onlyIfStamp, Action<string>? warn)
+    {
+        warn ??= m => Log.Warn("claude", m);
         try
         {
-            if (File.Exists(p) && SuiteBackup.ParseObject(File.ReadAllBytes(p)) is { } old && SuiteBackup.Int(old["schema"]) == 1) d = old;
+            return SettingsFileLock.With(p, () =>
+            {
+                if (onlyIfStamp != null && Stamp(p) != onlyIfStamp)
+                {
+                    Log.Write($"claude.json was written by another program since: {what} not written over it");
+                    return false;
+                }
+                var (state, old, why) = Load(p);
+                if (state == State.Unreadable)
+                {
+                    warn($"{p} can't be read ({why}), so it is left as it is: {what} not written");
+                    return false;
+                }
+                var d = old ?? new JsonObject { ["schema"] = 1, ["enabled"] = false, ["showLock"] = false, ["apps"] = new JsonObject() };
+                if (!change(d) && state == State.Document) return true;
+                var bytes = SuiteBackup.Json(d);
+                for (int attempt = 1; ; attempt++)
+                {
+                    try { SuiteBackup.AtomicWrite(p, bytes); return true; }
+                    catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < tries) { Thread.Sleep(ReplaceEvery); }
+                }
+            }, wait, warn);
         }
-        catch (IOException) { }
-        if (File.Exists(p) && SuiteBackup.Bool(d["showLock"]) == on) return;
-        d["showLock"] = on;
-        // Readers (every connected app) hold it for milliseconds; a replace can briefly be refused — try again.
-        for (int attempt = 0; ; attempt++)
+        catch (Exception ex)
         {
-            try { SuiteBackup.AtomicWrite(p, SuiteBackup.Json(d)); return; }
-            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < retries) { Thread.Sleep(50); }
+            Log.Warn("claude", $"claude.json could not be saved at {p}, so {what} is not shared ({ex.Message})");
+            return false;
         }
     }
 }

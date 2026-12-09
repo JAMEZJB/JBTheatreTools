@@ -114,6 +114,101 @@ public sealed class SuiteBackupTests : IDisposable
         Assert.Equal(kind, e.Kind);
     }
 
+    /// <summary>A manifest whose list or entries aren't the shape a backup writes is refused as a whole, as "not a
+    /// backup" — never a .NET message, never read as a backup with fewer (or no) apps. The same rule as the Mac.</summary>
+    [Theory]
+    [InlineData("\"apps\":[42]")]
+    [InlineData("\"apps\":[\"psntools.jbtt-settings\"]")]
+    [InlineData("\"apps\":[[\"psntools\"]]")]
+    [InlineData("\"apps\":[true]")]
+    [InlineData("\"apps\":[null]")]
+    [InlineData("\"apps\":{\"psntools\":{}}")]
+    [InlineData("\"apps\":\"psntools\"")]
+    [InlineData("\"apps\":null")]
+    [InlineData("\"launcher_version\":\"1.42.0\"")]   // no list at all
+    [InlineData("\"apps\":[{\"id\":7,\"file\":\"psntools.jbtt-settings\"}]")]
+    [InlineData("\"apps\":[{\"id\":\"psntools\",\"file\":[\"psntools.jbtt-settings\"]}]")]
+    [InlineData("\"apps\":[{\"id\":\"psntools\"}]")]
+    [InlineData("\"apps\":[{\"file\":\"psntools.jbtt-settings\"}]")]
+    [InlineData("\"apps\":[{\"id\":\"\",\"file\":\"psntools.jbtt-settings\"}]")]
+    [InlineData("\"apps\":[{\"id\":\"psntools\",\"file\":\"psntools.jbtt-settings\",\"name\":{}}]")]
+    [InlineData("\"apps\":[{\"id\":\"psntools\",\"file\":\"psntools.jbtt-settings\",\"version\":1.7}]")]
+    [InlineData("\"apps\":[{\"id\":\"psntools\",\"file\":\"psntools.jbtt-settings\",\"edition\":false}]")]
+    [InlineData("\"apps\":[],\"launcher\":7")]
+    [InlineData("\"apps\":[],\"launcher\":\"launcher.jbtt-settings\"")]
+    [InlineData("\"apps\":[],\"launcher\":[\"launcher.jbtt-settings\"]")]
+    [InlineData("\"apps\":[],\"launcher\":{\"file\":7}")]
+    [InlineData("\"apps\":[],\"launcher\":{}")]
+    public void AManifestOfTheWrongShapeIsNotABackup(string body)
+    {
+        var data = Encoding.UTF8.GetBytes("{\"format\":\"jbtt-suite-backup\",\"schema\":1," + body + "}");
+        var e = Assert.Throws<SuiteBackup.Failure>(() => BundleManifest.Parse(data));
+        Assert.Equal(SuiteBackup.FailureKind.NotABackup, e.Kind);
+        Assert.Equal("That file isn't a JB Theatre Tools backup.", e.Message);
+    }
+
+    [Fact]
+    public void AManifestOfTheRightShapeStillReads()
+    {
+        var m = BundleManifest.Parse(Encoding.UTF8.GetBytes("""
+        {"format":"jbtt-suite-backup","schema":1,"apps":[{"id":"psntools","file":"psntools.jbtt-settings","name":null,"edition":null}],
+         "launcher":null,"source":"placeholder, not an object"}
+        """));
+        Assert.Equal(("psntools", "psntools", ""), (m.Apps.Single().Id, m.Apps.Single().Name, m.Apps.Single().Version));
+        Assert.Null(m.LauncherFile);
+        Assert.Empty(m.Source);
+    }
+
+    /// <summary>A name Windows keeps for a device is never a file in a backup, nor a name that can't be a Windows file.</summary>
+    [Theory]
+    [InlineData("CON.jbtt-settings")]
+    [InlineData("con.jbtt-settings")]
+    [InlineData("NUL.jbtt-settings")]
+    [InlineData("Aux.jbtt-settings")]
+    [InlineData("PRN.jbtt-settings")]
+    [InlineData("COM1.jbtt-settings")]
+    [InlineData("lpt9.jbtt-settings")]
+    [InlineData("COM\u00B9.jbtt-settings")]
+    [InlineData("CON.placeholder.jbtt-settings")]
+    [InlineData("CON .jbtt-settings")]
+    [InlineData("CONIN$.jbtt-settings")]
+    [InlineData("a|b.jbtt-settings")]
+    [InlineData("a?.jbtt-settings")]
+    [InlineData("a*.jbtt-settings")]
+    [InlineData("a<b.jbtt-settings")]
+    [InlineData("a\"b.jbtt-settings")]
+    [InlineData("a\tb.jbtt-settings")]
+    public void DeviceAndUnusableNamesAreRefused(string name)
+    {
+        Assert.False(BundleManifest.SafeName(name));
+        var m = BundleManifest.Parse(Encoding.UTF8.GetBytes(new JsonObject
+        {
+            ["format"] = "jbtt-suite-backup", ["schema"] = 1,
+            ["apps"] = new JsonArray(new JsonObject { ["id"] = "placeholder", ["file"] = name }),
+            ["launcher"] = new JsonObject { ["file"] = name },
+        }.ToJsonString()));
+        Assert.Empty(m.Apps);
+        Assert.Null(m.LauncherFile);
+    }
+
+    [Theory]
+    [InlineData("psntools.jbtt-settings")]
+    [InlineData("console.jbtt-settings")]
+    [InlineData("com10.jbtt-settings")]
+    [InlineData("lpt.jbtt-settings")]
+    [InlineData("pdftools@full.jbtt-settings")]
+    public void OrdinaryNamesStillPass(string name) => Assert.True(BundleManifest.SafeName(name));
+
+    [Fact]
+    public void AFileTheArchiveLacksMapsToANameChosenHere()
+    {
+        var opened = new SuiteBundle.Opened(Path.Combine(Path.GetTempPath(), "placeholder-folder"),
+            new BundleManifest("", new JsonObject(), "", new(), null), new Dictionary<string, string>());
+        var path = opened.PathOf("CON.jbtt-settings");
+        Assert.Equal("m000.jbtt-settings", Path.GetFileName(path));
+        Assert.DoesNotContain("CON", path);
+    }
+
     [Fact]
     public void ManifestRefusesPathsAndDuplicates()
     {
@@ -289,12 +384,10 @@ public sealed class SuiteBackupTests : IDisposable
         Assert.False(d["showLock"]!.GetValue<bool>());
         Assert.True(d["enabled"]!.GetValue<bool>());
         Assert.True(d["apps"]!["dmxtools"]!["showLock"]!.GetValue<bool>());
-        // A damaged file never blocks the switch: it becomes a fresh, disconnected one.
+        // A damaged file is never replaced (docs/settings-file-lock.md): the write fails and the file is left as it is.
         File.WriteAllText(path, "{broken");
-        ClaudeSettingsFile.SetSuiteShowLock(true, path);
-        var fresh = JsonNode.Parse(File.ReadAllText(path))!;
-        Assert.True(fresh["showLock"]!.GetValue<bool>());
-        Assert.False(fresh["enabled"]!.GetValue<bool>());
+        Assert.False(ClaudeSettingsFile.SetSuiteShowLock(true, path));
+        Assert.Equal("{broken", File.ReadAllText(path));
     }
 
     [Fact]

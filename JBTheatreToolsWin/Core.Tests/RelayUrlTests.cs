@@ -2,7 +2,7 @@ using Xunit;
 
 namespace JBTheatreTools.Tests;
 
-/// <summary>F2: the invisible relay override is honoured only for https on a jamesbreedon.com host; a
+/// <summary>The invisible relay override is honoured only for https on a jamesbreedon.com host; a
 /// rejected/absent override falls back to the catalog URL.</summary>
 public class RelayUrlTests
 {

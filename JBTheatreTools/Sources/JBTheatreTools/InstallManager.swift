@@ -43,7 +43,7 @@ enum InstallError: LocalizedError {
     /// The app being updated/relocated is currently running — replacing its bundle would break the
     /// running process mid-use.
     case appRunning(String)
-    /// Something the launcher didn't install already occupies the destination — don't destroy it (F6).
+    /// Something the launcher didn't install already occupies the destination — don't destroy it.
     case destinationOccupied(String)
     /// The app is set to run as Intel (or only has an Intel build) and Rosetta isn't installed on this Mac.
     case rosettaMissing
@@ -449,7 +449,7 @@ final class InstallManager: @unchecked Sendable {
             let ourPath = m[key]?.path
 
             let running = InstallGuard.openBundles()
-            // F4: never replace a bundle that's currently running — our old install, or whatever sits at dest.
+            // Never replace a bundle that's currently running — our old install, or whatever sits at dest.
             for candidate in ([ourPath.map { URL(fileURLWithPath: $0) }, dest].compactMap { $0 }) {
                 if InstallGuard.isRunning(candidate, amongRunning: running) {
                     AppLog.shared.warn("install", "\(app.id): refused, \(candidate.lastPathComponent) at \(candidate.deletingLastPathComponent().path) is open right now (\(running.count) bundle(s) open)")
@@ -457,7 +457,7 @@ final class InstallManager: @unchecked Sendable {
                 }
             }
             AppLog.shared.debug("install", "\(app.id): running-app check passed (\(running.count) bundle(s) open, none of them this app)")
-            // F6: a bundle at dest that we didn't install is a stranger — surface it, don't destroy it.
+            // A bundle at dest that we didn't install is a stranger — surface it, don't destroy it.
             if InstallGuard.isStranger(destExists: fm.fileExists(atPath: dest.path), destPath: dest.path, ourPath: ourPath) {
                 AppLog.shared.warn("install", "\(app.id): refused, something this launcher did not install is already at \(dest.path)")
                 throw InstallError.destinationOccupied(dest.path)
@@ -547,12 +547,12 @@ final class InstallManager: @unchecked Sendable {
             try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
             let dest = targetDir.appendingPathComponent(current.lastPathComponent)
             let running = InstallGuard.openBundles()
-            // F4: don't move a bundle that's currently running (breaks the live process).
+            // Don't move a bundle that's currently running (breaks the live process).
             if InstallGuard.isRunning(current, amongRunning: running) {
                 throw InstallError.appRunning(installedDisplayName(appId) ?? appId)
             }
             if dest.standardizedFileURL.path != current.standardizedFileURL.path {
-                // F6: don't destroy a stranger already sitting at the destination.
+                // Don't destroy a stranger already sitting at the destination.
                 if InstallGuard.isStranger(destExists: fm.fileExists(atPath: dest.path), destPath: dest.path, ourPath: rec.path) {
                     throw InstallError.destinationOccupied(dest.path)
                 }

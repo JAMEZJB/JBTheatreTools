@@ -7,8 +7,8 @@ namespace JBTheatreTools.Tests;
 
 /// <summary>The download server answers 429 (and may answer 503) while it protects its rate limit: the launcher says it
 /// is busy in plain words, never as a bare HTTP code. GitHubClient asks <see cref="ServerBusy.FromResponseAsync"/> about
-/// every answer that isn't a success, so these run its code against a one-answer stand-in on 127.0.0.1 (a port the OS
-/// picks). Synthetic values only.</summary>
+/// every answer that isn't a success (<see cref="GitHubClientWiringTests"/> checks it still does), so these run its code
+/// against a one-answer stand-in on 127.0.0.1 (a port the OS picks). Synthetic values only.</summary>
 public class ServerBusyTests
 {
     [Theory]
@@ -31,6 +31,29 @@ public class ServerBusyTests
     [InlineData("3600", "in 60 minutes")]
     public void RetryAfterSecondsAreSaidAndRoundedUpToMinutesAbove90(string retryAfter, string when)
         => Assert.Equal($"The download server is busy. Try again {when}.", ServerBusy.Message(retryAfter));
+
+    /// <summary>A Retry-After past a day reads as a day: never a negative or wrapped number of minutes, however many digits.</summary>
+    [Theory]
+    [InlineData("86400", 86_400, "in 1440 minutes")]
+    [InlineData("86401", 86_400, "in 1440 minutes")]
+    [InlineData("31536000", 86_400, "in 1440 minutes")]
+    [InlineData("999999999", 86_400, "in 1440 minutes")]
+    [InlineData("1000000000", 86_400, "in 1440 minutes")]
+    [InlineData("2147483647", 86_400, "in 1440 minutes")]
+    [InlineData("2147483648", 86_400, "in 1440 minutes")]
+    [InlineData("9223372036854775800", 86_400, "in 1440 minutes")]
+    [InlineData("99999999999999999999999999999999999999", 86_400, "in 1440 minutes")]
+    [InlineData("0000000000000000000000000000000000000045", 45, "in 45 seconds")]
+    [InlineData("00", null, "in a minute")]
+    public void ExtremeRetryAfterValuesAreClampedToADay(string retryAfter, int? seconds, string when)
+    {
+        Assert.Equal(seconds, ServerBusy.Seconds(retryAfter));
+        Assert.Equal($"The download server is busy. Try again {when}.", ServerBusy.Message(retryAfter));
+        Assert.DoesNotContain("-", ServerBusy.Message(retryAfter));
+    }
+
+    [Fact]
+    public void ListJsonCallsItBusyAsTheMacDoes() => Assert.Equal("busy", ServerBusy.ListStatus);
 
     [Fact]
     public void Only429And503AndGitHubsRateLimit403AreBusy()
@@ -98,6 +121,7 @@ public class ServerBusyTests
     {
         Assert.Equal("The download server is busy. Try again in 45 seconds.", await BusyLineFor(429, "Retry-After: 45"));
         Assert.Equal("The download server is busy. Try again in 3 minutes.", await BusyLineFor(429, "Retry-After: 150"));
+        Assert.Equal("The download server is busy. Try again in 1440 minutes.", await BusyLineFor(429, "Retry-After: 9223372036854775800"));
     }
 
     [Fact]

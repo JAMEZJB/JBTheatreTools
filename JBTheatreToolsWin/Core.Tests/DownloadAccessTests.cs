@@ -216,6 +216,54 @@ public class DownloadAccessTests
         Assert.Equal(0, saved.Reads);
     }
 
+    /// <summary>Plain http only to this computer written the plain way: 127.0.0.1, [::1] or localhost. Other spellings of
+    /// the same address are refused, as the Mac (which compares the host as written) refuses them.</summary>
+    [Theory]
+    [InlineData("http://127.0.0.1:9/ghapi", true)]
+    [InlineData("http://[::1]:9/ghapi", true)]
+    [InlineData("http://[::1]/ghapi", true)]
+    [InlineData("http://LOCALHOST:9/ghapi", true)]
+    [InlineData("http://placeholder@127.0.0.1:9/ghapi", true)]
+    [InlineData("http://[0:0:0:0:0:0:0:1]:9/ghapi", false)]
+    [InlineData("http://[0:0:0:0:0:0:0:1]/ghapi", false)]
+    [InlineData("http://[0000::1]:9/ghapi", false)]
+    [InlineData("http://[::ffff:127.0.0.1]:9/ghapi", false)]
+    [InlineData("http://127.1:9/ghapi", false)]
+    [InlineData("http://2130706433:9/ghapi", false)]
+    [InlineData("http://localhost.:9/ghapi", false)]
+    [InlineData("http://127.0.0.1@other.example.test/ghapi", false)]
+    [InlineData("https://[0:0:0:0:0:0:0:1]:9/ghapi", true)]   // https is https
+    public void OnlyThePlainSpellingsOfThisComputerMayBePlainHttp(string server, bool allowed)
+    {
+        Assert.Equal(allowed, ServerUrl.SecureEnough(server));
+        var saved = new Saved("synthetic-saved-placeholder");
+        var c = DownloadAccess.ResolveCli(server, "synthetic-flag-placeholder", null, "server", BuiltIn, BuiltIn, saved.Load);
+        Assert.Equal(allowed ? null : ServerUrl.PassRefused, c.Refused);
+        Assert.Equal(0, saved.Reads);
+    }
+
+    /// <summary>A --catalog file's download server (no --server flag) is held to the same rule: a plain-http one to another
+    /// computer is refused (exit 2), never used, and nothing saved is read for it. An https one gets --server-pass.</summary>
+    [Theory]
+    [InlineData("http://other.example.test/ghapi")]
+    [InlineData("http://10.0.0.5:8080/ghapi")]
+    [InlineData("http://[0:0:0:0:0:0:0:1]:9/ghapi")]
+    public void APlainHttpServerFromACatalogIsRefused(string catalogServer)
+    {
+        var saved = new Saved("synthetic-saved-placeholder");
+        var c = DownloadAccess.ResolveCli(null, null, null, "server", catalogServer, BuiltIn, saved.Load);
+        Assert.Equal((null, null, ServerUrl.CatalogRefused), (c.Server, c.Passphrase, c.Refused));
+        c = DownloadAccess.ResolveCli(null, "synthetic-flag-placeholder", null, "server", catalogServer, BuiltIn, saved.Load);
+        Assert.Equal((null, null, ServerUrl.PassRefused), (c.Server, c.Passphrase, c.Refused));
+        Assert.Equal(0, saved.Reads);
+        // This computer, written plainly, is still fine (the tests' stand-ins), and an https one takes --server-pass.
+        c = DownloadAccess.ResolveCli(null, null, null, "server", "http://127.0.0.1:9/ghapi", BuiltIn, saved.Load);
+        Assert.Equal(("http://127.0.0.1:9/ghapi", (string?)null, (string?)null), (c.Server, c.Passphrase, c.Refused));
+        c = DownloadAccess.ResolveCli(null, "synthetic-flag-placeholder", null, "server", "https://other.example.test", BuiltIn, saved.Load);
+        Assert.Equal(("https://other.example.test", "synthetic-flag-placeholder"), (c.Server, c.Passphrase));
+        Assert.Equal(0, saved.Reads);
+    }
+
     [Fact]
     public void ServerAddressesAreComparedNormalised()
     {

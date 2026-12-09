@@ -438,16 +438,30 @@ struct SuiteBundleManifest {
         guard let schema = (d["schema"] as? NSNumber)?.intValue, schema <= SuiteBackup.bundleSchema else {
             throw SuiteBackup.Failure.newer("This backup was made by a newer JB Theatre Tools. Update it, then restore.")
         }
+        // A list this launcher's own backups never write — "apps" missing or not a list, an entry that isn't an object,
+        // or a field of the wrong kind — is refused as a whole, never read as a backup with fewer (or no) apps.
+        let malformed = SuiteBackup.Failure.notABackup("That file isn't a JB Theatre Tools backup (its list of apps can't be read).")
+        func text(_ o: [String: Any], _ key: String) throws -> String? {
+            guard let v = o[key], !(v is NSNull) else { return nil }
+            guard let t = v as? String else { throw malformed }
+            return t
+        }
+        guard let list = d["apps"] as? [Any] else { throw malformed }
         var apps: [SuiteBundleApp] = []
         var seen = Set<String>()
-        for a in d["apps"] as? [[String: Any]] ?? [] {
-            guard let id = a["id"] as? String, !id.isEmpty, let file = a["file"] as? String, safeName(file),
-                  seen.insert(id).inserted else { continue }
-            apps.append(SuiteBundleApp(id: id, name: a["name"] as? String ?? id, version: a["version"] as? String ?? "",
-                                       file: file, edition: a["edition"] as? String))
+        for item in list {
+            guard let a = item as? [String: Any], let id = try text(a, "id"), !id.isEmpty, let file = try text(a, "file") else {
+                throw malformed
+            }
+            let name = try text(a, "name"), version = try text(a, "version"), edition = try text(a, "edition")
+            guard safeName(file), seen.insert(id).inserted else { continue }
+            apps.append(SuiteBundleApp(id: id, name: name ?? id, version: version ?? "", file: file, edition: edition))
         }
-        var launcher = (d["launcher"] as? [String: Any])?["file"] as? String
-        if let l = launcher, !safeName(l) { launcher = nil }
+        var launcher: String?
+        if let l = d["launcher"], !(l is NSNull) {
+            guard let o = l as? [String: Any], let file = try text(o, "file") else { throw malformed }
+            launcher = safeName(file) ? file : nil
+        }
         return SuiteBundleManifest(created: d["created"] as? String ?? "",
                                    source: (d["source"] as? [String: String]) ?? [:],
                                    launcherVersion: d["launcher_version"] as? String ?? "",

@@ -187,11 +187,15 @@ public static partial class Cli
     {
         Console.WriteLine($"JBTheatreTools — {catalog.Apps.Count} apps (platform: {Platform.NativeKey})\n");
         using var client = HasAuth(token) ? MakeClient(token) : null;
+        // The download server said it's busy: nothing more is asked (asking again now only adds to its load), and the
+        // command exits 5 once every row is printed.
+        string? busy = null;
         foreach (var app in catalog.Apps)
         {
             var installed = InstallManager.Shared.InstalledVersion(app.Id) ?? "—";
             string latest = "?", note = "";
-            if (client != null)
+            if (client != null && busy != null) { latest = ServerBusy.ListStatus; note = ServerBusy.NotStarted; }
+            else if (client != null)
             {
                 try
                 {
@@ -214,11 +218,17 @@ public static partial class Cli
                 catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Unauthorized)
                     { latest = "—"; note = !client.SendsCredential ? ge.Message
                                          : ServerConfigured ? "the download server refused the passphrase" : "token invalid or expired"; }
+                catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Busy) { busy = ge.Message; latest = ServerBusy.ListStatus; note = ge.Message; }
                 catch (Exception ex) { latest = "error"; note = ex.Message; }
             }
             else note = NoAccessHelp;
 
             Console.WriteLine($"  {Pad(app.Name, 20)}  installed={Pad(installed, 8)}  latest={Pad(latest, 10)}  {note}");
+        }
+        if (busy != null)
+        {
+            Log.Write($"cli: --list stopped: the download server is busy ({busy})");
+            return Fail(ExitCode.Download, busy);
         }
         return 0;
     }
@@ -477,7 +487,9 @@ public static partial class Cli
                  --edition <e>       An app's Light or Full edition (light / full; default: its first) — with
                                      --install, --install-file, --uninstall and --download
                  --to-applications   Also create Start Menu + Desktop shortcuts (with --install)
-                 --catalog <path>    Use a specific catalog.json
+                 --catalog <path>    Use a specific catalog.json. Its download server must be https (plain
+                                     http only to this computer); --catalog x.json --server-pass P sends P
+                                     to the https server that catalog names
                  --json              Machine-readable answer (with --list, --installed, --download)
                  --include-passwords Also back up saved passwords (with --backup-all)
                  --no-passwords      Leave this PC's passwords as they are (with --restore-all)
@@ -486,7 +498,8 @@ public static partial class Cli
                  --apps <a,b>        Only these app ids;  --no-launcher: leave the launcher's own settings out
 
         Exit codes: 0 ok · 1 failed · 2 usage · 3 no access · 4 not found · 5 download failed (retry; also
-                    when the download server is busy)
+                    when the download server is busy: --list and --list --json then stop asking, and
+                    the apps not asked show "busy")
                     6 verification failed / wrong file · 7 show lock on · 8 busy (another install) — retry
                     9 the app is open (install / install-file / uninstall never close it) — close it, retry
                     Errors are one line on stderr, starting "error: ".

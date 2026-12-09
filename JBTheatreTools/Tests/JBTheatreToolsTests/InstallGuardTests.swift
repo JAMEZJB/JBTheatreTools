@@ -1,7 +1,7 @@
 import XCTest
 @testable import JBTheatreTools
 
-/// F4 (don't replace a running bundle) + F6 (don't destroy a stranger at the destination).
+/// An install doesn't replace a running bundle, and doesn't destroy a stranger at the destination.
 final class InstallGuardTests: XCTestCase {
     func testIsRunningMatchesNormalisedPaths() {
         let running = [URL(fileURLWithPath: "/Applications/Projector Control.app")]

@@ -29,6 +29,7 @@ enum RelayPolicy {
 enum ServerURL {
     static let passRefused = "--server-pass is only sent over https (or plain http to this computer: 127.0.0.1, ::1 or localhost). Use an https --server."
     static let serverRefused = "--server must be an https address (plain http only to this computer: 127.0.0.1, ::1 or localhost)."
+    static let catalogRefused = "The download server a --catalog file names must be an https address (plain http only to this computer: 127.0.0.1, ::1 or localhost)."
 
     /// Scheme + host + port + path, normalised: scheme and host lower-cased, the scheme's default port dropped, trailing
     /// slashes dropped (a query, if any, kept as it is). Nil when `raw` isn't an absolute http or https address.

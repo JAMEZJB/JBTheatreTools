@@ -312,7 +312,7 @@ public sealed class GitHubClient : IDisposable
             var location = resp.Headers.Location.IsAbsoluteUri
                 ? resp.Headers.Location
                 : new Uri(current, resp.Headers.Location);
-            // F11: never follow a redirect off https (a downgrade would carry the asset + its SHA256SUMS
+            // Never follow a redirect off https (a downgrade would carry the asset + its SHA256SUMS
             // in cleartext, rewritable in flight). GitHub never does this; only a hostile relay / http
             // override could. macOS gets this for free from ATS.
             if (location.Scheme != Uri.UriSchemeHttps)

@@ -8,8 +8,8 @@ namespace JBTheatreTools.Tests;
 /// <summary>What the download client puts on the wire and how much it lets in: the Authorization header the download
 /// server gets (none without a usable passphrase), the --list --json words for a refusal, and the byte limit applied as
 /// a download arrives. GitHubClient builds its requests with <see cref="DownloadAccess.NewRequest"/> and copies every
-/// download through <see cref="DownloadLimits.CopyAsync"/>, so these are its code. Loopback only (127.0.0.1, a port the
-/// OS picks), synthetic values only.</summary>
+/// download through <see cref="DownloadLimits.CopyAsync"/> (<see cref="GitHubClientWiringTests"/> checks it still does),
+/// so these are its code. Loopback only (127.0.0.1, a port the OS picks), synthetic values only.</summary>
 public class DownloadWireTests
 {
     private const string Placeholder = "placeholder phrase";

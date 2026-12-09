@@ -24,6 +24,12 @@ object UpdatePolicy {
     }
 
     /**
+     * The launcher's own update is looked for only when no app's check got the download server's busy answer: a busy
+     * server is asked nothing more until the next check.
+     */
+    fun askLauncherAfter(statuses: List<AppStatus>): Boolean = statuses.none { it.busy }
+
+    /**
      * True when a scheduled check should run now: scheduled checks are on and either nothing has been checked yet
      * or the interval has passed (a clock that jumped backwards counts as due).
      */

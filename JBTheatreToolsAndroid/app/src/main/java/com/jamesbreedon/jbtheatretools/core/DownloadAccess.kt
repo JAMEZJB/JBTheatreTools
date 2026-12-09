@@ -65,7 +65,10 @@ object DownloadAccess {
     const val NEEDS_PASSPHRASE =
         "Downloads need the suite passphrase for now. Enter it in About, under Download access."
 
-    /** A 401 (or 403) on a request that carried the passphrase or a token: today's wording. */
+    /**
+     * A 401 from the download server itself on a request that carried the passphrase or a token. (A 403 is never this
+     * line: GitHub's "rate limit" 403 is the busy line, any other 403 a plain error.)
+     */
     const val NOT_ACCEPTED = "The passphrase or token was not accepted."
 
     fun unauthorizedMessage(sentCredential: Boolean): String = if (sentCredential) NOT_ACCEPTED else NEEDS_PASSPHRASE

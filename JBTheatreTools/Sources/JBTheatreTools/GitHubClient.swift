@@ -70,15 +70,20 @@ enum ServerBusy {
     /// A batch's slots after a busy answer: nothing more is started.
     static let notStarted = "Not started: the server is busy."
 
-    /// A Retry-After header that gives whole seconds (an HTTP date, zero or anything else: nil).
+    /// The longest wait a Retry-After can name: one day. A larger number (or one too long for an Int) reads as a day,
+    /// so nothing after it can overflow.
+    static let maxSeconds = 86_400
+
+    /// A Retry-After header that gives whole seconds, at most `maxSeconds` (an HTTP date, zero or anything else: nil).
     static func seconds(_ retryAfter: String?) -> Int? {
         guard let t = retryAfter?.trimmingCharacters(in: .whitespaces), !t.isEmpty,
-              t.allSatisfy(\.isASCII), t.allSatisfy(\.isNumber), let n = Int(t), n > 0 else { return nil }
-        return n
+              t.allSatisfy(\.isASCII), t.allSatisfy(\.isNumber) else { return nil }
+        guard let n = Int(t) else { return maxSeconds }   // all digits but past Int: far more than a day
+        return n > 0 ? min(n, maxSeconds) : nil
     }
 
     /// "The download server is busy. Try again in a minute." — or in N seconds when Retry-After says so (whole minutes,
-    /// rounded up, above 90 seconds).
+    /// rounded up, above 90 seconds). Retry-After changes these words only: nothing waits or asks again by itself.
     static func message(retryAfter: String?) -> String {
         let when: String
         if let n = seconds(retryAfter) {
@@ -148,6 +153,8 @@ final class GitHubClient: NSObject, @unchecked Sendable {
     /// download-server relay's API root in server mode (the relay forwards the same paths to GitHub
     /// with its own server-side token, so every endpoint shape below is identical in both modes).
     private let apiBase: String
+    /// True when requests go straight to GitHub's API (token mode), not through the download server.
+    private let direct: Bool
     /// Full `Authorization` header value: `Bearer <PAT>` (direct), `Basic <…>` (server mode), or nil.
     private let authValue: String?
     private let lock = NSLock()
@@ -173,6 +180,7 @@ final class GitHubClient: NSObject, @unchecked Sendable {
     /// (e.g. the self-update check).
     init(token: String?) {
         apiBase = "https://api.github.com"
+        direct = true
         authValue = (token?.isEmpty == false) ? "Bearer \(token!)" : nil
         mode = "direct to GitHub" + (authValue == nil ? " (no token)" : " (token)")
         AppLog.shared.registerSecret(token)
@@ -187,6 +195,7 @@ final class GitHubClient: NSObject, @unchecked Sendable {
         var base = serverBase.trimmingCharacters(in: .whitespacesAndNewlines)
         while base.hasSuffix("/") { base.removeLast() }
         apiBase = base
+        direct = false
         // Normalise the passphrase before auth so entry is case- and spacing-insensitive; the relay
         // recognises the same normalised phrases. Nothing left after normalising (empty, or spaces and punctuation
         // only) counts as no passphrase: the request goes without a credential, never as an empty one.
@@ -208,15 +217,26 @@ final class GitHubClient: NSObject, @unchecked Sendable {
         var base = serverBase.trimmingCharacters(in: .whitespacesAndNewlines)
         while base.hasSuffix("/") { base.removeLast() }
         apiBase = base
+        direct = false
         authValue = nil
         mode = "through the download server (no passphrase)"
+        super.init()
+    }
+
+    /// Tests only: a stand-in for api.github.com at `directBase` (127.0.0.1), answered as GitHub itself would be.
+    init(directBase: String, token: String?) {
+        apiBase = directBase
+        direct = true
+        authValue = (token?.isEmpty == false) ? "Bearer \(token!)" : nil
+        mode = "direct to a stand-in for GitHub"
+        AppLog.shared.registerSecret(token)
         super.init()
     }
 
     /// A 401 means "needs the passphrase" when this client sent no credential to the download server, and
     /// "credential refused" otherwise.
     private var refusedError: GitHubError {
-        authValue == nil && apiBase != "https://api.github.com" ? .needsPassphrase : .unauthorized
+        authValue == nil && !direct ? .needsPassphrase : .unauthorized
     }
 
     /// A busy answer (`ServerBusy`) from the download server or api.github.com itself — never from the storage host a
@@ -224,7 +244,7 @@ final class GitHubClient: NSObject, @unchecked Sendable {
     private func busyError(_ http: HTTPURLResponse, body: Data?) -> GitHubError? {
         guard let host = URL(string: apiBase)?.host?.lowercased(), http.url?.host?.lowercased() == host,
               let message = ServerBusy.classify(status: http.statusCode, retryAfter: http.value(forHTTPHeaderField: "Retry-After"),
-                                                body: body, direct: apiBase == "https://api.github.com",
+                                                body: body, direct: direct,
                                                 sentToken: authValue?.hasPrefix("Bearer ") == true) else { return nil }
         AppLog.shared.warn("github", "\(AppLog.hostPath(http.url)) answered HTTP \(http.statusCode) [\(mode)]: busy (\(message))")
         return .busy(message)
@@ -324,7 +344,7 @@ final class GitHubClient: NSObject, @unchecked Sendable {
     /// GitHub mode, when the relay has no document (404), or on any error; callers keep the bundled lines.
     /// Returns the validated raw bytes so the caller can cache the document as served.
     func whatsNewNotes() async -> (WhatsNewNotes, Data)? {
-        guard apiBase != "https://api.github.com", let url = WhatsNewNotes.url(relayBase: apiBase) else { return nil }
+        guard !direct, let url = WhatsNewNotes.url(relayBase: apiBase) else { return nil }
         var req = apiRequest(url, accept: "application/json")
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.timeoutInterval = 15
@@ -337,13 +357,42 @@ final class GitHubClient: NSObject, @unchecked Sendable {
         return (notes, data)
     }
 
+    /// Downloads one release file to `dest`, held to its ceiling (`DownloadLimits.maxFor`: the size the release lists
+    /// for a build, the fixed ceilings for SHA256SUMS and its signature). Every release download on this Mac comes
+    /// through here (or `downloadVerified`), so no caller can leave the ceiling out. On any failure (too big, an HTTP
+    /// error, busy, cancelled) nothing is left at `dest`, not even an older file of that name.
+    func downloadReleaseFile(owner: String, repo: String, asset: ReleaseAsset, to dest: URL,
+                             progress: (@Sendable (Double) -> Void)? = nil) async throws {
+        do {
+            try await downloadAsset(owner: owner, repo: repo, assetId: asset.id, to: dest,
+                                    maxBytes: DownloadLimits.maxFor(asset.name, listedSize: Int64(asset.size)),
+                                    name: asset.name, progress: progress)
+        } catch {
+            try? FileManager.default.removeItem(at: dest)
+            throw error
+        }
+    }
+
+    /// A release file downloaded (as `downloadReleaseFile`) and then checked by `verify` (the window and command line
+    /// pass `AppState.verifyDownload`). Should either fail, the file is deleted before the error is passed on.
+    func downloadVerified(owner: String, repo: String, asset: ReleaseAsset, to dest: URL,
+                          progress: (@Sendable (Double) -> Void)? = nil,
+                          verify: (URL) async throws -> VerifyResult) async throws -> VerifyResult {
+        try await downloadReleaseFile(owner: owner, repo: repo, asset: asset, to: dest, progress: progress)
+        do { return try await verify(dest) } catch {
+            try? FileManager.default.removeItem(at: dest)
+            throw error
+        }
+    }
+
     /// Downloads a release asset by id to `dest`, reporting fractional progress (0…1). Cancelling the calling Task
     /// cancels the transfer (the caller sees `URLError(.cancelled)` or a `CancellationError`; nothing is written).
-    /// `maxBytes` (from `DownloadLimits.maxFor`; 0 = none) stops a file the server announces as bigger as soon as the
-    /// size is known, and one that grows past it as it arrives — a `DownloadLimits.TooLarge` naming `name`. A reply that
-    /// isn't HTTP 200 is reported as that HTTP error whatever its size (the status is checked before the limit).
-    func downloadAsset(owner: String, repo: String, assetId: Int, to dest: URL, maxBytes: Int64 = 0, name: String? = nil,
-                       progress: (@Sendable (Double) -> Void)? = nil) async throws {
+    /// `maxBytes` (0 = none) stops a file the server announces as bigger as soon as the size is known, and one that
+    /// grows past it as it arrives — a `DownloadLimits.TooLarge` naming `name`. A reply that isn't HTTP 200 is reported
+    /// as that HTTP error whatever its size (the status is checked before the limit). Private: callers go through
+    /// `downloadReleaseFile`, which always passes the ceiling.
+    private func downloadAsset(owner: String, repo: String, assetId: Int, to dest: URL, maxBytes: Int64, name: String,
+                               progress: (@Sendable (Double) -> Void)?) async throws {
         guard let url = URL(string: "\(apiBase)/repos/\(owner)/\(repo)/releases/assets/\(assetId)") else { throw GitHubError.badURL }
         let req = apiRequest(url, accept: "application/octet-stream")
         let task = session.downloadTask(with: req)
@@ -355,7 +404,7 @@ final class GitHubClient: NSObject, @unchecked Sendable {
                 // Already cancelled before the transfer started: never start it.
                 if Task.isCancelled { cont.resume(throwing: CancellationError()); return }
                 let ctx = DownloadContext(dest: dest, progress: progress, continuation: cont,
-                                          maxBytes: maxBytes, name: name ?? dest.lastPathComponent)
+                                          maxBytes: maxBytes, name: name)
                 lock.lock(); contexts[task.taskIdentifier] = ctx; lock.unlock()
                 task.resume()
             }
@@ -373,6 +422,8 @@ final class GitHubClient: NSObject, @unchecked Sendable {
         var moveError: Error?
         /// Set when the file passed its ceiling: the transfer is cancelled and this is the error the caller sees.
         var tooLarge: Error?
+        /// The start of a 403's body, kept so GitHub's "rate limit" answer reads as busy (see `ServerBusy`).
+        var errorBody: Data?
         init(dest: URL, progress: (@Sendable (Double) -> Void)?, continuation: CheckedContinuation<Void, Error>,
              maxBytes: Int64, name: String) {
             self.dest = dest
@@ -395,14 +446,18 @@ final class GitHubClient: NSObject, @unchecked Sendable {
 }
 
 extension GitHubClient: URLSessionDownloadDelegate {
+    /// How much of a 403's body is read for its words.
+    private static let errorBodyMax = 65_536
+
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
         guard let ctx = context(for: downloadTask.taskIdentifier) else { return }
         // The HTTP status first: an error page is not the file, so it is reported as the HTTP error (even a large one),
-        // never as "too big". Its body isn't wanted, so the transfer stops here.
+        // never as "too big". Its body isn't wanted, so the transfer stops here — except a short 403, whose words say
+        // whether it is GitHub's rate limit.
         if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
-            downloadTask.cancel()
+            if http.statusCode != 403 || totalBytesWritten > Int64(Self.errorBodyMax) { downloadTask.cancel() }
             return
         }
         if ctx.maxBytes > 0, ctx.tooLarge == nil {
@@ -422,8 +477,15 @@ extension GitHubClient: URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
         guard let ctx = context(for: downloadTask.taskIdentifier), ctx.tooLarge == nil else { return }
-        // Only move on success — on an error status the body is a JSON error blob we discard.
-        if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 { return }
+        // Only move on success — on an error status the body is a JSON error blob we discard (a 403's start is read for
+        // its "rate limit" words).
+        if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
+            if http.statusCode == 403, let h = try? FileHandle(forReadingFrom: location) {
+                ctx.errorBody = try? h.read(upToCount: Self.errorBodyMax)
+                try? h.close()
+            }
+            return
+        }
         if ctx.maxBytes > 0 {
             let got = ((try? FileManager.default.attributesOfItem(atPath: location.path)[.size]) as? NSNumber)?.int64Value ?? 0
             do { try DownloadLimits.check(ctx.name, size: got, max: ctx.maxBytes) } catch { ctx.tooLarge = error; return }
@@ -447,7 +509,7 @@ extension GitHubClient: URLSessionDownloadDelegate {
         if let http = task.response as? HTTPURLResponse, http.statusCode != 200 {
             AppLog.shared.warn("download", "\(AppLog.hostPath(task.currentRequest?.url)) answered HTTP \(http.statusCode) instead of the file")
             ctx.continuation.resume(throwing: http.statusCode == 401 ? refusedError
-                                    : busyError(http, body: nil) ?? GitHubError.http(http.statusCode)); return
+                                    : busyError(http, body: ctx.errorBody) ?? GitHubError.http(http.statusCode)); return
         }
         if let tooLarge = ctx.tooLarge { ctx.continuation.resume(throwing: tooLarge); return }
         if let error = error {

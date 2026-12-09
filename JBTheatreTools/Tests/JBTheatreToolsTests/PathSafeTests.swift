@@ -1,7 +1,7 @@
 import XCTest
 @testable import JBTheatreTools
 
-/// F8: an API-supplied tag/asset name used as a local filename component must not traverse or hide.
+/// An API-supplied tag/asset name used as a local filename component must not traverse or hide.
 final class PathSafeTests: XCTestCase {
     func testKeepsLegitimateNames() {
         XCTAssertEqual(PathSafe.component("v1.2.3"), "v1.2.3")

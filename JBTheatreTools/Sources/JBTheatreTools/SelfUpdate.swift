@@ -227,15 +227,10 @@ enum SelfUpdate {
         let zip = stagingDir.appendingPathComponent("\(pid)-\(PathSafe.component(asset.name))")
         var signedHash: String?
         let verification: VerifyResult
-        do {
-            try await client.downloadAsset(owner: s.owner, repo: s.repo, assetId: asset.id, to: zip,
-                                           maxBytes: DownloadLimits.maxFor(asset.name, listedSize: Int64(asset.size)),
-                                           name: asset.name)
-            verification = try await AppState.verifyDownload(zip, asset: asset, release: target, app: CatalogApp.forSelf(s),
-                                                             client: client, onVerifiedHash: { signedHash = $0 })
-        } catch {
-            try? fm.removeItem(at: zip)   // refused or failed: nothing of it stays in the staging folder
-            throw error
+        // Refused or failed: nothing of it stays in the staging folder (downloadVerified deletes it).
+        verification = try await client.downloadVerified(owner: s.owner, repo: s.repo, asset: asset, to: zip) { file in
+            try await AppState.verifyDownload(file, asset: asset, release: target, app: CatalogApp.forSelf(s),
+                                              client: client, onVerifiedHash: { signedHash = $0 })
         }
         guard verification == .verified, let signedHash else {
             try? fm.removeItem(at: zip)

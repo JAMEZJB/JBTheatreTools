@@ -83,11 +83,12 @@ class UpdateCheckJob : JobService() {
         if (AppVisibility.foreground) return false   // the open launcher runs its own checks
         scope.launch {
             try {
-                val repo = LauncherRepository(applicationContext)
+                val repo = LauncherRepository.get(applicationContext)
                 val notifier = Notifier(applicationContext)
                 if (repo.settings.notifyUpdates && !repo.settings.showLock && notifier.canPost() && repo.canCheck()) {
                     val statuses = repo.refresh(stopOnBusy = true)   // busy: the rest waits for the next run
-                    val launcherUpdate = repo.checkLauncherUpdate()
+                    // Busy: the launcher's own check waits for the next run too.
+                    val launcherUpdate = if (UpdatePolicy.askLauncherAfter(statuses)) repo.checkLauncherUpdate() else null
                     UpdateAnnouncer.announce(repo.settings, notifier, statuses, launcherUpdate)
                 }
             } catch (_: Exception) {
@@ -146,7 +147,7 @@ class AutoUpdateJob : JobService() {
         if (AppVisibility.foreground) return false   // the open launcher runs its own after its check
         scope.launch {
             try {
-                val repo = LauncherRepository(applicationContext)
+                val repo = LauncherRepository.get(applicationContext)
                 if (repo.settings.autoInstallUpdates && !repo.settings.showLock && repo.canCheck()) {
                     val result = repo.autoUpdate(repo.refresh(stopOnBusy = true))   // busy: the rest waits for the next run
                     AutoUpdatePolicy.notification(result.updated, result.needsUser)?.let { (title, body) ->

@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -86,6 +87,42 @@ class KeptBuildsTest {
         assertEquals(1, store.load().size)
         assertFalse("an unfinished download goes", orphan.exists())
         assertFalse("an unreadable record goes", broken.exists())
+    }
+
+    @Test fun dotAndDotDotAreNeverAKeptBuildsName() {
+        val dir = tmp.newFolder("staged")
+        for ((i, name) in listOf(".", "..", "", "a/b-placeholder.apk").withIndex()) {
+            File(dir, "odd-$i-placeholder.apk.json").writeText(
+                """{"appId":"dmx","name":"DMX Tools","tag":"v1.2.0","assetName":"a.apk","sha256":"00",""" +
+                    """"fileName":"$name","from":"1.3.0","kind":"PICKED"}""",
+            )
+            assertFalse(name, KeptBuild.safeFileName(name))
+        }
+        val store = KeptBuildStore(dir)
+        assertEquals(emptyList<KeptBuild>(), store.load())
+        // Nor can one be written, forgotten or deleted through such a name.
+        val dotdot = KeptBuild("dmx", "DMX Tools", "v1.2.0", "a.apk", "00", fileName = "..", from = "1.3.0", kind = "PICKED")
+        try { store.save(dotdot); fail("expected a refusal") } catch (_: IllegalArgumentException) { }
+        store.forget(dotdot, deleteBuild = true)
+        assertTrue("the folder itself is untouched", dir.isDirectory)
+        assertFalse(KeptBuild.safeFileName("a\\b-placeholder.apk"))
+        assertTrue(KeptBuild.safeFileName("dmx-v1.2.0-placeholder.apk"))
+    }
+
+    @Test fun theSweepNeverDeletesABuildThatHasARecordFile() {
+        val dir = tmp.newFolder("staged")
+        val store = KeptBuildStore(dir)
+        val awaiting = build(dir, "dmx-awaiting-placeholder.apk")
+        store.save(KeptBuild.of(plan, awaiting, "PICKED", "x", awaitingRemoval = true, now = 1))
+        // A record that can't be read (a write cut short): its build stays this sweep.
+        val half = File(dir, "dmx-half-placeholder.apk").apply { writeBytes(ByteArray(8)) }
+        File(dir, "dmx-half-placeholder.apk.json").writeText("{\"appId\":")
+        val old = System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000
+        for (f in dir.listFiles()!!) f.setLastModified(old)
+        store.sweep(olderThanMs = 6 * 60 * 60 * 1000L, now = System.currentTimeMillis())
+        assertTrue("an awaiting build stays, however old", awaiting.file.exists())
+        assertTrue(half.exists())
+        assertEquals(1, store.load().size)
     }
 
     @Test fun aRecordNamingAPathOutsideTheFolderIsIgnored() {

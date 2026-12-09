@@ -24,19 +24,26 @@ public static class ReleaseDownload
     /// and verifies them for "&lt;repo&gt; &lt;tag&gt;". <paramref name="fetch"/>(name, dest) writes the release file
     /// <c>name</c> to <c>dest</c> (the CLI passes the launcher's own client). <paramref name="expectedSize"/> is the size
     /// the release lists for the asset (0 = don't check). <paramref name="move"/> stands in for File.Move (tests make
-    /// one fail).</summary>
+    /// one fail; it is also given the folder move that keeps an earlier copy that couldn't go back).</summary>
     public static async Task<Result> RunAsync(string folder, string assetName, long expectedSize, string repo, string tag,
                                               Func<string, string, Task> fetch, string? publicKey = null,
                                               Action<string, string>? move = null)
     {
-        move ??= (from, to) => File.Move(from, to);
+        move ??= MoveEither;
         if (!IsPlainAssetName(assetName)) throw new ArgumentException($"\"{assetName}\" isn't a release file name.");
         folder = System.IO.Path.GetFullPath(folder);
         Directory.CreateDirectory(folder);
         Recover(folder);
         var stage = System.IO.Path.Combine(folder, $"{StagePrefix}{Guid.NewGuid():N}");
         Directory.CreateDirectory(stage);
-        var inUse = HoldStage(stage);
+        FileStream inUse;
+        try { inUse = HoldStage(stage); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Without its marker this run could later be taken for a leftover while it still works: it doesn't start.
+            try { Directory.Delete(stage, recursive: true); } catch { /* best effort */ }
+            throw new IOException($"Couldn't mark the download as in progress in {folder} ({ex.Message}), so nothing was downloaded.", ex);
+        }
         bool keepStage = false;
         try
         {
@@ -60,38 +67,49 @@ public static class ReleaseDownload
         }
         finally
         {
-            inUse?.Dispose();
-            if (!keepStage) try { Directory.Delete(stage, recursive: true); } catch { /* best effort */ }
+            inUse.Dispose();
+            if (!keepStage)
+            {
+                // The marker is removed on purpose (a killed run's stays behind, unlocked: see ClaimLeftover).
+                InstallManager.TryDelete(System.IO.Path.Combine(stage, InUseName));
+                try { Directory.Delete(stage, recursive: true); } catch { /* best effort */ }
+            }
         }
+    }
+
+    /// <summary>File.Move, or Directory.Move for a folder.</summary>
+    private static void MoveEither(string from, string to)
+    {
+        if (Directory.Exists(from)) Directory.Move(from, to);
+        else File.Move(from, to);
     }
 
     /// <summary>The hidden staging folder's name: this prefix and a GUID (32 hex digits).</summary>
     private const string StagePrefix = ".download-";
-    /// <summary>Held open (unshared) by a run for as long as it uses its staging folder, so a later run can tell a live
-    /// one from one a killed run left behind. The handle goes when the process does, however it ends.</summary>
+    /// <summary>Made by a run as it creates its staging folder and held open, unshared (an OS lock), for as long as it
+    /// uses it. The run deletes it itself when it ends normally; it is never deleted on close, so a run that is killed
+    /// (or loses power) leaves it behind, and the lock goes with the process. Found unlocked = its run is gone, however
+    /// recently; found locked = a run is using the folder now.</summary>
     private const string InUseName = ".in-use";
     /// <summary>Written into the staging folder before the earlier copy is set aside: the new files' names, one a line.
     /// Removed once a failed placement has been undone.</summary>
     private const string PlacingName = ".placing";
-    /// <summary>A staging folder with no <see cref="InUseName"/> (one from before that file existed, or one just being
-    /// made) is left alone until it is this old.</summary>
+    /// <summary>A staging folder with no <see cref="InUseName"/> (one just being made, or one whose run was killed before
+    /// it made the marker, when nothing had been touched yet) is left alone until it is this old.</summary>
     private static readonly TimeSpan UnmarkedGrace = TimeSpan.FromMinutes(2);
 
-    private static FileStream? HoldStage(string stage)
-    {
-        try
-        {
-            return new FileStream(System.IO.Path.Combine(stage, InUseName), FileMode.CreateNew, FileAccess.ReadWrite,
-                                  FileShare.None, 1, FileOptions.DeleteOnClose);
-        }
-        catch (Exception) { return null; }   // the folder still works; a later run just waits out the grace time
-    }
+    /// <summary>Creates and locks <paramref name="stage"/>'s marker (see <see cref="InUseName"/>). Throws when it can't:
+    /// the caller then doesn't use the folder. Disposing the handle without deleting the file is what a kill does.</summary>
+    internal static FileStream HoldStage(string stage) =>
+        new(System.IO.Path.Combine(stage, InUseName), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1);
 
     /// <summary>Tidies up after an earlier run that was killed (Stagehand gave up on it, the PC lost power) and so left
     /// its hidden staging folder in <paramref name="folder"/>. One killed while it was replacing an earlier copy leaves
     /// that copy in the staging folder's <c>.previous</c>: if its new files were all placed, the new copy stands;
     /// otherwise the new files it placed are removed and the earlier ones go back, so the folder holds one release's
-    /// files, never a mix. Staging folders still in use by a run going on now are left alone. Best effort: never throws.
+    /// files, never a mix. Staging folders still in use by a run going on now are left alone, and so is one whose earlier
+    /// files can't all go back (a file of the same name is in the folder now): those stay in its <c>.previous</c>, where
+    /// an error may have pointed the person, and are tried again next time. Best effort: never throws.
     /// Returns the staging folders it removed.</summary>
     public static List<string> Recover(string folder)
     {
@@ -107,7 +125,11 @@ public static class ReleaseDownload
             {
                 using var hold = ClaimLeftover(stage);
                 if (hold == null) continue;
-                RestoreEarlierCopy(folder, stage);
+                if (!RestoreEarlierCopy(folder, stage))
+                {
+                    Log.Write($"download: an earlier run's files are still in {System.IO.Path.Combine(stage, ".previous")} (a file of the same name is in the folder); left there");
+                    continue;
+                }
                 hold.Dispose();
                 Directory.Delete(stage, recursive: true);
                 removed.Add(stage);
@@ -121,21 +143,24 @@ public static class ReleaseDownload
         return removed;
     }
 
-    /// <summary>Takes a leftover staging folder for clean-up: the open <see cref="InUseName"/> (unshared, so no run is
-    /// using it), or a stand-in when it has none and is older than <see cref="UnmarkedGrace"/>. Null = leave it.</summary>
+    /// <summary>Takes a leftover staging folder for clean-up: its <see cref="InUseName"/>, locked here (it could be, so
+    /// the run that made it is gone, whatever the folder's age), or a stand-in when it has none and is older than
+    /// <see cref="UnmarkedGrace"/>. Null = leave it.</summary>
     private static IDisposable? ClaimLeftover(string stage)
     {
         var marker = System.IO.Path.Combine(stage, InUseName);
         if (File.Exists(marker))
         {
-            try { return new FileStream(marker, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose); }
-            catch (IOException) { return null; }                    // a run is using it now
+            try { return new FileStream(marker, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1); }
+            catch (IOException) { return null; }                    // a run is using it now (or it has just finished)
             catch (UnauthorizedAccessException) { return null; }
         }
         return DateTime.UtcNow - Directory.GetCreationTimeUtc(stage) >= UnmarkedGrace ? new MemoryStream() : null;
     }
 
-    private static void RestoreEarlierCopy(string folder, string stage)
+    /// <summary>Puts a leftover's earlier copy back. False when some of it is still in <c>.previous</c> (its name is taken
+    /// in the folder): the staging folder must then be kept.</summary>
+    private static bool RestoreEarlierCopy(string folder, string stage)
     {
         // No journal: killed before placing began (the folder was never touched), or after a failed placement was undone
         // (only set-aside files can be left, below).
@@ -145,16 +170,23 @@ public static class ReleaseDownload
             var incoming = File.ReadAllLines(journal).Where(n => n.Length > 0 && n == PathSafe.Component(n)).ToList();
             // A new file no longer in the staging folder was moved into place (they are only ever moved out to be placed).
             var placed = incoming.Where(n => !File.Exists(System.IO.Path.Combine(stage, n))).ToList();
-            if (placed.Count == incoming.Count) return;   // every new file was placed: the new copy stands
+            if (placed.Count == incoming.Count) return true;   // every new file was placed: the new copy stands
             foreach (var name in placed) InstallManager.TryDelete(System.IO.Path.Combine(folder, name));
+            if (placed.Any(n => File.Exists(System.IO.Path.Combine(folder, n)))) return false;   // tried again next time
+            // Nothing new is placed any more. Without the journal a later pass can't take an earlier file that went back
+            // (under the same name) for a new one.
+            File.Delete(journal);
         }
         var previous = System.IO.Path.Combine(stage, ".previous");
-        if (!Directory.Exists(previous)) return;
+        if (!Directory.Exists(previous)) return true;
+        bool allBack = true;
         foreach (var name in Directory.GetFiles(previous).Select(System.IO.Path.GetFileName).OfType<string>())
         {
             var at = System.IO.Path.Combine(folder, name);
-            if (!File.Exists(at)) File.Move(System.IO.Path.Combine(previous, name), at);
+            if (File.Exists(at) || Directory.Exists(at)) { allBack = false; continue; }   // never deleted: kept for next time
+            File.Move(System.IO.Path.Combine(previous, name), at);
         }
+        return allBack;
     }
 
     /// <summary>Moves the verified files from <paramref name="stage"/> into <paramref name="folder"/> under their own names
@@ -200,7 +232,7 @@ public static class ReleaseDownload
             // Keep the staging folder (the caller's cleanup can't delete a folder we've renamed): the earlier files live there.
             var keep = System.IO.Path.Combine(folder, $"previous-download-{DateTime.Now:yyyyMMdd-HHmmss}");
             bool inStage = false;
-            try { Directory.Move(previous, keep); } catch (Exception) { keep = previous; inStage = true; }
+            try { move(previous, keep); } catch (Exception) { keep = previous; inStage = true; }
             throw new EarlierCopyKept($"Couldn't put the new files in place ({ex.Message}), nor the earlier {string.Join(", ", stuck)} back. " +
                                       $"The earlier copy is in {keep}.", ex, inStage);
         }

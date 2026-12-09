@@ -1394,6 +1394,7 @@ final class AppState: ObservableObject {
         batchRunning = true
         batchStopRequested = false
         busyAnswer = nil
+        busyAnswerRows = []
         var work = initial
         batchIds = Set(work.map(\.id))
         // The list is fixed when the batch starts, but the person can keep working: each slot is re-checked just
@@ -1477,7 +1478,8 @@ final class AppState: ObservableObject {
                     if let nd = await n.value { discard(nd) }
                     next = nil
                 }
-                let rest = (i + 1 < work.count ? Array(work[(i + 1)...]) : []).filter { !heldNow($0) }
+                // The look-ahead download may have had the busy answer itself: its row keeps that line.
+                let rest = (i + 1 < work.count ? Array(work[(i + 1)...]) : []).filter { !heldNow($0) && !busyAnswerRows.contains($0.id) }
                 for s in rest { update(s.id) { $0.status = .error(ServerBusy.notStarted) } }
                 AppLog.shared.log("\(label): the download server is busy (\(busy)) — \(rest.count) slot(s) not started: \(rest.map(\.id).joined(separator: ", "))")
                 break
@@ -1728,8 +1730,7 @@ final class AppState: ObservableObject {
         let sumsURL = InstallManager.shared.cacheDir.appendingPathComponent("\(app.id)-\(PathSafe.component(release.tagName))-SHA256SUMS")
         // Both small files are held to their ceilings (DownloadLimits), and a cancelled check stops here too.
         defer { try? fm.removeItem(at: sumsURL) }
-        try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: sumsAsset.id, to: sumsURL,
-                                       maxBytes: DownloadLimits.sumsMax, name: sumsAsset.name)
+        try await client.downloadReleaseFile(owner: app.owner, repo: app.repo, asset: sumsAsset, to: sumsURL)
         try Task.checkCancellation()
         let sumsData = try DownloadLimits.read(sumsURL, name: sumsAsset.name, max: DownloadLimits.sumsMax)
 
@@ -1741,8 +1742,7 @@ final class AppState: ObservableObject {
         if let sigAsset = release.assets.first(where: { $0.name == "SHA256SUMS.minisig" }) {
             let sigURL = InstallManager.shared.cacheDir.appendingPathComponent("\(app.id)-\(PathSafe.component(release.tagName))-SHA256SUMS.minisig")
             defer { try? fm.removeItem(at: sigURL) }
-            try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: sigAsset.id, to: sigURL,
-                                           maxBytes: DownloadLimits.signatureMax, name: sigAsset.name)
+            try await client.downloadReleaseFile(owner: app.owner, repo: app.repo, asset: sigAsset, to: sigURL)
             try Task.checkCancellation()
             let sigText = String(decoding: try DownloadLimits.read(sigURL, name: sigAsset.name, max: DownloadLimits.signatureMax),
                                  as: UTF8.self)
@@ -1845,7 +1845,7 @@ final class AppState: ObservableObject {
             do { releases = try await client.releases(owner: app.owner, repo: app.repo) }
             catch {
                 AppLog.shared.warn("install", "\(id): not started, the release list could not be read: \(error.localizedDescription)")
-                noteBusy(error)
+                noteBusy(error, row: id)
                 update(id) { $0.status = .error(error.localizedDescription) }; endBusy(id); return nil
             }
             let picked = Self.latest(from: releases, for: macAsset(for: app))
@@ -1914,9 +1914,7 @@ final class AppState: ObservableObject {
         }
         // The transfer runs in its own Task so the row's Cancel (or a batch Stop) can cancel exactly it.
         let download = Task {
-            try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: asset.id, to: zipDest,
-                                           maxBytes: DownloadLimits.maxFor(asset.name, listedSize: Int64(asset.size)),
-                                           name: asset.name) { p in
+            try await client.downloadReleaseFile(owner: app.owner, repo: app.repo, asset: asset, to: zipDest) { p in
                 // Progress goes to the hub, NOT `rows`: only the row's progress bar re-renders (≥1% steps).
                 Task { @MainActor [weak self] in self?.progressHub.set(appId, p) }
             }
@@ -1945,7 +1943,7 @@ final class AppState: ObservableObject {
             AppLog.shared.log("install \(app.id) FAILED: \(error.localizedDescription)")
             HistoryStore.add(app: slotKey, name: slotName, action: "failed", to: rel.tagName, note: error.localizedDescription)
             if Self.isTransient(error) { transientFailures.insert(slotKey) }   // a batch retries it once
-            noteBusy(error)
+            noteBusy(error, row: id)
             endBusy(id)
             return nil
         }
@@ -1958,9 +1956,12 @@ final class AppState: ObservableObject {
     /// once it is set. Cleared when a batch starts.
     private var busyAnswer: String?
 
-    /// Remembers a busy answer (see `busyAnswer`); any other error is left alone.
-    private func noteBusy(_ error: Error) {
-        if let e = error as? GitHubError, e.isBusy { busyAnswer = e.localizedDescription }
+    /// Rows that show the server's own busy answer: a batch that stops never overwrites one with "Not started".
+    private var busyAnswerRows = Set<String>()
+
+    /// Remembers a busy answer (see `busyAnswer`) and the row that got it; any other error is left alone.
+    private func noteBusy(_ error: Error, row: String) {
+        if let e = error as? GitHubError, e.isBusy { busyAnswer = e.localizedDescription; busyAnswerRows.insert(row) }
     }
 
     /// Network and I/O hiccups worth one more try in a batch. A verification failure, an HTTP refusal or a cancel is not.
@@ -2105,7 +2106,7 @@ final class AppState: ObservableObject {
             // A failed check or install leaves nothing in the cache: a SHA256SUMS or signature refused as too big (or one
             // that couldn't be fetched) would otherwise leave the whole build behind. The next attempt downloads again.
             Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
-            noteBusy(error)
+            noteBusy(error, row: id)
             update(id) { $0.status = .error(error.localizedDescription) }
             AppLog.shared.log("install \(app.id) FAILED: \(error.localizedDescription)")
             HistoryStore.add(app: app.installKey(variantId: variantId), name: app.name + app.variantSuffix(variantId),
@@ -2417,10 +2418,14 @@ final class AppState: ObservableObject {
         showLock = on
         syncChrome()
         UserDefaults.standard.set(on, forKey: Self.showLockKey)
-        // The launcher's own lock holds whatever happens to the shared one; a write that fails is said, with Retry.
+        // The launcher's own lock holds whatever happens to the shared one. The write to claude.json runs off the main
+        // thread (it can wait up to 2 s for another writer); one that fails is said, with Retry.
         if fromClaudeFile { sharedLock.adopted() }
-        else if !sharedLock.publish(on) {
-            AppLog.shared.warn("show-lock", "claude.json couldn't be written: the apps don't see show lock \(on ? "on" : "off")")
+        else {
+            sharedLock.publishInBackground(on) { [weak self] ok in
+                if !ok { AppLog.shared.warn("show-lock", "claude.json couldn't be written: the apps don't see show lock \(on ? "on" : "off")") }
+                self?.syncShowLockWarning()
+            }
         }
         syncShowLockWarning()
         let byWhom = by.map { " (" + $0 + ")" } ?? ""
@@ -2433,55 +2438,90 @@ final class AppState: ObservableObject {
         for check in verifyTasks.values { check.task.cancel() }
     }
 
-    /// Apps whose own Show lock is on in claude.json (a row pill; Update All and automatic updates leave them alone).
+    /// Apps whose own Show lock is on in claude.json (a row pill; Update All and automatic updates leave them alone),
+    /// with a switch still being written shown as asked and a lock-on that couldn't be written still counted as on.
     @Published private(set) var lockedApps: Set<String> = []
 
     func isAppLocked(_ id: String) -> Bool { lockedApps.contains(id) }
 
-    /// The app details' "Show lock" switch: this app only, shared with the app's own switch and Stagehand.
+    /// The app details' "Show lock" switch: this app only, shared with the app's own switch and Stagehand. Written off
+    /// the main thread; a write that fails is said in the lock banner, with Retry.
     func setAppShowLock(_ id: String, _ on: Bool) {
-        ClaudeSettingsFile.setAppShowLock(id, on)
-        lockedApps = ClaudeSettingsFile.appShowLocks()
-        bumpRows()
+        appLockWrites.set(id, on) { [weak self] ok in
+            if !ok { AppLog.shared.warn("show-lock", "claude.json couldn't be written: \(id)'s own show lock is not \(on ? "on" : "off")") }
+            self?.refreshLockedApps()
+        }
+        refreshLockedApps()
         AppLog.shared.log("show lock for \(id) \(on ? "on" : "off")")
     }
 
-    /// The suite-wide show lock in claude.json, kept in step with the launcher's (see `SharedShowLock`).
-    private let sharedLock = SharedShowLock(write: { ClaudeSettingsFile.setSuiteShowLock($0) },
-                                            read: { ClaudeSettingsFile.suiteShowLock() },
-                                            // on activation: a short wait for claude.json.lock, never a stall
-                                            writeOnce: { ClaudeSettingsFile.setSuiteShowLock($0, lockWait: SettingsFileLock.quickWait) })
+    /// `lockedApps` from claude.json and the app switches still waiting; the banner follows.
+    private func refreshLockedApps(file: Set<String>? = nil) {
+        let file = file ?? ClaudeSettingsFile.appShowLocks()
+        appLockWrites.reconcile(file)
+        let apps = appLockWrites.effective(file)
+        if apps != lockedApps { lockedApps = apps; bumpRows() }
+        syncShowLockWarning()
+    }
 
-    /// "Launcher locked. Couldn't turn on show lock for apps." (or the unlock twin) while claude.json couldn't be written;
-    /// nil when the apps see what the launcher does. The lock banner shows it with Retry.
+    /// The suite-wide show lock in claude.json, kept in step with the launcher's (see `SharedShowLock`): a patient write
+    /// off the main thread, and a quick one (about 60 ms) when the window comes forward.
+    private let sharedLock = SharedShowLock.claudeFile()
+    /// The app details' per-app show lock writes (see `AppShowLockWrites`).
+    private let appLockWrites = AppShowLockWrites.claudeFile()
+
+    /// "Launcher locked. Couldn't turn on show lock for apps." (or the unlock twin) while claude.json couldn't be written,
+    /// and the same for an app's own switch; nil when the apps see what the launcher does. The lock banner shows it with
+    /// Retry.
     @Published private(set) var showLockWarning: String?
 
     private func syncShowLockWarning() {
-        let w = sharedLock.warning
-        if showLockWarning != w { showLockWarning = w }
+        let parts = [sharedLock.warning, appLockWrites.warning { id in rows.first { $0.id == id }?.app.name ?? id }]
+        let w = parts.compactMap { $0 }.joined(separator: " ")
+        let shown = w.isEmpty ? nil : w
+        if showLockWarning != shown { showLockWarning = shown }
+        // For the hidden copy behind the web trigger: a write that failed, as opposed to a choice made in Stagehand.
+        if let p = sharedLock.pending { UserDefaults.standard.set(p, forKey: SharedShowLock.waitingKey) }
+        else { UserDefaults.standard.removeObject(forKey: SharedShowLock.waitingKey) }
     }
 
-    /// The banner's Retry: writes the waiting show lock to claude.json again (the rest of the file is kept).
+    /// The banner's Retry: writes the waiting show lock (and any app's own switch that failed) to claude.json again, off
+    /// the main thread (the rest of the file is kept). A waiting unlock is never written over show lock turned on again
+    /// in Stagehand since: that is taken instead.
     func retrySharedShowLock() {
-        let waiting = sharedLock.pending
-        if let waiting {
-            if sharedLock.retry() { AppLog.shared.log("show lock \(waiting ? "on" : "off") now written for the apps (retry)") }
-            else { AppLog.shared.warn("show-lock", "retry: claude.json still couldn't be written") }
+        if let waiting = sharedLock.pending {
+            sharedLock.retry { [weak self] outcome in
+                switch outcome {
+                case .inStep: AppLog.shared.log("show lock \(waiting ? "on" : "off") now written for the apps (retry)")
+                case .failed: AppLog.shared.warn("show-lock", "retry: claude.json still couldn't be written")
+                case .lockedElsewhere:
+                    AppLog.shared.log("show lock: turned on again in Stagehand since the unlock, so it stays on (retry)")
+                    self?.setShowLock(true, fromClaudeFile: true)
+                }
+                self?.syncShowLockWarning()
+            }
+        }
+        if !appLockWrites.failed.isEmpty {
+            appLockWrites.retry { [weak self] ok in
+                if !ok { AppLog.shared.warn("show-lock", "retry: an app's own show lock still couldn't be written") }
+                self?.refreshLockedApps()
+            }
         }
         syncShowLockWarning()
     }
 
     /// Reads the suite show lock from claude.json. At start: either side locked → both locked (never unlock silently).
     /// Later: a change made in Stagehand or an app's own switch is taken as it is (it was the user's choice there), but
-    /// never while a lock-on the launcher couldn't write is still waiting (the file's "off" is stale then).
+    /// never while a write is on its way or a lock-on the launcher couldn't write is still waiting (the file's "off" is
+    /// stale then).
     func adoptClaudeShowLock(initial: Bool) {
-        let apps = ClaudeSettingsFile.appShowLocks()
-        if apps != lockedApps { lockedApps = apps; bumpRows() }
+        refreshLockedApps()
         if initial {
-            if sharedLock.start(local: showLock) { setShowLock(true, fromClaudeFile: true) }
-            if sharedLock.pending != nil {
-                AppLog.shared.warn("show-lock", "at start: claude.json couldn't be written, so the apps don't see the launcher's show lock")
+            let mustLock = sharedLock.start(local: showLock) { [weak self] ok in
+                if !ok { AppLog.shared.warn("show-lock", "at start: claude.json couldn't be written, so the apps don't see the launcher's show lock") }
+                self?.syncShowLockWarning()
             }
+            if mustLock { setShowLock(true, fromClaudeFile: true) }
             syncShowLockWarning()
             return
         }
@@ -3424,8 +3464,13 @@ extension AppState {
             turnShowLockOn: { source in
                 let downloads = self.downloadTasks.count
                 if self.showLock {
-                    // Only the launcher has it (claude.json couldn't be written): one more try for the apps.
-                    self.retrySharedShowLock()
+                    // Only the launcher has it (claude.json couldn't be written): one quick try for the apps, answered
+                    // at once (this runs on the main actor); the banner's Retry keeps trying longer.
+                    let waiting = self.sharedLock.pending
+                    if waiting != nil, self.sharedLock.retryQuick() {
+                        AppLog.shared.log("show lock on now written for the apps (\(source))")
+                    }
+                    self.syncShowLockWarning()
                     return 0
                 }
                 self.setShowLock(true, by: source)   // exactly ⌘L: the launcher's lock, claude.json, downloads stopped
@@ -3445,7 +3490,7 @@ extension AppState {
                                       updates: self.updatesAvailable, lastCheck: self.lastCheck, version: self.currentVersion)
             },
             log: { AppLog.shared.log($0) },
-            showLockWarning: { self.showLockWarning },
+            showLockWarning: { self.sharedLock.warningNow },   // the suite lock only (an app's own switch isn't the trigger's)
             appsShowLock: { ClaudeSettingsFile.suiteShowLock() == true })
     }
 

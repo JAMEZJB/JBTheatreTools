@@ -278,12 +278,10 @@ final class SuiteBackupTests: XCTestCase {
         XCTAssertEqual(d["showLock"] as? Bool, false)
         XCTAssertEqual(d["enabled"] as? Bool, true)
         XCTAssertEqual(((d["apps"] as? [String: Any])?["dmxtools"] as? [String: Any])?["showLock"] as? Bool, true)
-        // A damaged file never blocks the switch: it becomes a fresh, disconnected one.
+        // A damaged file is never replaced (docs/settings-file-lock.md): the write fails and the file is left as it is.
         try Data("{broken".utf8).write(to: url)
-        ClaudeSettingsFile.setSuiteShowLock(true, at: url)
-        let fresh = try XCTUnwrap(SuiteBackup.jsonObject(Data(contentsOf: url)))
-        XCTAssertEqual(fresh["showLock"] as? Bool, true)
-        XCTAssertEqual(fresh["enabled"] as? Bool, false)
+        XCTAssertFalse(ClaudeSettingsFile.setSuiteShowLock(true, at: url))
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "{broken")
     }
 }
 

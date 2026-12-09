@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
+import com.jamesbreedon.jbtheatretools.core.RemovalAnswer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.first
@@ -29,6 +30,22 @@ import java.io.File
  * cancelled, failed) comes back to [InstallResultReceiver] rather than being guessed from a poll.
  */
 class ApkInstaller(private val context: Context) {
+
+    companion object {
+        /** A removal's answer key: one per attempt ([attempt] is unique), never shared with another removal or an install. */
+        fun removalKey(appId: String, attempt: String): String = "remove:$appId:$attempt"
+
+        /**
+         * What a status for a removal means: removed, cancelled (the dialog was backed out of) or failed; null for
+         * Android's "it needs the person's OK first", which is not an answer (the dialog is being shown).
+         */
+        fun removalAnswerOf(state: InstallResultReceiver.State): RemovalAnswer? = when (state) {
+            InstallResultReceiver.State.NEEDS_CONFIRMATION -> null
+            InstallResultReceiver.State.SUCCEEDED -> RemovalAnswer.REMOVED
+            InstallResultReceiver.State.CANCELLED -> RemovalAnswer.CANCELLED
+            InstallResultReceiver.State.FAILED -> RemovalAnswer.FAILED
+        }
+    }
 
     sealed class Outcome {
         object Succeeded : Outcome()
@@ -125,26 +142,17 @@ class ApkInstaller(private val context: Context) {
         context.startActivity(intent)
     }
 
-    /** Android's answer to [uninstall]. */
-    enum class RemovalAnswer { REMOVED, CANCELLED, FAILED }
-
     /**
      * Asks Android to remove [packageName] and returns its answer as it arrives (in [scope], so it can be waited for
      * past the caller). Android asks the person first (REQUEST_DELETE_PACKAGES): that dialog is started by
-     * [InstallResultReceiver] from the status it sends back. [key] tells this answer apart from any install's.
-     * Throws when Android can't be asked at all.
+     * [InstallResultReceiver] from the status it sends back. [key] tells this answer apart from any install's and from
+     * any other removal's: make a new one for every attempt ([removalKey]). Throws when Android can't be asked at all.
      */
     fun uninstall(packageName: String, key: String, scope: CoroutineScope): Deferred<RemovalAnswer> {
         val answer = scope.async(start = CoroutineStart.UNDISPATCHED) {
             // Subscribed BEFORE asking, so a quick answer can't be missed.
-            val event = InstallResultReceiver.events.first {
-                it.sessionKey == key && it.state != InstallResultReceiver.State.NEEDS_CONFIRMATION
-            }
-            when (event.state) {
-                InstallResultReceiver.State.SUCCEEDED -> RemovalAnswer.REMOVED
-                InstallResultReceiver.State.CANCELLED -> RemovalAnswer.CANCELLED
-                else -> RemovalAnswer.FAILED
-            }
+            val event = InstallResultReceiver.events.first { it.sessionKey == key && removalAnswerOf(it.state) != null }
+            removalAnswerOf(event.state) ?: RemovalAnswer.FAILED
         }
         try {
             context.packageManager.packageInstaller.uninstall(packageName, uninstallStatusIntent(key).intentSender)
@@ -168,10 +176,14 @@ class ApkInstaller(private val context: Context) {
         context.startActivity(intent)
     }
 
-    /** Its own action (part of a PendingIntent's identity), so it never shares or rewrites an install's. */
+    /**
+     * Its own action and, as its data, the attempt's [key] — both part of a PendingIntent's identity (extras are not),
+     * so a later attempt's PendingIntent never rewrites an earlier one's key: an old dialog answers with its own.
+     */
     private fun uninstallStatusIntent(key: String): PendingIntent {
         val intent = Intent(context, InstallResultReceiver::class.java).apply {
             action = InstallResultReceiver.ACTION_UNINSTALL_STATUS
+            data = Uri.fromParts(REMOVAL_SCHEME, key, null)
             putExtra(InstallResultReceiver.EXTRA_SESSION_KEY, key)
         }
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
@@ -187,6 +199,9 @@ class ApkInstaller(private val context: Context) {
         return PendingIntent.getBroadcast(context, sessionId, intent, flags)
     }
 }
+
+/** The data scheme of a removal's status intent (it only makes each attempt's PendingIntent its own). */
+private const val REMOVAL_SCHEME = "jbtt-removal"
 
 /** How long an install session may wait for the user's confirmation before it's abandoned. */
 private const val SESSION_TIMEOUT_MS = 10 * 60 * 1000L

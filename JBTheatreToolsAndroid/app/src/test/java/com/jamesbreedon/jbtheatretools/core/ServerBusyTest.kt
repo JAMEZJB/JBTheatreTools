@@ -86,6 +86,22 @@ class ServerBusyTest {
         assertEquals("The download server is busy. Try again in 60 minutes.", ServerBusy.message("3600"))
     }
 
+    @Test fun extremeRetryAfterValuesAreClampedToADayNeverWrapped() {
+        val day = "The download server is busy. Try again in 1440 minutes."
+        // Past Long, past Int, a year, and the largest Int: a day each time — never a negative or wrapped number.
+        for (huge in listOf("9223372036854775800", "99999999999999999999999999", "31536000", "2147483647", "2147483648", "86401")) {
+            assertEquals(huge, ServerBusy.MAX_SECONDS, ServerBusy.seconds(huge))
+            assertEquals(huge, day, ServerBusy.message(huge))
+        }
+        assertEquals(86_400, ServerBusy.seconds("86400"))
+        assertEquals(30, ServerBusy.seconds("0000030"))
+        // Negative, signed, fractional, non-numeric and zero say nothing about seconds.
+        for (odd in listOf("-1", "-9223372036854775800", "+30", "3e5", "placeholder", "0", "000")) {
+            assertEquals(odd, null, ServerBusy.seconds(odd))
+            assertEquals(odd, "The download server is busy. Try again in a minute.", ServerBusy.message(odd))
+        }
+    }
+
     @Test fun only429And503AndGitHubsRateLimit403AreBusy() {
         val limit = """{"message":"API rate limit exceeded for placeholder."}"""
         assertNotNull(ServerBusy.classify(429, null, null, direct = false, sentToken = false))

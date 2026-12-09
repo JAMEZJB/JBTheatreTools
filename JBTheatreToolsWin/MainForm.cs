@@ -42,8 +42,10 @@ public sealed class MainForm : Form
     /// <summary>Retry, shown when claude.json couldn't take the launcher's show lock (the apps don't see it).</summary>
     private readonly HouseButton _retryLockBtn = new(HouseRole.Secondary);
     /// <summary>The suite-wide show lock in claude.json, and a write to it that didn't land.</summary>
-    private readonly SharedShowLock _sharedLock = new(on => ClaudeSettingsFile.SetSuiteShowLock(on), () => ClaudeSettingsFile.SuiteShowLock(),
-        writeOnce: on => ClaudeSettingsFile.SetSuiteShowLock(on, retries: 0));   // on activation: one try, never a wait on the UI thread
+    /// <remarks>One quick try on the UI thread (about 60 ms at most), the patient write (2 s for claude.json.lock) off it.</remarks>
+    private readonly SharedShowLock _sharedLock = SharedShowLock.ClaudeFile();
+    /// <summary>The app details' per-app show lock writes, and any that failed (said in the lock banner, with Retry).</summary>
+    private readonly AppShowLockWrites _appLockWrites = AppShowLockWrites.ClaudeFile();
     private readonly Panel _whatsNewBanner = new();
     private readonly Label _whatsNewText = new();
     private readonly HouseButton _whatsNewBtn = new(HouseRole.Secondary);
@@ -506,12 +508,26 @@ public sealed class MainForm : Form
     {
         var buttons = new List<Button>();
         if (Locked) buttons.Add(_unlockBtn);
-        if (_sharedLock.Warning != null) buttons.Add(_retryLockBtn);
+        if (LockWarning != null) buttons.Add(_retryLockBtn);
         LayoutBanner(_lockBanner, _lockBannerText, buttons.ToArray());
     }
 
     /// <summary>Info blue for the lock itself; warn orange while the apps don't see it.</summary>
-    private Color LockTint => _sharedLock.Pending != null ? Theme.Warn : Theme.Info;
+    private Color LockTint => LockWarning != null ? Theme.Warn : Theme.Info;
+
+    /// <summary>What the lock banner says is wrong: the suite lock or an app's own switch that claude.json couldn't take;
+    /// null when the apps see what the launcher does.</summary>
+    private string? LockWarning
+    {
+        get
+        {
+            var w = string.Join(" ", new[] { _sharedLock.Warning, _appLockWrites.Warning(AppName) }.Where(x => x != null));
+            return w.Length == 0 ? null : w;
+        }
+    }
+
+    private string AppName(string id) =>
+        _rows.FirstOrDefault(r => r.App.Id == id)?.DisplayName ?? _catalog.Apps.FirstOrDefault(a => a.Id == id)?.Name ?? id;
 
     /// <summary>The one-time "Updated to vX" notice after the launcher itself was updated.</summary>
     private Control BuildWhatsNewBanner()
@@ -1093,7 +1109,7 @@ public sealed class MainForm : Form
 
     /// <summary>Shortcut base name for a slot: the installed exe's product name (or the catalog name)
     /// plus the variant suffix (" (Full)") so the two variants' shortcuts don't collide.</summary>
-    // F10: shortcut name comes from the CATALOG (trusted), never the downloaded exe's ProductName.
+    // The shortcut name comes from the CATALOG (trusted), never the downloaded exe's ProductName.
     private static string ShortcutNameFor(AppRowControl row, string? variantId)
         => row.App.Name + row.App.VariantSuffix(variantId);
 
@@ -1232,24 +1248,55 @@ public sealed class MainForm : Form
         _settings.ShowLock = on;
         _settings.Save();
         // The launcher's own lock holds whatever happens to the shared one; a write that fails is said, with Retry.
+        // The write to claude.json never holds up the window: one quick try here, the rest in the background.
         if (fromClaudeFile) _sharedLock.Adopted();
-        else if (!_sharedLock.Publish(on)) Log.Warn("show-lock", $"claude.json couldn't be written: the apps don't see show lock {(on ? "on" : "off")}");
+        else _ = PublishSharedLockAsync(on);
         ApplyLock();
         Log.Write($"show lock {(on ? "on" : "off")}{(fromClaudeFile ? " (set in Stagehand or an app)" : "")}{(by != null ? $" ({by})" : "")}");
         if (on) StopEverything();
     }
 
-    /// <summary>The banner's Retry: writes the waiting show lock to claude.json again (the rest of the file is kept). The
-    /// write keeps trying for up to about 2 s while the file is held, so it runs off the UI thread; the button is off meanwhile.</summary>
+    /// <summary>Writes the suite show lock for the apps without holding up the window (one quick try here, else the
+    /// patient write in the background); the banner follows the result.</summary>
+    private async Task PublishSharedLockAsync(bool on)
+    {
+        try
+        {
+            if (await _sharedLock.PublishAsync(on) == false)
+                Log.Warn("show-lock", $"claude.json couldn't be written: the apps don't see show lock {(on ? "on" : "off")}");
+        }
+        catch (Exception ex) { Log.Error("show-lock", "the show lock write failed", ex); }
+        if (!IsDisposed) ApplyLock();
+    }
+
+    /// <summary>The banner's Retry: writes the waiting show lock (and any app's own switch that failed) to claude.json
+    /// again, off the UI thread (the rest of the file is kept); the button is off meanwhile. A waiting unlock is never
+    /// written over show lock turned on again in Stagehand since: that is taken instead.</summary>
     private async void RetrySharedLock()
     {
         var waiting = _sharedLock.Pending;
-        if (waiting == null) { ApplyLock(); return; }
+        bool apps = _appLockWrites.Failed.Count > 0;
+        if (waiting == null && !apps) { ApplyLock(); return; }
         _retryLockBtn.Enabled = false;
         try
         {
-            if (await _sharedLock.RetryAsync()) Log.Write($"show lock {(waiting == true ? "on" : "off")} now written for the apps (retry)");
-            else Log.Warn("show-lock", "retry: claude.json still couldn't be written");
+            if (waiting != null)
+            {
+                switch (await _sharedLock.RetryAsync())
+                {
+                    case SharedShowLock.RetryOutcome.InStep:
+                        Log.Write($"show lock {(waiting == true ? "on" : "off")} now written for the apps (retry)");
+                        break;
+                    case SharedShowLock.RetryOutcome.LockedElsewhere:
+                        Log.Write("show lock: turned on again in Stagehand since the unlock, so it stays on (retry)");
+                        if (!IsDisposed) SetShowLock(true, fromClaudeFile: true);
+                        break;
+                    default:
+                        Log.Warn("show-lock", "retry: claude.json still couldn't be written");
+                        break;
+                }
+            }
+            if (apps && !await _appLockWrites.RetryAsync()) Log.Warn("show-lock", "retry: an app's own show lock still couldn't be written");
         }
         catch (Exception ex) { Log.Error("show-lock", "retry failed", ex); }
         finally
@@ -1257,9 +1304,36 @@ public sealed class MainForm : Form
             if (!IsDisposed)
             {
                 _retryLockBtn.Enabled = true;
-                ApplyLock();
+                RefreshLockedApps();
             }
         }
+    }
+
+    /// <summary>The app details' "Show lock" switch: this app only, shared with the app's own switch and Stagehand.
+    /// Written off the UI thread; shown as asked at once; a write that fails is said in the lock banner, with Retry.</summary>
+    private async Task SetAppShowLockAsync(string id, bool on)
+    {
+        var write = _appLockWrites.SetAsync(id, on);
+        RefreshLockedApps();
+        Log.Write($"show lock for {id} {(on ? "on" : "off")}");
+        try
+        {
+            if (await write == false) Log.Warn("show-lock", $"claude.json couldn't be written: {id}'s own show lock is not {(on ? "on" : "off")}");
+        }
+        catch (Exception ex) { Log.Error("show-lock", "the app show lock write failed", ex); }
+        if (!IsDisposed) RefreshLockedApps();
+    }
+
+    /// <summary><see cref="_lockedApps"/> from claude.json and the app switches still being written or waiting; the
+    /// banner, rows and Download All follow unless <paramref name="apply"/> is false.</summary>
+    private void RefreshLockedApps(bool apply = true)
+    {
+        var file = ClaudeSettingsFile.AppShowLocks();
+        _appLockWrites.Reconcile(file);
+        var apps = _appLockWrites.Effective(file);
+        bool changed = !apps.SetEquals(_lockedApps);
+        if (changed) _lockedApps = apps;
+        if (apply) ApplyLock();
     }
 
     /// <summary>Reads the suite show lock from claude.json. At start: either side locked → both locked (never unlock
@@ -1270,16 +1344,18 @@ public sealed class MainForm : Form
 
     private void AdoptClaudeShowLock(bool initial)
     {
-        var apps = ClaudeSettingsFile.AppShowLocks();
-        if (!apps.SetEquals(_lockedApps))
-        {
-            _lockedApps = apps;
-            if (!initial) { ApplyLock(); RefreshDownloadAllButton(); }
-        }
+        var before = _lockedApps;
+        RefreshLockedApps(apply: false);
+        if (!initial && !before.SetEquals(_lockedApps)) ApplyLock();
         if (initial)
         {
-            if (_sharedLock.Start(_settings.ShowLock)) { _settings.ShowLock = true; _settings.Save(); }
-            if (_sharedLock.Pending != null) Log.Warn("show-lock", "at start: claude.json couldn't be written, so the apps don't see the launcher's show lock");
+            // A launcher lock the apps don't have yet is written in the background; the banner follows its result.
+            if (_sharedLock.Start(_settings.ShowLock, ok =>
+                {
+                    if (!ok) Log.Warn("show-lock", "at start: claude.json couldn't be written, so the apps don't see the launcher's show lock");
+                    if (!IsDisposed && IsHandleCreated) ApplyLock();
+                }))
+            { _settings.ShowLock = true; _settings.Save(); }
             return;
         }
         bool? waiting = _sharedLock.Pending;
@@ -1304,7 +1380,7 @@ public sealed class MainForm : Form
     /// <summary>Reflects the show-lock setting everywhere: the banner, every row, the Download All button.</summary>
     private void ApplyLock()
     {
-        var warning = _sharedLock.Warning;
+        var warning = LockWarning;
         _lockBanner.Visible = Locked || warning != null;
         _lockBannerText.Text = warning != null
             ? warning + (Locked ? " Installs, updates and uninstalls are paused here." : "")
@@ -2593,6 +2669,10 @@ public sealed class MainForm : Form
                     var rest = work.Skip(i + 1).Where(w => !HeldNow(w.row, w.tag, InstallManager.Shared.InstalledVersion(w.row.App.InstallKey(w.vid)))).ToList();
                     foreach (var (rrow, rvid, _) in rest)
                         failures.Add((rvid == null ? rrow.DisplayName : $"{rrow.DisplayName} ({rrow.App.VariantLabel(rvid)})", ServerBusy.NotStarted));
+                    // Each row left out says so ("Server busy"), unless it is at work or already shows its own busy answer.
+                    foreach (var rrow in rest.Select(w => w.row).Distinct())
+                        if (!rrow.IsBusy && !rrow.ErrorBusy)
+                            rrow.SetError(rrow.Installed, rrow.Latest, rrow.LatestAssetId, ServerBusy.NotStarted, busy: true);
                     Log.Write($"{title}: the download server is busy ({err!.Message}) — {rest.Count} item(s) not started: {string.Join(", ", rest.Select(w => w.row.App.InstallKey(w.vid)))}");
                     break;
                 }
@@ -2619,6 +2699,8 @@ public sealed class MainForm : Form
                 $"{failures.Count} app{(failures.Count == 1 ? "" : "s")} could not be installed:\n\n" +
                 string.Join("\n", failures.Select(f => $"• {f.name} — {f.msg}")),
                 title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        else if (failures.Count > 0)   // nobody to tell: the log says what wasn't installed, and why
+            Log.Write($"{title}: {failures.Count} not installed: {string.Join("; ", failures.Select(f => $"{f.name} — {f.msg}"))}");
         return done;
     }
 
@@ -2900,7 +2982,7 @@ public sealed class MainForm : Form
             WebTriggerApps: TriggerAppChoices,
             WebTriggerHasToken: () => _triggerToken.Length > 0,
             WebTriggerTokenChanged: ReloadTriggerToken,
-            PublishShowLock: _sharedLock.Publish));
+            PublishShowLock: on => _ = PublishSharedLockAsync(on)));
         dlg.ApplyTheme(Theme.IsDark(_settings.Appearance));
         // Settings has no Cancel: every control edits the live settings object as it changes (as the mac sheet does), so
         // closing it with its X is the same as Done. (Only Done used to apply and save them: after the X the window
@@ -2916,8 +2998,9 @@ public sealed class MainForm : Form
         if (launcherRestored) ReloadRestoredSettings();
         if (_settings.ShowLock != prevLock)
         {
-            // Settings wrote it as the box changed (through _sharedLock); once more, and the result is what the banner says.
-            _sharedLock.Publish(_settings.ShowLock);
+            // Settings wrote it as the box changed (through _sharedLock); once more (in the background, the newest
+            // switch winning), and the result is what the banner says.
+            _ = PublishSharedLockAsync(_settings.ShowLock);
             Log.Write($"show lock {(_settings.ShowLock ? "on" : "off")} (settings)");
             if (_settings.ShowLock) StopEverything();
         }
@@ -3097,14 +3180,7 @@ public sealed class MainForm : Form
         dlg = new AppDetailsDialog(details, Theme.IsDark(_settings.Appearance),
             installed == null ? null : () => Task.Run(() => InstallManager.Shared.SizeOnDisk(key)),
             Versions.Offered(row.Releases).Count > 0 ? () => ShowReleaseNotes(row, (IWin32Window?)dlg ?? this) : null,
-            (AppLocked(row.App.Id), on =>
-            {
-                ClaudeSettingsFile.SetAppShowLock(row.App.Id, on);
-                _lockedApps = ClaudeSettingsFile.AppShowLocks();
-                ApplyLock();
-                RefreshDownloadAllButton();
-                Log.Write($"show lock for {row.App.Id} {(on ? "on" : "off")}");
-            }));
+            (AppLocked(row.App.Id), on => _ = SetAppShowLockAsync(row.App.Id, on)));
         using (dlg) dlg.ShowDialog(this);
     }
 
@@ -3349,7 +3425,7 @@ public sealed class MainForm : Form
     private sealed class TriggerHost(MainForm f) : ILauncherActionHost
     {
         public bool ShowLock => f._settings.ShowLock;
-        public string? ShowLockWarning => f._sharedLock.Warning;
+        public string? ShowLockWarning => f._sharedLock.WarningNow;   // the suite lock only (an app's own switch isn't the trigger's)
         public bool? AppsShowLock => ClaudeSettingsFile.SuiteShowLock() == true;
 
         /// <summary>Exactly Ctrl+L: the launcher's lock, the suite lock in claude.json, and every download stopped. Already

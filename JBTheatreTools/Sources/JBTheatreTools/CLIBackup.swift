@@ -86,13 +86,23 @@ extension CLI {
             }
             return code
         }
-        // --restore-all
+        // --restore-all. The backup is unpacked into a scratch folder of this run's own; Ctrl+C stops the work and
+        // removes that folder (with the settings files in it) before the command ends.
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jbtt-restore-cli-\(UUID().uuidString)", isDirectory: true)
+        do { try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
+        catch {
+            fputs("error: The backup couldn't be unpacked into a temporary folder (\(error.localizedDescription)). Nothing was changed.\n", stderr)
+            return 1
+        }
+        let interrupt = InterruptCleanup(folder: scratch)
+        interrupt.install()
+        defer { interrupt.finish() }
         let opened: SuiteBundle.Opened
-        do { opened = try SuiteBundle.open(url) } catch {
+        do { opened = try SuiteBundle.open(url, scratchRoot: scratch, isCancelled: { interrupt.flag.isCancelled }) } catch {
             fputs("error: \(error.localizedDescription)\n", stderr)
             return 4
         }
-        defer { try? FileManager.default.removeItem(at: opened.folder) }
         let m = opened.manifest
         print("Backup from \(m.source["machine"] ?? "another computer") (\(m.source["os"] ?? "?")), \(m.created)")
         // A wrong passphrase stops here, before any app's settings change.
@@ -106,6 +116,13 @@ extension CLI {
         runBlockingBackup {
             var lines: [SuiteBackupLine] = []
             for app in m.apps where only?.contains(app.id) ?? true {
+                if interrupt.flag.isCancelled { break }
+                // The window's check: the part must be readable and say it is this app's settings.
+                if let refused = unreadablePart(opened, app) {
+                    lines.append(refused)
+                    code = 1
+                    continue
+                }
                 guard let t = targets.first(where: { $0.id == app.id }) else {
                     lines.append(SuiteBackupLine(id: app.id, name: app.name, state: .skipped,
                                                  detail: ["Not installed on this computer \u{2014} install it, then restore again."]))
@@ -142,9 +159,64 @@ extension CLI {
         return code
     }
 
+    /// The line for a part of the backup that can't be restored as `app` — unreadable, or another app's settings — as
+    /// the window says it (`RestoreAllModel`); nil when it may be restored.
+    static func unreadablePart(_ opened: SuiteBundle.Opened, _ app: SuiteBundleApp) -> SuiteBackupLine? {
+        let info = SuiteBundle.appFileInfo(opened.url(app.file))
+        guard info.readable, info.appId == app.id else {
+            return SuiteBackupLine(id: app.id, name: app.name, state: .failed, detail: ["this part of the backup can't be read"])
+        }
+        return nil
+    }
+
     private static func runBlockingBackup(_ body: @escaping () async -> Void) {
         let sem = DispatchSemaphore(value: 0)
         Task { await body(); sem.signal() }
         sem.wait()
+    }
+}
+
+/// Ctrl+C during `--restore-all`: the work is told to stop (`flag`) and this run's scratch folder — the unpacked settings
+/// files — is removed before the command exits (130, as a shell expects). `finish()` removes it on the normal way out.
+final class InterruptCleanup: @unchecked Sendable {
+    let folder: URL
+    let flag = CancelFlag()
+    private var source: DispatchSourceSignal?
+    private var previous: sig_t?
+
+    init(folder: URL) { self.folder = folder }
+
+    /// Catches SIGINT from now on: `cleanUp()`, then exit 130.
+    func install() {
+        previous = signal(SIGINT, SIG_IGN)
+        let s = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global(qos: .userInitiated))
+        s.setEventHandler { [weak self] in
+            self?.cleanUp()
+            fputs("\nStopped. The unpacked backup was removed; apps not reached yet were left as they were.\n", stderr)
+            exit(130)
+        }
+        s.resume()
+        source = s
+    }
+
+    /// Stops the work and removes the folder. A file being written as it goes can make one removal miss it, so it is
+    /// tried a few times.
+    func cleanUp() {
+        flag.cancel()
+        let fm = FileManager.default
+        for _ in 0..<20 {
+            try? fm.removeItem(at: folder)
+            if !fm.fileExists(atPath: folder.path) { return }
+            usleep(50_000)
+        }
+    }
+
+    /// The normal way out: Ctrl+C goes back to what it was, and the folder is removed.
+    func finish() {
+        source?.cancel()
+        source = nil
+        if let previous { signal(SIGINT, previous) }
+        previous = nil
+        try? FileManager.default.removeItem(at: folder)
     }
 }

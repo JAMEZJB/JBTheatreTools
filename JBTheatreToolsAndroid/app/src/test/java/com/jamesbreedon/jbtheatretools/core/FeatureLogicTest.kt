@@ -17,6 +17,16 @@ import java.time.LocalDateTime
  */
 class FeatureLogicTest {
 
+    @Test fun theLaunchersOwnCheckIsSkippedAfterABusyAnswer() {
+        val app = CatalogApp(id = "dmx", name = "DMX Tools", owner = "example", repo = "placeholder")
+        val fine = AppStatus(app, installedVersion = "1.0.0", latestVersion = "1.1.0")
+        val failed = AppStatus(app, note = "placeholder", checkFailed = true)
+        val busy = AppStatus(app, note = ServerBusy.message("30"), checkFailed = true, busy = true)
+        assertTrue(UpdatePolicy.askLauncherAfter(listOf(fine, failed)))
+        assertTrue(UpdatePolicy.askLauncherAfter(emptyList()))
+        assertFalse("a busy server is asked nothing more", UpdatePolicy.askLauncherAfter(listOf(fine, busy, failed)))
+    }
+
     @Test fun byteSizes() {
         val cases = listOf(
             0L to "0 bytes", 1L to "1 byte", 999L to "999 bytes", 1000L to "1.0 KB", 1049L to "1.0 KB",

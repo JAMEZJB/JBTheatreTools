@@ -331,6 +331,316 @@ public sealed class SuiteBundleLimitsTests : IDisposable
         return path;
     }
 
+    // ── Archives a backup never is ──────────────────────────────────────────────────────────────────
+
+    /// <summary>The central directory record of <paramref name="name"/> (its offset in <paramref name="z"/>).</summary>
+    private static int DirectoryRecord(byte[] z, string name)
+    {
+        var want = Encoding.UTF8.GetBytes(name);
+        for (int i = 0; i + 46 <= z.Length; i++)
+        {
+            if (BitConverter.ToUInt32(z, i) != 0x02014b50) continue;
+            int n = BitConverter.ToUInt16(z, i + 28);
+            if (z.AsSpan(i + 46, n).SequenceEqual(want)) return i;
+        }
+        throw new InvalidOperationException("no such entry");
+    }
+
+    private static int LocalHeader(byte[] z, string name) => (int)BitConverter.ToUInt32(z, DirectoryRecord(z, name) + 42);
+
+    private static int EndRecordAt(byte[] z) => z.Length - 22;   // these archives have no comment
+
+    private static void Put16(byte[] z, int at, int v) => BitConverter.GetBytes((ushort)v).CopyTo(z, at);
+    private static void Put32(byte[] z, int at, uint v) => BitConverter.GetBytes(v).CopyTo(z, at);
+
+    private static byte[] Ordinary() => Zip(("manifest.json", Manifest("a.jbtt-settings", "b.jbtt-settings")),
+                                            ("a.jbtt-settings", Member(300, 'a')), ("b.jbtt-settings", Member(300, 'b')));
+
+    private void AssertNotABackup(byte[] zip, BundleLimits? limits = null)
+    {
+        var e = Assert.Throws<SuiteBackup.Failure>(() => Open(zip, limits));
+        Assert.Equal(SuiteBackup.FailureKind.NotABackup, e.Kind);
+        Assert.DoesNotContain("JsonObject", e.Message);
+        Assert.Empty(Scratch());
+    }
+
+    [Fact]
+    public void AnArchiveCommentIsReadPast()
+    {
+        var zip = Ordinary();
+        var comment = Encoding.ASCII.GetBytes("placeholder comment");
+        Put16(zip, EndRecordAt(zip) + 20, comment.Length);
+        var opened = Open(zip.Concat(comment).ToArray());
+        Assert.Equal(Member(300, 'b'), File.ReadAllBytes(opened.PathOf("b.jbtt-settings")));
+        Directory.Delete(opened.Folder, true);
+    }
+
+    [Fact]
+    public void SeveralEndRecordsAreReadAsTheMacReadsThemOrRefused()
+    {
+        var zip = Ordinary();
+        var end = zip[EndRecordAt(zip)..];
+        // A second, identical end record after the first: the last one is read, and it describes the same files.
+        var opened = Open(zip.Concat(end).ToArray());
+        Assert.Equal(Member(300, 'a'), File.ReadAllBytes(opened.PathOf("a.jbtt-settings")));
+        Directory.Delete(opened.Folder, true);
+        // A last end record that disagrees with the directory (one entry fewer): refused, never half-read.
+        var stale = (byte[])end.Clone();
+        Put16(stale, 8, 2);
+        Put16(stale, 10, 2);
+        AssertNotABackup(zip.Concat(stale).ToArray());
+        // One that points the directory somewhere else.
+        var moved = (byte[])end.Clone();
+        Put32(moved, 16, 0);
+        AssertNotABackup(zip.Concat(moved).ToArray());
+    }
+
+    [Fact]
+    public void Zip64MarkersAreRefused()
+    {
+        var zip = Ordinary();
+        int end = EndRecordAt(zip);
+        // A zip64 end-record locator just before the end record.
+        var locator = new byte[20];
+        Put32(locator, 0, 0x07064b50);
+        AssertNotABackup(zip[..end].Concat(locator).Concat(zip[end..]).ToArray());
+        // "No count" in the end record.
+        var noCount = (byte[])zip.Clone();
+        Put16(noCount, end + 8, 0xFFFF);
+        Put16(noCount, end + 10, 0xFFFF);
+        AssertNotABackup(noCount);
+        // An entry whose sizes or offset live in a zip64 field.
+        foreach (int field in new[] { 20, 24, 42 })
+        {
+            var entry = (byte[])zip.Clone();
+            Put32(entry, DirectoryRecord(entry, "b.jbtt-settings") + field, 0xFFFFFFFF);
+            AssertNotABackup(entry);
+        }
+    }
+
+    [Fact]
+    public void AnEncryptedEntryIsRefused()
+    {
+        foreach (var name in new[] { "manifest.json", "b.jbtt-settings" })
+            foreach (var (inDirectory, inHeader) in new[] { (true, true), (true, false), (false, true) })
+            {
+                var zip = Ordinary();
+                if (inDirectory) zip[DirectoryRecord(zip, name) + 8] |= 0x01;
+                if (inHeader) zip[LocalHeader(zip, name) + 6] |= 0x01;
+                AssertNotABackup(zip);
+            }
+    }
+
+    [Theory]
+    [InlineData(9)]    // Deflate64: .NET can read it, the Mac can't, so neither takes it
+    [InlineData(12)]   // bzip2
+    [InlineData(14)]   // LZMA
+    [InlineData(99)]   // AES
+    public void AnotherCompressionMethodIsRefused(int method)
+    {
+        var zip = Ordinary();
+        Put16(zip, DirectoryRecord(zip, "b.jbtt-settings") + 10, method);
+        Put16(zip, LocalHeader(zip, "b.jbtt-settings") + 8, method);
+        AssertNotABackup(zip);
+    }
+
+    [Fact]
+    public void ALocalHeaderThatDisagreesWithTheDirectoryIsRefused()
+    {
+        // Another name (the zip library alone reads only the directory's).
+        var renamed = Ordinary();
+        renamed[LocalHeader(renamed, "b.jbtt-settings") + 30] = (byte)'c';
+        AssertNotABackup(renamed);
+        // Another method.
+        var method = Ordinary();
+        Put16(method, LocalHeader(method, "b.jbtt-settings") + 8, 0);
+        AssertNotABackup(method);
+        // Not a local header at all where the directory says one is.
+        var missing = Ordinary();
+        Put32(missing, LocalHeader(missing, "b.jbtt-settings"), 0x12345678);
+        AssertNotABackup(missing);
+        // Data that would run into the directory.
+        var overlong = Ordinary();
+        Put32(overlong, DirectoryRecord(overlong, "b.jbtt-settings") + 20, (uint)overlong.Length);
+        AssertNotABackup(overlong);
+    }
+
+    [Fact]
+    public void ATruncatedDeflateStreamIsRefused()
+    {
+        var zip = Ordinary();
+        int record = DirectoryRecord(zip, "b.jbtt-settings");
+        Assert.Equal(8, BitConverter.ToUInt16(zip, record + 10));   // deflated
+        uint packed = BitConverter.ToUInt32(zip, record + 20);
+        Put32(zip, record + 20, packed / 2);
+        Put32(zip, LocalHeader(zip, "b.jbtt-settings") + 18, packed / 2);
+        AssertNotABackup(zip);
+    }
+
+    [Fact]
+    public void AHighRatioBombIsRefusedWithoutBeingInflated()
+    {
+        var bomb = new byte[4 << 20];   // 4 MB of zeros packs to a few kilobytes
+        var zip = Zip(("manifest.json", Manifest("a.jbtt-settings")), ("a.jbtt-settings", bomb));
+        Assert.True(zip.Length < 64 << 10);
+        var limits = BundleLimits.Standard with { MemberBytes = 1 << 20 };
+        // Honest about its size: refused by that size before anything is written.
+        var e = Assert.Throws<SuiteBackup.Failure>(() => Open(zip, limits));
+        Assert.Equal(SuiteBackup.FailureKind.TooLarge, e.Kind);
+        Assert.Empty(Scratch());
+        // Lying about it (a few bytes declared): no more than those bytes and one more are unpacked, then refused.
+        AssertNotABackup(Declare(zip, "a.jbtt-settings", 100), limits);
+    }
+
+    [Fact]
+    public void AnEntryWithADataDescriptorOpens()
+    {
+        // The Mac's ditto writes its sizes after the data (a data descriptor); the directory still has them.
+        var sink = new MemoryStream();
+        using (var zip = new ZipArchive(new ForwardOnly(sink), ZipArchiveMode.Create, leaveOpen: true))
+            foreach (var (name, data) in new[] { ("manifest.json", Manifest("a.jbtt-settings")), ("a.jbtt-settings", Member(300, 'a')) })
+            {
+                using var s = zip.CreateEntry(name, CompressionLevel.Optimal).Open();
+                s.Write(data);
+            }
+        var bytes = sink.ToArray();
+        Assert.NotEqual(0, bytes[DirectoryRecord(bytes, "a.jbtt-settings") + 8] & 0x08);   // it really has one
+        var opened = Open(bytes);
+        Assert.Equal(Member(300, 'a'), File.ReadAllBytes(opened.PathOf("a.jbtt-settings")));
+        Directory.Delete(opened.Folder, true);
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("[{\"format\":\"jbtt-suite-backup\"}]")]
+    [InlineData("42")]
+    [InlineData("\"jbtt-suite-backup\"")]
+    [InlineData("null")]
+    [InlineData("{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"apps\":[42]}")]
+    [InlineData("{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"apps\":[\"a.jbtt-settings\"]}")]
+    [InlineData("{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"apps\":[[\"a\"]]}")]
+    [InlineData("{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"apps\":[],\"launcher\":7}")]
+    [InlineData("{\"format\":\"jbtt-suite-backup\",\"schema\":1,\"apps\":[],\"launcher\":[\"launcher.jbtt-settings\"]}")]
+    public void AManifestThatIsNotTheRightShapeIsNotABackup(string manifest)
+    {
+        AssertNotABackup(Zip(("manifest.json", Encoding.UTF8.GetBytes(manifest)), ("a.jbtt-settings", Member(5))));
+    }
+
+    // ── Each check, on its own, is what refuses ─────────────────────────────────────────────────────
+
+    /// <summary>The end record's count is checked before the zip library (or the directory reader) is given the file:
+    /// an archive that claims more files than allowed is refused for that, not for whatever reading on finds.</summary>
+    [Fact]
+    public void TheEntryCountIsCheckedBeforeTheDirectoryIsRead()
+    {
+        var zip = Ordinary();
+        int end = EndRecordAt(zip);
+        Put16(zip, end + 8, 300);
+        Put16(zip, end + 10, 300);
+        var e = Assert.Throws<SuiteBackup.Failure>(() => Open(zip));   // the standard limit is 256
+        Assert.Equal(SuiteBackup.FailureKind.TooLarge, e.Kind);
+        Assert.Contains("more than 256 files", e.Message);
+        // The same count under a limit it meets: reading on finds only three entries, and that's damage.
+        Assert.Equal(SuiteBackup.FailureKind.NotABackup,
+                     Assert.Throws<SuiteBackup.Failure>(() => Open(zip, BundleLimits.Standard with { Entries = 300 })).Kind);
+    }
+
+    /// <summary>A manifest declared over its limit is refused before a byte of its entry (its local header included) is
+    /// read. The archive is padded so the first look at its end doesn't reach the manifest at the front.</summary>
+    [Fact]
+    public void AManifestOverItsLimitIsRefusedBeforeAnyOfItIsRead()
+    {
+        var pad = new byte[100_000];
+        new Random(7).NextBytes(pad);   // stored as is: keeps the archive long
+        var manifest = Manifest("a.jbtt-settings");
+        var zip = Zip(CompressionLevel.NoCompression, ("manifest.json", manifest), ("pad.jbtt-settings", pad), ("a.jbtt-settings", Member(5)));
+        Assert.Equal(0, LocalHeader(zip, "manifest.json"));
+        var recording = new RecordingStream(zip);
+        var e = Assert.Throws<SuiteBackup.Failure>(() => SuiteBundle.Open(recording, BundleLimits.Standard with { ManifestBytes = manifest.Length - 1 }, _scratch));
+        Assert.Equal(SuiteBackup.FailureKind.TooLarge, e.Kind);
+        int manifestEnd = 30 + "manifest.json".Length + manifest.Length;
+        Assert.DoesNotContain(recording.Reads, r => r.At < manifestEnd);
+        Assert.Empty(Scratch());
+        // At its limit it's read (from the front).
+        recording = new RecordingStream(zip);
+        Directory.Delete(SuiteBundle.Open(recording, BundleLimits.Standard with { ManifestBytes = manifest.Length }, _scratch).Folder, true);
+        Assert.Contains(recording.Reads, r => r.At < manifestEnd);
+    }
+
+    [Fact]
+    public void TheManifestLimitIsKeptByTheBudgetAndByTheCopy()
+    {
+        var limits = BundleLimits.Standard with { ManifestBytes = 10 };
+        Assert.Equal(SuiteBackup.FailureKind.TooLarge,
+                     Assert.Throws<SuiteBackup.Failure>(() => new BundleBudget(limits).Admit(11, limits.ManifestBytes)).Kind);
+        var source = new CountingStream(new MemoryStream(new byte[11]));
+        Assert.Equal(SuiteBackup.FailureKind.TooLarge,
+                     Assert.Throws<SuiteBackup.Failure>(() => new BundleBudget(limits).Copy(source, Stream.Null, 11, limits.ManifestBytes)).Kind);
+        Assert.Equal(0, source.Taken);   // refused before reading
+    }
+
+    /// <summary>A file longer than it says: the copy reads one byte past what it declared, sees it, and writes none of
+    /// the extra (the zip library's own length check is never relied on).</summary>
+    [Fact]
+    public void ACopyLongerThanDeclaredWritesNothingPastTheDeclaredSize()
+    {
+        foreach (int declared in new[] { 0, 1, 10, (1 << 16) - 1, 1 << 16, (1 << 16) + 1 })
+        {
+            var into = new MemoryStream();
+            var budget = new BundleBudget(BundleLimits.Standard);
+            var e = Assert.Throws<SuiteBackup.Failure>(() => budget.Copy(new MemoryStream(new byte[declared + 50]), into, declared, 1 << 20));
+            Assert.Equal(SuiteBackup.FailureKind.NotABackup, e.Kind);
+            Assert.True(into.Length <= declared, $"{into.Length} bytes written for {declared} declared");
+            Assert.Equal(BundleLimits.Standard.TotalBytes, budget.ReadLeft);
+        }
+    }
+
+    /// <summary>A write-only stream that can't seek, so the zip library writes data descriptors.</summary>
+    private sealed class ForwardOnly(Stream inner) : Stream
+    {
+        private long _written;
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => _written; set => throw new NotSupportedException(); }
+        public override void Flush() => inner.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) { inner.Write(buffer, offset, count); _written += count; }
+    }
+
+    /// <summary>A seekable archive that remembers where every read started.</summary>
+    private sealed class RecordingStream(byte[] data) : Stream
+    {
+        private readonly MemoryStream _inner = new(data, writable: false);
+        public readonly List<(long At, int Count)> Reads = new();
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            long at = _inner.Position;
+            int n = _inner.Read(buffer, offset, count);
+            if (n > 0) Reads.Add((at, n));
+            return n;
+        }
+        public override int Read(Span<byte> buffer)
+        {
+            long at = _inner.Position;
+            int n = _inner.Read(buffer);
+            if (n > 0) Reads.Add((at, n));
+            return n;
+        }
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override long Length => _inner.Length;
+        public override long Position { get => _inner.Position; set => _inner.Position = value; }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     private sealed class CountingStream(Stream inner) : Stream
     {
         public long Taken;

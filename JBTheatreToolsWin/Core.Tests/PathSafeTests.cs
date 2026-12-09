@@ -2,7 +2,7 @@ using Xunit;
 
 namespace JBTheatreTools.Tests;
 
-/// <summary>F8: an API-supplied tag/asset name used as a local filename component must not traverse or hide.</summary>
+/// <summary>An API-supplied tag/asset name used as a local filename component must not traverse or hide.</summary>
 public class PathSafeTests
 {
     [Theory]
