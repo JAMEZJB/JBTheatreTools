@@ -20,6 +20,11 @@ object TransientError {
     }
 }
 
+/** A batch stops starting apps once the download server says it's busy ([ServerBusy]); it is never retried at once. */
+object ServerBusyStop {
+    fun isBusy(e: Throwable?): Boolean = e is GitHubException && e.kind == GitHubException.Kind.BUSY
+}
+
 /**
  * One batch's work list (Update all, Install every app, a setup import). Each app runs at most once per batch: when
  * the list runs out it is topped up with whatever the batch would list NOW that it hasn't had yet (an update found
@@ -38,6 +43,9 @@ class BatchQueue<T>(initial: List<T>, private val keyOf: (T) -> String) {
         work.addAll(added)
         return added
     }
+
+    /** Every item not handed out yet (never topped up); they won't be handed out after this. */
+    fun rest(): List<T> = work.subList(next, work.size).toList().also { next = work.size }
 
     /** The next item, topping up from [refill] when the list has run out; null when there's nothing left. */
     fun next(refill: (() -> List<T>)? = null): T? {

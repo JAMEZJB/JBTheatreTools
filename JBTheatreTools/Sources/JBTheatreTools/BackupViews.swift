@@ -365,11 +365,13 @@ final class RestoreAllModel: ObservableObject {
     /// Apps (and the launcher) whose restore has finished one way or another — Try Again re-runs only the rest.
     private var finished = Set<String>()
 
-    init(opened: SuiteBundle.Opened, apps: [CatalogApp], targets: [BackupTarget]) {
+    /// `infos`: what each app's file says about itself, read with the backup off the main thread; a file missing from it
+    /// is read here.
+    init(opened: SuiteBundle.Opened, apps: [CatalogApp], targets: [BackupTarget], infos: [String: SuiteBundle.AppFileInfo] = [:]) {
         self.opened = opened
         rows = opened.manifest.apps.map { a in
             let f = opened.url(a.file)
-            return Row(app: a, file: f, info: SuiteBundle.appFileInfo(f),
+            return Row(app: a, file: f, info: infos[a.file] ?? SuiteBundle.appFileInfo(f),
                        catalogApp: apps.first { $0.id == a.id }, target: targets.first { $0.id == a.id })
         }
         if let lf = opened.manifest.launcherFile, let data = try? Data(contentsOf: opened.url(lf)),

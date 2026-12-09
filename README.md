@@ -138,7 +138,11 @@ The same features on every launcher (the few that don't apply to Android are mar
   reports success (a failure leaves the folder as it was); `--json` answers `{"path","sums","sig","size","sha256"}`.
   `--edition light|full` picks a Light/Full app's edition for `--install`, `--install-file`, `--uninstall` and
   `--download` (default: its first). Every command exits with a fixed code (listed in `--help`: 0 ok, 2 usage, 3 no access, 4 not found, 5 download,
-  6 rejected, 9 the app is open, …) and a one-line `error:` message.
+  6 rejected, 9 the app is open, …) and a one-line `error:` message. When the download server is busy the command exits 5
+  with "The download server is busy. Try again in a minute." (or the wait it asked for).
+  `--server <url>` picks another download server: https only (plain http only to this computer — 127.0.0.1, ::1,
+  localhost), and it never gets the saved passphrase, which goes only to the configured download server (full releases
+  only there, unless you pass `--server-pass`, which is refused for plain http to another computer).
   An install, update or removal made from the command line shows in an open launcher window straight away. The
   command line never installs over or removes an app that's open (exit 9): the window asks you to close it first.
   A headless helper (Claude's connector, a Stagehand remote operation) doesn't count as open: the update goes ahead,
@@ -217,6 +221,10 @@ once in Settings → Download access (ask the suite owner), then switch on Devel
 it the launcher works normally and offers full releases only. A **GitHub token** mode (paste a
 fine-grained PAT, Contents: read) remains available in Settings → Download access, and machines
 that already have a token keep using it.
+
+When the download server is busy (it protects its rate limit with HTTP 429, or answers 503), the app's row says
+"The download server is busy. Try again in a minute." instead of an HTTP code; a scheduled check stops asking until its
+next turn, and Update All starts nothing more (the rest say "Not started: the server is busy.").
 
 Either secret is stored in the macOS **Keychain** / Windows **Credential Manager**, never written
 to disk in plaintext, and never logged. Built apps and any downloaded payloads are gitignored and

@@ -61,10 +61,12 @@ enum SuiteBackup {
         case passphraseNeeded
         case wrongPassphrase
         case other(String)
+        /// Bigger than a restore accepts (see `BundleLimits`).
+        case tooLarge(String)
 
         var errorDescription: String? {
             switch self {
-            case .notABackup(let m), .wrongApp(let m), .newer(let m), .other(let m): return m
+            case .notABackup(let m), .wrongApp(let m), .newer(let m), .other(let m), .tooLarge(let m): return m
             case .passphraseNeeded: return "The backup's passwords are protected. Enter its passphrase."
             case .wrongPassphrase: return "That passphrase doesn't open this backup."
             }
@@ -471,46 +473,126 @@ enum SuiteBundle {
         else { try FileManager.default.moveItem(at: tmp, to: dest) }
     }
 
+    /// An opened backup: the manifest, read from the archive, and the files it names, unpacked into a private scratch
+    /// folder under names this launcher chose (`m001.jbtt-settings`…), so nothing in the archive picks a path on this
+    /// computer. `url(_:)` maps a manifest name to its unpacked copy; a file the manifest names that the archive doesn't
+    /// hold maps to a path that never exists.
     struct Opened {
         let folder: URL
         let manifest: SuiteBundleManifest
-        func url(_ file: String) -> URL { folder.appendingPathComponent(file) }
+        var staged: [String: String] = [:]
+        func url(_ file: String) -> URL {
+            if let name = staged[file] { return folder.appendingPathComponent(name) }
+            return folder.appendingPathComponent("absent", isDirectory: true).appendingPathComponent(file)
+        }
     }
 
-    /// Unpacks a backup into a fresh temporary folder, refusing any entry that isn't a plain top-level file.
-    static func open(_ url: URL) throws -> Opened {
-        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        guard size > 0, size <= 512 << 20 else { throw SuiteBackup.Failure.notABackup("That file isn't a JB Theatre Tools backup.") }
-        let list = Process()
-        list.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        list.arguments = ["-Z1", url.path]
-        let out = Pipe()
-        list.standardOutput = out
-        list.standardError = FileHandle.nullDevice
-        try list.run()
-        let names = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            .split(whereSeparator: \.isNewline).map(String.init)
-        list.waitUntilExit()
-        guard list.terminationStatus == 0, names.contains(SuiteBackup.manifestFile) else {
-            throw SuiteBackup.Failure.notABackup("That file isn't a JB Theatre Tools backup.")
+    /// Two names that would be the same file on a Mac or Windows disk (case and Unicode form folded).
+    static func key(_ name: String) -> String { name.precomposedStringWithCanonicalMapping.uppercased() }
+
+    /// Opens a backup without changing anything installed. The archive's size, entry count and file list are checked
+    /// against `limits`; the manifest is read first with a small bounded read and checked; only the files it names are
+    /// unpacked — every one admitted by its declared size before the first is written, then counted again as it's
+    /// read — into a new folder under `scratchRoot` (the temporary folder by default). Any failure or cancellation
+    /// removes that folder (and only that folder). `progress` gets (files unpacked, files to unpack).
+    static func open(_ url: URL, limits: BundleLimits = .standard, scratchRoot: URL? = nil,
+                     progress: ((Int, Int) -> Void)? = nil, isCancelled: () -> Bool = { false }) throws -> Opened {
+        let source: FileArchiveSource
+        do { source = try FileArchiveSource(url) } catch {
+            throw SuiteBackup.Failure.notABackup("This backup can't be read (\(error.localizedDescription)).")
         }
-        for n in names where n != SuiteBackup.manifestFile && !n.hasPrefix("__MACOSX/") && !SuiteBundleManifest.safeName(n) {
-            throw SuiteBackup.Failure.notABackup("This backup holds an unexpected file (\(n)), so it wasn't opened.")
+        return try open(source, limits: limits, scratchRoot: scratchRoot, progress: progress, isCancelled: isCancelled)
+    }
+
+    static func open(_ source: BundleArchiveSource, limits: BundleLimits = .standard, scratchRoot: URL? = nil,
+                     progress: ((Int, Int) -> Void)? = nil, isCancelled: () -> Bool = { false }) throws -> Opened {
+        let fm = FileManager.default
+        var folder: URL?
+        do {
+            if isCancelled() { throw CancellationError() }
+            guard source.length > 0 else { throw SuiteBackup.Failure.notABackup("That file isn't a JB Theatre Tools backup.") }
+            guard source.length <= limits.packedBytes else { throw BundleBudget.tooLarge("over \(ByteSize.format(limits.packedBytes))") }
+            let zip = try BundleZip(source, limits: limits)
+
+            // Every name is checked, and no two may land on the same file on a case-insensitive disk.
+            var byKey: [String: BundleZip.Entry] = [:]
+            var manifestEntry: BundleZip.Entry?
+            for e in zip.entries {
+                let name = e.name
+                if name.hasPrefix("__MACOSX/") || name.hasSuffix("/") { continue }   // Finder's extras, folders
+                guard name == SuiteBackup.manifestFile || SuiteBundleManifest.safeName(name) else {
+                    throw SuiteBackup.Failure.notABackup("This backup holds an unexpected file (\(name)), so it wasn't opened.")
+                }
+                guard byKey[key(name)] == nil else {
+                    throw SuiteBackup.Failure.notABackup("This backup holds two files named \(name), so it wasn't opened.")
+                }
+                byKey[key(name)] = e
+                if name == SuiteBackup.manifestFile { manifestEntry = e }
+            }
+            guard let me = manifestEntry else { throw SuiteBackup.Failure.notABackup("That file isn't a JB Theatre Tools backup.") }
+
+            // The manifest first: a small bounded read, then its schema and the files it names.
+            let budget = BundleBudget(limits)
+            try budget.admit(me.size, fileLimit: limits.manifestBytes)
+            var manifestData = Data()
+            let mr = try zip.reader(for: me)
+            try budget.copy(declared: me.size, fileLimit: limits.manifestBytes, read: { try mr.read($0) },
+                            write: { manifestData.append($0) }, isCancelled: isCancelled)
+            let manifest = try SuiteBundleManifest.parse(manifestData)
+            var named = Set<String>()
+            var members: [(file: String, entry: BundleZip.Entry)] = []
+            for file in manifest.apps.map(\.file) + [manifest.launcherFile].compactMap({ $0 }) {
+                guard named.insert(key(file)).inserted else {
+                    throw SuiteBackup.Failure.notABackup("This backup's list names \(file) twice, so it wasn't opened.")
+                }
+                guard let e = byKey[key(file)] else { continue }   // missing: the review shows it can't be read
+                guard e.name == file else {
+                    throw SuiteBackup.Failure.notABackup("This backup's list names \(file) but holds \(e.name), so it wasn't opened.")
+                }
+                members.append((file, e))
+            }
+
+            // Admit every named file by its declared size before anything is written.
+            for m in members { try budget.admit(m.entry.size, fileLimit: limits.memberBytes) }
+
+            let dir = (scratchRoot ?? fm.temporaryDirectory)
+                .appendingPathComponent("jbtt-restore-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            folder = dir
+            var staged: [String: String] = [:]
+            for (i, m) in members.enumerated() {
+                if isCancelled() { throw CancellationError() }
+                progress?(i, members.count)
+                let name = String(format: "m%03d.%@", i + 1, SuiteBackup.settingsExt)
+                let path = dir.appendingPathComponent(name)
+                guard fm.createFile(atPath: path.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                    throw SuiteBackup.Failure.other("The backup couldn't be unpacked into a temporary folder. Nothing was changed.")
+                }
+                let out = try FileHandle(forWritingTo: path)
+                defer { try? out.close() }
+                let r = try zip.reader(for: m.entry)
+                try budget.copy(declared: m.entry.size, fileLimit: limits.memberBytes, read: { try r.read($0) },
+                                write: { try out.write(contentsOf: $0) }, isCancelled: isCancelled)
+                staged[m.file] = name
+            }
+            if isCancelled() { throw CancellationError() }
+            progress?(members.count, members.count)
+            return Opened(folder: dir, manifest: manifest, staged: staged)
+        } catch {
+            if let folder { try? fm.removeItem(at: folder) }
+            if error is SuiteBackup.Failure || error is CancellationError { throw error }
+            throw SuiteBackup.Failure.other("The backup couldn't be unpacked (\(error.localizedDescription)). Nothing was changed.")
         }
-        let folder = FileManager.default.temporaryDirectory
-            .appendingPathComponent("jbtt-restore-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let x = Process()
-        x.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        x.arguments = ["-x", "-k", url.path, folder.path]
-        try x.run()
-        x.waitUntilExit()
-        guard x.terminationStatus == 0 else {
-            try? FileManager.default.removeItem(at: folder)
-            throw SuiteBackup.Failure.notABackup("This backup can't be unpacked (it may be damaged).")
+    }
+
+    /// What each app's file in an opened backup says about itself, read off the main thread with the backup.
+    static func appFileInfos(_ opened: Opened, isCancelled: () -> Bool = { false }) throws -> [String: AppFileInfo] {
+        var infos: [String: AppFileInfo] = [:]
+        for a in opened.manifest.apps {
+            if isCancelled() { throw CancellationError() }
+            infos[a.file] = appFileInfo(opened.url(a.file))
         }
-        let manifest = try SuiteBundleManifest.parse(Data(contentsOf: folder.appendingPathComponent(SuiteBackup.manifestFile)))
-        return Opened(folder: folder, manifest: manifest)
+        return infos
     }
 
     /// What a per-app file says about itself (for the Restore list), without the passphrase.
@@ -748,8 +830,11 @@ extension SuiteBackup {
     /// Returns a line per app; throws only when nothing at all could be saved or the file can't be written.
     static func backUpAll(_ chosen: [(target: BackupTarget, slot: BackupSlot)], includeLauncher: Bool,
                           prefs: LauncherPrefs, secrets: LauncherSecrets, launcherVersion: String,
-                          includeSecrets: Bool, passphrase: String?, dest: URL,
+                          includeSecrets: Bool, passphrase: String?, dest: URL, limits: BundleLimits = .standard,
                           progress: @escaping (_ id: String, _ message: String) -> Void = { _, _ in }) async throws -> [SuiteBackupLine] {
+        // The same limits a restore applies; the manifest's room is kept first.
+        let budget = BundleBudget(limits)
+        _ = budget.fits(limits.manifestBytes, fileLimit: limits.manifestBytes)
         let fm = FileManager.default
         let staging = fm.temporaryDirectory.appendingPathComponent("jbtt-backup-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
@@ -771,6 +856,11 @@ extension SuiteBackup {
                 lines.append(SuiteBackupLine(id: target.id, name: target.name, state: .failed,
                                              detail: ["It didn't protect its passwords with the passphrase, so it was left out. Update it, or back up without passwords."]))
             case .ok(let n, let prot, let empty):
+                if let refusal = sizeRefusal(staging.appendingPathComponent(file), budget: budget, limits: limits) {
+                    try? fm.removeItem(at: staging.appendingPathComponent(file))
+                    lines.append(SuiteBackupLine(id: target.id, name: target.name, state: .failed, detail: [refusal]))
+                    continue
+                }
                 entries.append(SuiteBundleApp(id: target.id, name: target.name, version: slot.version, file: file, edition: slot.edition))
                 let note = n == 0 ? [] : [prot ? "\(n) saved password\(n == 1 ? "" : "s"), locked with the passphrase"
                                                : "\(n) saved password\(n == 1 ? "" : "s"), not protected"]
@@ -790,7 +880,9 @@ extension SuiteBackup {
             do {
                 let doc = try LauncherSettings.document(prefs: prefs, secrets: secrets, version: launcherVersion,
                                                         includeSecrets: includeSecrets, passphrase: pass)
-                try atomicWrite(try jsonData(doc), to: staging.appendingPathComponent(launcherFile))
+                let data = try jsonData(doc)
+                if let refusal = budget.fits(Int64(data.count), fileLimit: limits.memberBytes) { throw Failure.other(refusal) }
+                try atomicWrite(data, to: staging.appendingPathComponent(launcherFile))
                 launcherFileName = launcherFile
                 let n = ((doc["secrets"] as? [String: Any])?["count"] as? NSNumber)?.intValue ?? 0
                 lines.append(SuiteBackupLine(id: launcherId, name: launcherName, state: .ok,
@@ -805,10 +897,22 @@ extension SuiteBackup {
         }
         let manifest = SuiteBundleManifest(created: isoNow(), source: source(), launcherVersion: launcherVersion,
                                            apps: entries, launcherFile: launcherFileName)
-        try atomicWrite(try jsonData(manifest.json), to: staging.appendingPathComponent(manifestFile))
+        let manifestData = try jsonData(manifest.json)
+        guard manifestData.count <= limits.manifestBytes else {
+            throw Failure.other("The backup's list of apps is too long to save, so no file was saved.")
+        }
+        try atomicWrite(manifestData, to: staging.appendingPathComponent(manifestFile))
         progress("", "Saving the backup\u{2026}")
         try SuiteBundle.write(staging: staging, to: dest)
         return lines
+    }
+
+    /// Why an app's exported settings file can't go into the backup (missing, or over a limit); nil = it fits.
+    private static func sizeRefusal(_ url: URL, budget: BundleBudget, limits: BundleLimits) -> String? {
+        guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber else {
+            return "It didn't save a settings file, so it was left out."
+        }
+        return budget.fits(size.int64Value, fileLimit: limits.memberBytes)
     }
 
     /// Restores one app from its file in an opened bundle, trying each installed edition until one answers.

@@ -7,7 +7,8 @@ import Foundation
 /// - `connectors.json` — for every installed app whose build is a Claude connector, a command that keeps working across
 ///   updates. Stagehand starts only these (an app without a connector would open its window instead).
 ///
-/// Both live next to `installed.json` (~/Library/Application Support/JBTheatreTools/) and are written atomically.
+/// Both live next to `installed.json` (~/Library/Application Support/JBTheatreTools/) and are written atomically; claude.json
+/// only under claude.json.lock (`SettingsFileLock`, docs/settings-file-lock.md), as every other writer of it does.
 enum ClaudeSettingsFile {
     static var url: URL { InstallManager.shared.supportDir.appendingPathComponent("claude.json") }
 
@@ -21,23 +22,27 @@ enum ClaudeSettingsFile {
     /// Sets the suite-wide show lock, keeping everything else in the file. An unreadable file is replaced by a fresh,
     /// disconnected one rather than refusing the switch: the operator is never blocked. True when the file now says
     /// `on`; false when it couldn't be saved (the caller keeps its own lock and says so: see `SharedShowLock`).
+    /// The read and the write happen under `SettingsFileLock`, waiting at most `lockWait` for another writer.
     @discardableResult
-    static func setSuiteShowLock(_ on: Bool, at url: URL = url) -> Bool {
-        var d: [String: Any] = ["schema": 1, "enabled": false, "showLock": false, "apps": [String: Any]()]
-        if let data = try? Data(contentsOf: url), let old = SuiteBackup.jsonObject(data),
-           (old["schema"] as? NSNumber)?.intValue == 1 {
-            d = old
-        }
-        guard d["showLock"] as? Bool != on || !FileManager.default.fileExists(atPath: url.path) else { return true }
-        d["showLock"] = on
-        do {
-            try writePrivate(try SuiteBackup.jsonData(d), to: url)
-            AppLog.shared.debug("claude", "claude.json: suite show lock set to \(on ? "on" : "off") (shared with Stagehand and the apps)")
-            return true
-        }
-        catch {
-            AppLog.shared.error("claude", "claude.json could not be saved at \(url.path), so the show lock change is not shared", error)
-            return false
+    static func setSuiteShowLock(_ on: Bool, at url: URL = url, lockWait: TimeInterval = SettingsFileLock.defaultWait,
+                                 warn: (String) -> Void = { AppLog.shared.warn("claude", $0) }) -> Bool {
+        SettingsFileLock.withLock(url, wait: lockWait, warn: warn) { () -> Bool in
+            var d: [String: Any] = ["schema": 1, "enabled": false, "showLock": false, "apps": [String: Any]()]
+            if let data = try? Data(contentsOf: url), let old = SuiteBackup.jsonObject(data),
+               (old["schema"] as? NSNumber)?.intValue == 1 {
+                d = old
+            }
+            guard d["showLock"] as? Bool != on || !FileManager.default.fileExists(atPath: url.path) else { return true }
+            d["showLock"] = on
+            do {
+                try writePrivate(try SuiteBackup.jsonData(d), to: url)
+                AppLog.shared.debug("claude", "claude.json: suite show lock set to \(on ? "on" : "off") (shared with Stagehand and the apps)")
+                return true
+            }
+            catch {
+                AppLog.shared.error("claude", "claude.json could not be saved at \(url.path), so the show lock change is not shared", error)
+                return false
+            }
         }
     }
 
@@ -48,20 +53,29 @@ enum ClaudeSettingsFile {
         return Set(apps.compactMap { ($0.value as? [String: Any])?["showLock"] as? Bool == true ? $0.key : nil })
     }
 
-    /// One app's own Show lock (the launcher's app details), keeping everything else in the file.
-    static func setAppShowLock(_ appId: String, _ on: Bool, at url: URL = url) {
-        var d: [String: Any] = ["schema": 1, "enabled": false, "showLock": false, "apps": [String: Any]()]
-        if let data = try? Data(contentsOf: url), let old = SuiteBackup.jsonObject(data),
-           (old["schema"] as? NSNumber)?.intValue == 1 {
-            d = old
+    /// One app's own Show lock (the launcher's app details), keeping everything else in the file, under
+    /// `SettingsFileLock`. True when saved.
+    @discardableResult
+    static func setAppShowLock(_ appId: String, _ on: Bool, at url: URL = url,
+                               lockWait: TimeInterval = SettingsFileLock.defaultWait,
+                               warn: (String) -> Void = { AppLog.shared.warn("claude", $0) }) -> Bool {
+        SettingsFileLock.withLock(url, wait: lockWait, warn: warn) { () -> Bool in
+            var d: [String: Any] = ["schema": 1, "enabled": false, "showLock": false, "apps": [String: Any]()]
+            if let data = try? Data(contentsOf: url), let old = SuiteBackup.jsonObject(data),
+               (old["schema"] as? NSNumber)?.intValue == 1 {
+                d = old
+            }
+            var apps = d["apps"] as? [String: Any] ?? [:]
+            var app = apps[appId] as? [String: Any] ?? [:]
+            app["showLock"] = on
+            apps[appId] = app
+            d["apps"] = apps
+            do { try writePrivate(try SuiteBackup.jsonData(d), to: url); return true }
+            catch {
+                AppLog.shared.log("claude.json: couldn't save \(appId)'s show lock (\(error.localizedDescription))")
+                return false
+            }
         }
-        var apps = d["apps"] as? [String: Any] ?? [:]
-        var app = apps[appId] as? [String: Any] ?? [:]
-        app["showLock"] = on
-        apps[appId] = app
-        d["apps"] = apps
-        do { try writePrivate(try SuiteBackup.jsonData(d), to: url) }
-        catch { AppLog.shared.log("claude.json: couldn't save \(appId)'s show lock (\(error.localizedDescription))") }
     }
 
     /// Atomic, readable by this user only.
@@ -95,13 +109,16 @@ final class SharedShowLock {
     private let write: (Bool) throws -> Bool
     /// Reads it; nil = no file, or unreadable.
     private let read: () -> Bool?
+    /// A quick try, for when the window comes forward (on the main thread, every activation); nil = `write`.
+    private let writeOnce: ((Bool) throws -> Bool)?
 
     /// The value the launcher holds that the apps don't see yet (a failed write), or nil when in step.
     private(set) var pending: Bool?
 
-    init(write: @escaping (Bool) throws -> Bool, read: @escaping () -> Bool?) {
+    init(write: @escaping (Bool) throws -> Bool, read: @escaping () -> Bool?, writeOnce: ((Bool) throws -> Bool)? = nil) {
         self.write = write
         self.read = read
+        self.writeOnce = writeOnce
     }
 
     /// The one-line warning for the window, or nil when the apps see what the launcher does.
@@ -142,7 +159,7 @@ final class SharedShowLock {
     /// written, nothing is taken. A lock-off still waiting is not retried by itself (it would undo a lock someone has
     /// since turned on elsewhere): it clears when the file reads off, and until then nothing is taken.
     func activated(local: Bool) -> Bool? {
-        if pending == true && !retry() { return nil }
+        if pending == true && !retryOnce() { return nil }
         let shared = read()
         if pending == false {
             if shared == false { pending = nil }
@@ -150,6 +167,14 @@ final class SharedShowLock {
         }
         if let s = shared, s != local { return s }
         return nil
+    }
+
+    /// One quick try of the waiting write (`writeOnce`), for the window coming forward. True when nothing is waiting.
+    private func retryOnce() -> Bool {
+        guard let p = pending else { return true }
+        let ok = (try? (writeOnce ?? write)(p)) ?? false
+        pending = ok ? nil : p
+        return ok
     }
 
     /// The launcher's lock was set from claude.json itself: there is nothing left to write.

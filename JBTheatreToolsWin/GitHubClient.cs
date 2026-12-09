@@ -24,7 +24,10 @@ public sealed class ReleaseInfo
     [JsonIgnore] public DateTimeOffset? Published => RelativeAge.ParseIso(PublishedAt);
 }
 
-public enum GitHubErrorKind { NoRelease, NotAccessible, Unauthorized, Http, AssetNotFound, Bad }
+/// <summary><see cref="GitHubErrorKind.Busy"/>: the download server (or GitHub) is protecting its rate limit (see
+/// <see cref="ServerBusy"/>); the message is the friendly line. A row's error, never the passphrase notice, and never
+/// retried at once.</summary>
+public enum GitHubErrorKind { NoRelease, NotAccessible, Unauthorized, Http, AssetNotFound, Bad, Busy }
 
 /// <summary>Builds clients for the active auth mode ("token" = GitHub PAT, "server" = the download server, with the
 /// suite passphrase when one is saved). Without a passphrase the download server serves full releases only; the
@@ -186,6 +189,17 @@ public sealed class GitHubClient : IDisposable
 
     private HttpRequestMessage NewRequest(string url, string accept) => DownloadAccess.NewRequest(url, accept, _authValue);
 
+    /// <summary>Throws <see cref="GitHubErrorKind.Busy"/> when <paramref name="resp"/> is the download server's (or
+    /// GitHub's) busy answer — see <see cref="ServerBusy"/>.</summary>
+    private async Task ThrowIfBusyAsync(HttpResponseMessage resp, CancellationToken ct = default)
+    {
+        var busy = await ServerBusy.FromResponseAsync(resp, _apiBase, _authValue?.StartsWith("Bearer ", StringComparison.Ordinal) == true, ct)
+            .ConfigureAwait(false);
+        if (busy == null) return;
+        Log.Warn("github", $"{LogFile.HostPath(resp.RequestMessage?.RequestUri?.ToString())} answered HTTP {(int)resp.StatusCode} [{_mode}]: busy ({busy})");
+        throw new GitHubException(GitHubErrorKind.Busy, busy);
+    }
+
     /// <summary>The relay's editable "New in" lines (see <see cref="WhatsNewNotes"/>). Server mode only —
     /// returns null in direct GitHub mode, when the relay has no document (404), or on any error; callers keep
     /// the bundled lines. Returns the validated raw text so the caller can cache the document as served.</summary>
@@ -223,7 +237,10 @@ public sealed class GitHubClient : IDisposable
         if (resp.StatusCode == HttpStatusCode.Unauthorized && PassphraseNeeded)
             throw new GitHubException(GitHubErrorKind.Unauthorized, DownloadAccess.PassphraseNeeded);
         if (!resp.IsSuccessStatusCode)
+        {
+            await ThrowIfBusyAsync(resp).ConfigureAwait(false);
             throw new GitHubException(GitHubErrorKind.Http, $"GitHub returned HTTP {(int)resp.StatusCode}.");
+        }
         var json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
         return JsonSerializer.Deserialize<ReleaseInfo>(json)
             ?? throw new GitHubException(GitHubErrorKind.Bad, "Unexpected response from GitHub.");
@@ -262,7 +279,10 @@ public sealed class GitHubClient : IDisposable
             throw new GitHubException(GitHubErrorKind.NotAccessible, "This token can’t access that repository.");
         }
         if (!resp.IsSuccessStatusCode)
+        {
+            await ThrowIfBusyAsync(resp).ConfigureAwait(false);
             throw new GitHubException(GitHubErrorKind.Http, $"GitHub returned HTTP {(int)resp.StatusCode}.");
+        }
         var json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
         try
         {
@@ -349,6 +369,7 @@ public sealed class GitHubClient : IDisposable
             Log.Warn("download", $"{LogFile.HostPath(url)} answered HTTP {(int)resp.StatusCode} instead of the file");
             if (resp.StatusCode == HttpStatusCode.Unauthorized && PassphraseNeeded)
                 throw new GitHubException(GitHubErrorKind.Unauthorized, DownloadAccess.PassphraseNeeded);
+            await ThrowIfBusyAsync(resp, cancellationToken).ConfigureAwait(false);
             throw new GitHubException(GitHubErrorKind.Http, $"Download failed: HTTP {(int)resp.StatusCode}.");
         }
 

@@ -27,6 +27,9 @@ enum FetchOutcome: Sendable {
     case needsPassphrase
     case noRelease
     case error(String)
+    /// The download server (or GitHub) is busy: the friendly line (`ServerBusy`). A row's error, like `error`; a
+    /// scheduled check stops its pass on it.
+    case busy(String)
 
     /// A failed check's outcome. Only a refused credential (`unauthorized`) and the server's "needs the passphrase"
     /// raise the window's one global message; anything else (a 404 hides the row, a 429 or 503 is that row's error)
@@ -37,6 +40,7 @@ enum FetchOutcome: Sendable {
         case GitHubError.unauthorized: return .unauthorized
         case GitHubError.needsPassphrase: return .needsPassphrase
         case GitHubError.noRelease: return .noRelease
+        case GitHubError.busy(let message): return .busy(message)
         default: return .error(error.localizedDescription)
         }
     }
@@ -674,13 +678,32 @@ final class AppState: ObservableObject {
         // what we have). Applied after the release results so the rows re-render once for both.
         async let notesFetch = client.whatsNewNotes()
         await withTaskGroup(of: (String, FetchOutcome).self) { group in
-            for a in apps {
+            // A scheduled check asks a few apps at a time, so a busy answer ends the pass before every app is asked
+            // (the next scheduled check tries again). A check asked for in the window asks them all at once.
+            var pending = apps[...]
+            var skipRest = false
+            for _ in 0..<(quiet ? min(4, apps.count) : apps.count) {
+                guard let a = pending.popFirst() else { break }
                 group.addTask {
                     do { return (a.id, .releases(try await client.releases(owner: a.owner, repo: a.repo))) }
                     catch { return (a.id, FetchOutcome.from(error)) }
                 }
             }
-            for await (id, outcome) in group { applyRefreshOutcome(id: id, outcome: outcome, quiet: quiet) }
+            for await (id, outcome) in group {
+                if skipRest { continue }   // asked before the busy answer came back: the row stays as it was
+                applyRefreshOutcome(id: id, outcome: outcome, quiet: quiet)
+                if quiet, case .busy = outcome {
+                    skipRest = true
+                    group.cancelAll()
+                    AppLog.shared.log("refresh: the download server is busy — the rest of this scheduled check is skipped (\(pending.count) app(s) not asked); the next scheduled check tries again")
+                    continue
+                }
+                guard let a = pending.popFirst() else { continue }
+                group.addTask {
+                    do { return (a.id, .releases(try await client.releases(owner: a.owner, repo: a.repo))) }
+                    catch { return (a.id, FetchOutcome.from(error)) }
+                }
+            }
         }
         if let (notes, data) = await notesFetch {
             applyWhatsNew(notes)
@@ -745,7 +768,7 @@ final class AppState: ObservableObject {
         case .noRelease:
             AppLog.shared.debug("refresh", "\(id): the repository has no published release yet")
             update(id) { $0.latest = nil; $0.releases = []; $0.latestRelease = nil; $0.status = .noRelease }
-        case .error(let msg):
+        case .error(let msg), .busy(let msg):
             if !quiet { update(id) { $0.status = .error(msg) } }
             AppLog.shared.log("refresh \(id) error\(quiet ? " (scheduled check — row left as it was)" : ""): \(msg)")
         }
@@ -1370,6 +1393,7 @@ final class AppState: ObservableObject {
         }
         batchRunning = true
         batchStopRequested = false
+        busyAnswer = nil
         var work = initial
         batchIds = Set(work.map(\.id))
         // The list is fixed when the batch starts, but the person can keep working: each slot is re-checked just
@@ -1419,8 +1443,8 @@ final class AppState: ObservableObject {
             let current = next ?? Task { await self.downloadPhase(slot.id, tag: slot.tag, variantOverride: slot.variant, unattended: unattended) }
             let d = await current.value                       // download N done (or failed + recorded)
             next = nil
-            if i + 1 >= work.count { _ = topUp() }   // the list ran out: anything new becomes N+1
-            if i + 1 < work.count, !batchStopRequested, skipReason(i + 1) == nil {
+            if busyAnswer == nil, i + 1 >= work.count { _ = topUp() }   // the list ran out: anything new becomes N+1
+            if busyAnswer == nil, i + 1 < work.count, !batchStopRequested, skipReason(i + 1) == nil {
                 let n = work[i + 1]                           // start download N+1 now…
                 next = Task { await self.downloadPhase(n.id, tag: n.tag, variantOverride: n.variant, unattended: unattended) }
             }
@@ -1429,7 +1453,7 @@ final class AppState: ObservableObject {
                     discard(d)
                     AppLog.shared.log("\(label): \(slot.id) \(reason) — skipped")
                 } else { await installPhase(d, id: slot.id) }   // …and verify + extract N meanwhile
-            } else if let app = rows.first(where: { $0.id == slot.id })?.app,
+            } else if busyAnswer == nil, let app = rows.first(where: { $0.id == slot.id })?.app,
                       transientFailures.remove(app.installKey(variantId: slot.variant)) != nil,
                       !batchStopRequested, !showLock, skipReason(i) == nil {
                 // A network hiccup (never a verification failure, a cancel or show lock): one more try after a pause.
@@ -1443,6 +1467,20 @@ final class AppState: ObservableObject {
             if let after = installedVersion(slot), before.map({ !VersionDisplay.equal($0, after) }) ?? true,
                let app = rows.first(where: { $0.id == slot.id })?.app {
                 done.append((name: app.name + app.variantSuffix(slot.variant), version: after))
+            }
+            // The download server is busy: start nothing more (asking again now only adds to its load). The look-ahead
+            // download, if one started, is stopped; every slot left says it wasn't started, as a row error.
+            if let busy = busyAnswer {
+                batchStopRequested = true
+                if let n = next {
+                    if i + 1 < work.count { downloadTasks[work[i + 1].id]?.cancel() }
+                    if let nd = await n.value { discard(nd) }
+                    next = nil
+                }
+                let rest = (i + 1 < work.count ? Array(work[(i + 1)...]) : []).filter { !heldNow($0) }
+                for s in rest { update(s.id) { $0.status = .error(ServerBusy.notStarted) } }
+                AppLog.shared.log("\(label): the download server is busy (\(busy)) — \(rest.count) slot(s) not started: \(rest.map(\.id).joined(separator: ", "))")
+                break
             }
         }
         // A stopped batch may leave the look-ahead download running or finished: wait for it and drop it.
@@ -1807,6 +1845,7 @@ final class AppState: ObservableObject {
             do { releases = try await client.releases(owner: app.owner, repo: app.repo) }
             catch {
                 AppLog.shared.warn("install", "\(id): not started, the release list could not be read: \(error.localizedDescription)")
+                noteBusy(error)
                 update(id) { $0.status = .error(error.localizedDescription) }; endBusy(id); return nil
             }
             let picked = Self.latest(from: releases, for: macAsset(for: app))
@@ -1906,6 +1945,7 @@ final class AppState: ObservableObject {
             AppLog.shared.log("install \(app.id) FAILED: \(error.localizedDescription)")
             HistoryStore.add(app: slotKey, name: slotName, action: "failed", to: rel.tagName, note: error.localizedDescription)
             if Self.isTransient(error) { transientFailures.insert(slotKey) }   // a batch retries it once
+            noteBusy(error)
             endBusy(id)
             return nil
         }
@@ -1913,6 +1953,15 @@ final class AppState: ObservableObject {
 
     /// Install slots whose last download failed on the network (see `isTransient`) — a batch retries those once.
     private var transientFailures = Set<String>()
+
+    /// The download server's last busy answer to an install (its friendly line) — a running batch starts nothing more
+    /// once it is set. Cleared when a batch starts.
+    private var busyAnswer: String?
+
+    /// Remembers a busy answer (see `busyAnswer`); any other error is left alone.
+    private func noteBusy(_ error: Error) {
+        if let e = error as? GitHubError, e.isBusy { busyAnswer = e.localizedDescription }
+    }
 
     /// Network and I/O hiccups worth one more try in a batch. A verification failure, an HTTP refusal or a cancel is not.
     nonisolated static func isTransient(_ error: Error) -> Bool {
@@ -2056,6 +2105,7 @@ final class AppState: ObservableObject {
             // A failed check or install leaves nothing in the cache: a SHA256SUMS or signature refused as too big (or one
             // that couldn't be fetched) would otherwise leave the whole build behind. The next attempt downloads again.
             Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
+            noteBusy(error)
             update(id) { $0.status = .error(error.localizedDescription) }
             AppLog.shared.log("install \(app.id) FAILED: \(error.localizedDescription)")
             HistoryStore.add(app: app.installKey(variantId: variantId), name: app.name + app.variantSuffix(variantId),
@@ -2398,7 +2448,9 @@ final class AppState: ObservableObject {
 
     /// The suite-wide show lock in claude.json, kept in step with the launcher's (see `SharedShowLock`).
     private let sharedLock = SharedShowLock(write: { ClaudeSettingsFile.setSuiteShowLock($0) },
-                                            read: { ClaudeSettingsFile.suiteShowLock() })
+                                            read: { ClaudeSettingsFile.suiteShowLock() },
+                                            // on activation: a short wait for claude.json.lock, never a stall
+                                            writeOnce: { ClaudeSettingsFile.setSuiteShowLock($0, lockWait: SettingsFileLock.quickWait) })
 
     /// "Launcher locked. Couldn't turn on show lock for apps." (or the unlock twin) while claude.json couldn't be written;
     /// nil when the apps see what the launcher does. The lock banner shows it with Retry.

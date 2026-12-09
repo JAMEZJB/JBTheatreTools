@@ -1583,7 +1583,9 @@ public sealed class MainForm : Form
 
     // --- Actions ---
 
-    private enum FetchKind { Releases, NoAccess, Unauthorized, NoRelease, Error }
+    /// <summary>Busy: the download server's busy answer (a row error with its friendly line). Skipped: a scheduled check
+    /// stopped asking after a busy answer, so this row wasn't asked (it stays as it was).</summary>
+    private enum FetchKind { Releases, NoAccess, Unauthorized, NoRelease, Error, Busy, Skipped }
 
     /// <summary>Apps whose check didn't complete in the last run (a network error, or rejected credentials) — they keep
     /// what they were announced at (see AfterCheck), even when a scheduled check left their row as it was.</summary>
@@ -1652,13 +1654,21 @@ public sealed class MainForm : Form
             // The relay's editable "New in" lines ride along with the update check (server mode only; null =
             // keep what we have). Applied after the release results, under one SuspendLayout.
             var notesTask = client.WhatsNewNotesAsync();
+            // A scheduled check asks a few apps at a time, and once the download server says it's busy it asks no more
+            // (the next scheduled check tries again). A check asked for in the window asks them all at once.
+            using var gate = new SemaphoreSlim(quiet ? 4 : Math.Max(1, _rows.Count));
+            bool busySeen = false;
             var results = await Task.WhenAll(_rows.Select(async row =>
             {
+                await gate.WaitAsync();
                 try
                 {
+                    if (quiet && busySeen) return new FetchResult(row, FetchKind.Skipped, null, null);
                     var all = await client.ReleasesAsync(row.App.Owner, row.App.Repo);
                     return new FetchResult(row, FetchKind.Releases, all, null);
                 }
+                catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Busy)
+                    { busySeen = true; return new FetchResult(row, FetchKind.Busy, null, ge.Message); }
                 catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.NotAccessible)
                     { return new FetchResult(row, FetchKind.NoAccess, null, null); }
                 catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Unauthorized)
@@ -1667,7 +1677,11 @@ public sealed class MainForm : Form
                     { return new FetchResult(row, FetchKind.NoRelease, null, null); }
                 catch (Exception ex)
                     { return new FetchResult(row, FetchKind.Error, null, ex.Message); }
+                finally { gate.Release(); }
             }));
+            int skipped = results.Count(r => r.Kind == FetchKind.Skipped);
+            if (skipped > 0)
+                Log.Write($"refresh: the download server is busy — the rest of this scheduled check is skipped ({skipped} app(s) not asked); the next scheduled check tries again");
 
             // Apply outcomes on the UI thread (we're back on it after the await).
             _uncheckedIds.Clear();
@@ -1701,13 +1715,16 @@ public sealed class MainForm : Form
                         accessible = Versions.DevChannel; row.SetReleases(new List<ReleaseInfo>());
                         row.SetState(installed, null, null, RowStatus.NoRelease); break;
                     case FetchKind.Error:
+                    case FetchKind.Busy:
                         // A scheduled (quiet) check that couldn't reach the feed leaves the row as it was: an offline
                         // show machine shouldn't turn every row into an error with a Retry button every few hours. The
-                        // launch check and Refresh still show the error.
+                        // launch check and Refresh still show the error (the download server's busy answer in its own words).
                         // Quiet: visibility stays as it was too (a hidden app mustn't appear because the feed was down).
                         accessible = !quiet || _eligible.Contains(row.App.Id); _uncheckedIds.Add(row.App.Id);
-                        if (!quiet) row.SetState(installed, null, null, RowStatus.Error);
+                        if (!quiet) row.SetError(installed, null, null, res.ErrorMsg, res.Kind == FetchKind.Busy);
                         Log.Write($"refresh {row.App.Id} error{(quiet ? " (scheduled check — row left as it was)" : "")}: {res.ErrorMsg}"); break;
+                    case FetchKind.Skipped:
+                        accessible = _eligible.Contains(row.App.Id); _uncheckedIds.Add(row.App.Id); break;
                     default: accessible = false; break;   // NoAccess: token can't see this repo → hidden
                 }
                 // Eligible iff installed locally OR the token reached the repo. ReindexList turns that (minus
@@ -2440,7 +2457,7 @@ public sealed class MainForm : Form
         _lastFailure[row.App.InstallKey(variantId)] = ex;
         History.Add(row.App.InstallKey(variantId), row.App.Name + row.App.VariantSuffix(variantId), "failed", null, tag, ex.Message);
         row.SetPhase(null);   // never leave a stale "Installing…" over the Error badge
-        row.SetState(row.Installed, row.Latest, row.LatestAssetId, RowStatus.Error);
+        row.SetError(row.Installed, row.Latest, row.LatestAssetId, ex.Message, IsBusyAnswer(ex));
         Log.Write($"install {row.App.Id} FAILED: {ex.Message}");
         if (interactive) HouseMessage.Show(this, ex.Message, "Install failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
     }
@@ -2448,6 +2465,9 @@ public sealed class MainForm : Form
     /// <summary>Errors worth ONE automatic retry in a batch: network/transport and I/O hiccups. Verification
     /// failures (strict-verify BLOCKED, checksum/size mismatch, minisign) are deliberately NOT retried; nor are
     /// auth/access errors or "no asset". Another launcher process holding the install lock past its wait is.</summary>
+    /// <summary>The download server's (or GitHub's) busy answer — see <see cref="ServerBusy"/>.</summary>
+    private static bool IsBusyAnswer(Exception? ex) => ex is GitHubException { Kind: GitHubErrorKind.Busy };
+
     private static bool IsTransient(Exception ex) =>
         ex is not NotEnoughDiskSpaceException
         && (ex is HttpRequestException or IOException or OperationCanceledException
@@ -2530,8 +2550,10 @@ public sealed class MainForm : Form
                 var current = next ?? DownloadSlotAsync(row, tag, vid, interactive: false, unattended, token);
                 var d = await current;                                   // download N done (or failed + recorded)
                 next = null;
-                if (i + 1 >= work.Count) TopUp();   // the list ran out: anything new becomes N+1
-                if (i + 1 < work.Count && !token.IsCancellationRequested && SkipReason(i + 1) == null)   // start download N+1 now…
+                // The download server said it's busy: start nothing more (see below).
+                bool busyNow = d == null && _lastFailure.TryGetValue(key, out var bf) && IsBusyAnswer(bf);
+                if (!busyNow && i + 1 >= work.Count) TopUp();   // the list ran out: anything new becomes N+1
+                if (!busyNow && i + 1 < work.Count && !token.IsCancellationRequested && SkipReason(i + 1) == null)   // start download N+1 now…
                 {
                     var (nrow, nvid, ntag) = work[i + 1];
                     next = DownloadSlotAsync(nrow, ntag, nvid, interactive: false, unattended, token);
@@ -2544,7 +2566,7 @@ public sealed class MainForm : Form
                 }
                 else if (d != null) err = await InstallDownloadedAsync(d, interactive: false);   // …verify + extract N meanwhile
                 else err = _lastFailure.TryGetValue(key, out var fe) ? fe : null;                  // a skip or cancel isn't a failure
-                if (err != null && IsTransient(err) && !token.IsCancellationRequested && !Locked && SkipReason(i) == null)
+                if (err != null && !IsBusyAnswer(err) && IsTransient(err) && !token.IsCancellationRequested && !Locked && SkipReason(i) == null)
                 {
                     Log.Write($"install {row.App.Id}: retrying once after a transient error: {err.Message}");
                     await Task.Delay(2000);
@@ -2557,6 +2579,23 @@ public sealed class MainForm : Form
                 var after = InstallManager.Shared.InstalledVersion(key);
                 if (after != null && (before == null || !VersionCompare.Equal(after, before)))
                     done.Add((row.App.Name + row.App.VariantSuffix(vid), after));
+                // The download server is busy: start nothing more (asking again now only adds to its load). The look-ahead
+                // download, if one started, is stopped; every item left is reported as not started.
+                if (IsBusyAnswer(err))
+                {
+                    if (next != null)
+                    {
+                        _batchCts?.Cancel();   // the look-ahead download is linked to the batch: it stops, nothing installs
+                        var dropped = await next;
+                        if (dropped != null) DiscardDownloaded(dropped);
+                        next = null;
+                    }
+                    var rest = work.Skip(i + 1).Where(w => !HeldNow(w.row, w.tag, InstallManager.Shared.InstalledVersion(w.row.App.InstallKey(w.vid)))).ToList();
+                    foreach (var (rrow, rvid, _) in rest)
+                        failures.Add((rvid == null ? rrow.DisplayName : $"{rrow.DisplayName} ({rrow.App.VariantLabel(rvid)})", ServerBusy.NotStarted));
+                    Log.Write($"{title}: the download server is busy ({err!.Message}) — {rest.Count} item(s) not started: {string.Join(", ", rest.Select(w => w.row.App.InstallKey(w.vid)))}");
+                    break;
+                }
             }
         }
         finally
@@ -3134,22 +3173,43 @@ public sealed class MainForm : Form
             Filter = "JB Theatre Tools backup (*.jbtt-backup)|*.jbtt-backup", CheckFileExists = true,
         };
         if (pick.ShowDialog(owner) != DialogResult.OK) return false;
+        // Opened off the window thread, with progress and Cancel; a refused or cancelled backup leaves nothing behind.
         SuiteBundle.Opened opened;
-        try { opened = SuiteBundle.Open(pick.FileName); }
-        catch (Exception ex)
+        IReadOnlyDictionary<string, SuiteBundle.AppFileInfo>? infos;
+        using (var wait = new OpenBackupDialog(pick.FileName, Theme.IsDark(_settings.Appearance)))
         {
-            HouseMessage.Show(owner, ex.Message, "Restore All Apps", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            return false;
-        }
-        using var dlg = new RestoreAllDialog(opened, _catalog.Apps, BackupTargets(), _settings,
-            async (id, edition) =>
+            wait.ShowDialog(owner);
+            if (wait.Error is { } ex)
             {
-                if (_rows.FirstOrDefault(r => r.App.Id == id) is { } row)
-                    await InstallSlotAsync(row, null, edition, interactive: false);
-            },
-            () => Locked, Theme.IsDark(_settings.Appearance));
-        dlg.ShowDialog(owner);
-        return dlg.LauncherRestored;
+                // The backup file itself (its format, size, or room to unpack it) — not an app's restore answer.
+                HouseMessage.Show(owner, ex.Message, "Backup Not Opened", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
+            }
+            if (wait.Opened == null) return false;   // cancelled
+            opened = wait.Opened;
+            infos = wait.Infos;
+        }
+        RestoreAllDialog dlg;
+        try
+        {
+            dlg = new RestoreAllDialog(opened, infos, _catalog.Apps, BackupTargets(), _settings,
+                async (id, edition) =>
+                {
+                    if (_rows.FirstOrDefault(r => r.App.Id == id) is { } row)
+                        await InstallSlotAsync(row, null, edition, interactive: false);
+                },
+                () => Locked, Theme.IsDark(_settings.Appearance));
+        }
+        catch
+        {
+            try { Directory.Delete(opened.Folder, true); } catch (Exception) { }
+            throw;
+        }
+        using (dlg)
+        {
+            dlg.ShowDialog(owner);
+            return dlg.LauncherRestored;
+        }
     }
 
     /// <summary>Restore all wrote the launcher's own settings: re-read what the rows and the window show.</summary>

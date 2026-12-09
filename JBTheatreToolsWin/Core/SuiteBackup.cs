@@ -60,7 +60,8 @@ public static class SuiteBackup
     public static string BundleFileName(DateTime? when = null) =>
         $"JB Theatre Tools backup {(when ?? DateTime.Now).ToString("yyyy-MM-dd HHmm", CultureInfo.InvariantCulture)}.{BundleExt}";
 
-    public enum FailureKind { NotABackup, WrongApp, Newer, PassphraseNeeded, WrongPassphrase, Other }
+    /// <summary><see cref="TooLarge"/>: the backup is bigger than a restore accepts (see <see cref="BundleLimits"/>).</summary>
+    public enum FailureKind { NotABackup, WrongApp, Newer, PassphraseNeeded, WrongPassphrase, Other, TooLarge }
 
     public sealed class Failure : Exception
     {
@@ -69,6 +70,7 @@ public static class SuiteBackup
         {
             FailureKind.PassphraseNeeded => "The backup's passwords are protected. Enter its passphrase.",
             FailureKind.WrongPassphrase => "That passphrase doesn't open this backup.",
+            FailureKind.TooLarge => "This backup is larger than Restore All accepts, so it wasn't opened.",
             _ => "That file isn't a JB Theatre Tools backup.",
         }) { Kind = kind; }
     }
@@ -120,8 +122,12 @@ public static class SuiteBackup
     /// settings when asked. A line per app; throws only when nothing at all could be saved.</summary>
     public static async Task<List<BackupLine>> BackUpAllAsync(IReadOnlyList<(BackupTarget Target, BackupSlot Slot)> chosen,
         bool includeLauncher, ILauncherPrefs prefs, ILauncherSecrets secrets, string launcherVersion, bool includeSecrets,
-        string? passphrase, string dest, Action<string, string>? progress = null)
+        string? passphrase, string dest, Action<string, string>? progress = null, BundleLimits? limits = null)
     {
+        limits ??= BundleLimits.Standard;
+        // The same limits a restore applies; the manifest's room is kept first.
+        var budget = new BundleBudget(limits);
+        budget.Fits(limits.ManifestBytes, limits.ManifestBytes);
         var staging = Path.Combine(Path.GetTempPath(), "jbtt-backup-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(staging);
         try
@@ -144,6 +150,11 @@ public static class SuiteBackup
                     TryDelete(path);
                     lines.Add(new BackupLine(target.Id, target.Name, LineState.Failed,
                         new() { "It didn't protect its passwords with the passphrase, so it was left out. Update it, or back up without passwords." }));
+                }
+                else if (o.State == ExportState.Ok && SizeRefusal(path, budget, limits) is { } refusal)
+                {
+                    TryDelete(path);
+                    lines.Add(new BackupLine(target.Id, target.Name, LineState.Failed, new() { refusal }));
                 }
                 else if (o.State == ExportState.Ok)
                 {
@@ -168,7 +179,9 @@ public static class SuiteBackup
                 try
                 {
                     var doc = LauncherSettings.Document(prefs, secrets, launcherVersion, includeSecrets, pass);
-                    AtomicWrite(Path.Combine(staging, LauncherFile), Json(doc));
+                    var data = Json(doc);
+                    if (budget.Fits(data.Length, limits.MemberBytes) is { } refusal) throw new Failure(FailureKind.Other, refusal);
+                    AtomicWrite(Path.Combine(staging, LauncherFile), data);
                     launcherFile = LauncherFile;
                     int n = Int(doc["secrets"]?["count"]) ?? 0;
                     lines.Add(new BackupLine(LauncherId, LauncherName, LineState.Ok, n == 0 ? new() :
@@ -182,12 +195,24 @@ public static class SuiteBackup
             if (entries.Count == 0 && launcherFile == null)
                 throw new Failure(FailureKind.Other, "Nothing could be backed up, so no file was saved.");
             var manifest = new BundleManifest(IsoNow(), Source(), launcherVersion, entries, launcherFile);
-            AtomicWrite(Path.Combine(staging, ManifestFile), Json(manifest.ToJson()));
+            var manifestData = Json(manifest.ToJson());
+            if (manifestData.Length > limits.ManifestBytes)
+                throw new Failure(FailureKind.Other, "The backup's list of apps is too long to save, so no file was saved.");
+            AtomicWrite(Path.Combine(staging, ManifestFile), manifestData);
             progress?.Invoke("", "Saving the backup…");
             SuiteBundle.Write(staging, dest);
             return lines;
         }
         finally { try { Directory.Delete(staging, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+    }
+
+    /// <summary>Why an app's exported settings file can't go into the backup (missing, or over a limit); null = it fits.</summary>
+    private static string? SizeRefusal(string path, BundleBudget budget, BundleLimits limits)
+    {
+        long size;
+        try { size = new FileInfo(path).Length; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return "It didn't save a settings file, so it was left out."; }
+        return budget.Fits(size, limits.MemberBytes);
     }
 
     /// <summary>Restores one app from its file in an opened bundle, trying each installed edition until one answers.</summary>
@@ -584,6 +609,122 @@ public sealed record BundleManifest(string Created, JsonObject Source, string La
     }
 }
 
+/// <summary>How much a backup may hold — the same numbers when one is made and when one is opened, so a backup made
+/// here is never refused by its own restore. A suite app's settings file is usually a few kilobytes; the apps
+/// themselves refuse a settings file over <see cref="SuiteBackup.MaxFileBytes"/>.</summary>
+/// <param name="PackedBytes">The .jbtt-backup file itself.</param>
+/// <param name="Entries">Files in the archive (folders and Finder's extras included).</param>
+/// <param name="DirectoryBytes">The archive's file list, read before anything else.</param>
+/// <param name="ManifestBytes">manifest.json, declared and as read.</param>
+/// <param name="MemberBytes">One settings file, declared and as read.</param>
+/// <param name="TotalBytes">Everything unpacked, the manifest included, declared and as read.</param>
+public sealed record BundleLimits(long PackedBytes, int Entries, long DirectoryBytes, long ManifestBytes, long MemberBytes, long TotalBytes)
+{
+    public static readonly BundleLimits Standard = new(
+        PackedBytes: 512L << 20, Entries: 256, DirectoryBytes: 1L << 20, ManifestBytes: 1L << 20,
+        MemberBytes: SuiteBackup.MaxFileBytes, TotalBytes: 256L << 20);
+}
+
+/// <summary>Counts one backup against its <see cref="BundleLimits"/>: each file is admitted by its declared size before
+/// its stream is opened, then copied with at most its declared size plus one byte read, so a file that is shorter or
+/// longer than it says is refused. Every sum is kept as an allowance that only goes down, so nothing can overflow.</summary>
+public sealed class BundleBudget
+{
+    private readonly BundleLimits _limits;
+    private int _files;
+    private long _declaredLeft, _readLeft;
+
+    public BundleBudget(BundleLimits limits)
+    {
+        _limits = limits;
+        _declaredLeft = limits.TotalBytes;
+        _readLeft = limits.TotalBytes;
+    }
+
+    /// <summary>What can still be admitted, by declared size.</summary>
+    public long DeclaredLeft => _declaredLeft;
+    /// <summary>What can still be read.</summary>
+    public long ReadLeft => _readLeft;
+
+    public static SuiteBackup.Failure TooLarge(string what) => new(SuiteBackup.FailureKind.TooLarge,
+        $"This backup is larger than Restore All accepts ({what}), so it wasn't opened. Nothing was changed.");
+
+    /// <summary>Admits one file by its declared size against the file count, <paramref name="fileLimit"/> and the total.</summary>
+    public void Admit(long declared, long fileLimit)
+    {
+        if (declared < 0) throw SuiteBundle.Damaged();
+        if (_files >= _limits.Entries) throw TooLarge($"more than {_limits.Entries} files");
+        if (declared > fileLimit) throw TooLarge($"a file over {ByteSize.Format(fileLimit)}");
+        if (declared > _declaredLeft) throw TooLarge($"over {ByteSize.Format(_limits.TotalBytes)} unpacked");
+        _files++;
+        _declaredLeft -= declared;
+    }
+
+    /// <summary>Making a backup: admits one more file of <paramref name="size"/> bytes, or says why it can't go in (so a
+    /// backup never holds more than its own restore accepts). Null = admitted.</summary>
+    public string? Fits(long size, long fileLimit)
+    {
+        if (_files >= _limits.Entries) return $"The backup can't hold more than {_limits.Entries} files, so it was left out.";
+        if (size > fileLimit) return $"Its settings are larger than a backup can hold ({ByteSize.Format(fileLimit)}), so they were left out.";
+        if (size > _declaredLeft) return $"The backup is full ({ByteSize.Format(_limits.TotalBytes)}), so its settings were left out.";
+        _files++;
+        _declaredLeft -= Math.Max(0, size);
+        return null;
+    }
+
+    /// <summary>Copies one admitted file, reading at most <paramref name="declared"/> + 1 bytes. Refused (and the caller
+    /// discards what was written) when it holds more or less than declared, or when the bytes read would pass
+    /// <paramref name="fileLimit"/> or the total. Counted against the total only once it's complete.</summary>
+    /// <param name="crc">The CRC-32 the archive records for the file, checked once it's complete — the zip library stops
+    /// at the declared size, so a file longer than it says shows up here as a mismatch.</param>
+    public long Copy(Stream source, Stream destination, long declared, long fileLimit, CancellationToken token = default, uint? crc = null)
+    {
+        if (declared < 0) throw SuiteBundle.Damaged();
+        if (declared > fileLimit) throw TooLarge($"a file over {ByteSize.Format(fileLimit)}");
+        if (declared > _readLeft) throw TooLarge($"over {ByteSize.Format(_limits.TotalBytes)} unpacked");
+        long allowance = declared;   // ≤ fileLimit and ≤ what's left of the total
+        var buffer = new byte[allowance < 1 << 16 ? (int)allowance + 1 : 1 << 16];
+        long got = 0;
+        uint check = 0xFFFFFFFF;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            long left = allowance - got;
+            int want = left < buffer.Length ? (int)left + 1 : buffer.Length;   // + 1: the byte that shows it's too long
+            int n = source.Read(buffer, 0, want);
+            if (n == 0) break;
+            if (n > left) throw SuiteBundle.Damaged();   // longer than it says
+            destination.Write(buffer, 0, n);
+            check = Crc32.Update(check, buffer.AsSpan(0, n));
+            got += n;
+        }
+        if (got != declared) throw SuiteBundle.Damaged();           // shorter than it says
+        if (crc is { } expected && (check ^ 0xFFFFFFFF) != expected) throw SuiteBundle.Damaged();
+        _readLeft -= got;
+        return got;
+    }
+}
+
+/// <summary>CRC-32 (the zip polynomial), to check each unpacked file. Start from 0xFFFFFFFF; the result is the
+/// running value XOR 0xFFFFFFFF.</summary>
+public static class Crc32
+{
+    private static readonly uint[] Table = Enumerable.Range(0, 256).Select(i =>
+    {
+        uint c = (uint)i;
+        for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1;
+        return c;
+    }).ToArray();
+
+    public static uint Update(uint state, ReadOnlySpan<byte> data)
+    {
+        foreach (var b in data) state = Table[(state ^ b) & 0xFF] ^ (state >> 8);
+        return state;
+    }
+
+    public static uint Of(ReadOnlySpan<byte> data) => Update(0xFFFFFFFF, data) ^ 0xFFFFFFFF;
+}
+
 public static class SuiteBundle
 {
     /// <summary>Zips the files at the top level of <paramref name="staging"/> into <paramref name="dest"/>.</summary>
@@ -602,45 +743,154 @@ public static class SuiteBundle
         finally { SuiteBackup.TryDelete(tmp); }
     }
 
-    public sealed record Opened(string Folder, BundleManifest Manifest)
+    /// <summary>An opened backup: the manifest, read from the archive, and the files it names, unpacked into a private
+    /// scratch folder under names this launcher chose (<c>m001.jbtt-settings</c>…), so nothing in the archive picks a
+    /// path on this computer. <see cref="PathOf"/> maps a manifest name to its unpacked copy; a file the manifest names
+    /// that the archive doesn't hold maps to a path that never exists.</summary>
+    public sealed record Opened(string Folder, BundleManifest Manifest, IReadOnlyDictionary<string, string> Staged)
     {
-        public string PathOf(string file) => Path.Combine(Folder, file);
+        public string PathOf(string file) =>
+            Staged.TryGetValue(file, out var name) ? Path.Combine(Folder, name) : Path.Combine(Folder, "absent", file);
     }
 
-    /// <summary>Unpacks a backup into a fresh temporary folder, refusing any entry that isn't a plain top-level file.</summary>
-    public static Opened Open(string path)
+    /// <summary>The archive's central directory as its end record states it: the entry count and the directory's size.
+    /// Read before the zip library sees the file, so a directory too big to hold is refused before it's loaded.
+    /// Backups never need zip64, so an archive that uses it (or claims "no count") is refused as not a backup.</summary>
+    public static (int Entries, long Bytes) CentralDirectory(Stream archive)
     {
-        var info = new FileInfo(path);
-        if (!info.Exists || info.Length == 0 || info.Length > 512L << 20) throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup);
-        var folder = Path.Combine(Path.GetTempPath(), "jbtt-restore-" + Guid.NewGuid().ToString("N"));
+        const int EndRecord = 22;
+        long length = archive.Length;
+        if (length < EndRecord) throw NotABackup();
+        int tailLength = (int)Math.Min(length, EndRecord + 0xFFFF);
+        var tail = new byte[tailLength];
+        archive.Position = length - tailLength;
+        archive.ReadExactly(tail);
+        for (int i = tailLength - EndRecord; i >= 0; i--)
+        {
+            if (tail[i] != 0x50 || tail[i + 1] != 0x4b || tail[i + 2] != 0x05 || tail[i + 3] != 0x06) continue;
+            int comment = tail[i + 20] | tail[i + 21] << 8;
+            if (comment > tailLength - EndRecord - i) continue;
+            int entries = tail[i + 10] | tail[i + 11] << 8;
+            long size = BitConverter.ToUInt32(tail, i + 12);
+            long offset = BitConverter.ToUInt32(tail, i + 16);
+            bool zip64 = i >= 20 && tail[i - 20] == 0x50 && tail[i - 19] == 0x4b && tail[i - 18] == 0x06 && tail[i - 17] == 0x07;
+            if (zip64 || entries == 0xFFFF || size == 0xFFFFFFFF || offset == 0xFFFFFFFF) throw NotABackup();
+            long at = length - tailLength + i;
+            if (offset > at || size > at - offset) throw Damaged();
+            return (entries, size);
+        }
+        throw NotABackup();
+    }
+
+    /// <summary>Opens a backup without changing anything installed. The archive is opened once: its size, entry count and
+    /// directory are checked against <paramref name="limits"/>; the manifest is read first with a small bounded read and
+    /// checked; only the files it names are unpacked — every one admitted by its declared size before the first is
+    /// written, then counted again as it's copied — into a new folder under <paramref name="scratchRoot"/> (the
+    /// temporary folder by default). Any failure or cancellation removes that folder (and only that folder) before it
+    /// returns. <paramref name="progress"/> gets (files unpacked, files to unpack) on the calling thread.</summary>
+    public static Opened Open(string path, BundleLimits? limits = null, string? scratchRoot = null,
+                              Action<int, int>? progress = null, CancellationToken token = default)
+    {
+        FileStream stream;
+        try { stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup, $"This backup can't be read ({ex.Message}).");
+        }
+        using (stream) return Open(stream, limits, scratchRoot, progress, token);
+    }
+
+    /// <summary><see cref="Open(string, BundleLimits?, string?, Action{int, int}?, CancellationToken)"/> on an archive
+    /// already open (seekable; left open).</summary>
+    public static Opened Open(Stream archive, BundleLimits? limits = null, string? scratchRoot = null,
+                              Action<int, int>? progress = null, CancellationToken token = default)
+    {
+        limits ??= BundleLimits.Standard;
+        if (!archive.CanSeek || !archive.CanRead) throw new ArgumentException("The archive must be seekable.", nameof(archive));
+        string? folder = null;
         try
         {
-            using var zip = ZipFile.OpenRead(path);
-            if (zip.GetEntry(SuiteBackup.ManifestFile) == null) throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup);
-            Directory.CreateDirectory(folder);
+            token.ThrowIfCancellationRequested();
+            long length = archive.Length;
+            if (length == 0) throw NotABackup();
+            if (length > limits.PackedBytes) throw BundleBudget.TooLarge($"over {ByteSize.Format(limits.PackedBytes)}");
+            var (count, directoryBytes) = CentralDirectory(archive);
+            if (count > limits.Entries) throw BundleBudget.TooLarge($"more than {limits.Entries} files");
+            if (directoryBytes > limits.DirectoryBytes) throw BundleBudget.TooLarge($"a file list over {ByteSize.Format(limits.DirectoryBytes)}");
+            archive.Position = 0;
+            using var zip = new ZipArchive(archive, ZipArchiveMode.Read, leaveOpen: true);
+            if (zip.Entries.Count > limits.Entries) throw BundleBudget.TooLarge($"more than {limits.Entries} files");
+
+            // Every name is checked, and no two may land on the same file on a case-insensitive disk.
+            ZipArchiveEntry? manifestEntry = null;
+            var byKey = new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal);
             foreach (var e in zip.Entries)
             {
-                if (e.FullName.StartsWith("__MACOSX/", StringComparison.Ordinal) || e.FullName.EndsWith('/')) continue;
-                if (e.FullName != SuiteBackup.ManifestFile && !BundleManifest.SafeName(e.FullName))
-                    throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup,
-                        $"This backup holds an unexpected file ({e.FullName}), so it wasn't opened.");
-                if (e.Length > SuiteBackup.MaxFileBytes) throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup, "This backup is too large.");
-                e.ExtractToFile(Path.Combine(folder, e.FullName), overwrite: false);
+                var name = e.FullName;
+                if (name.StartsWith("__MACOSX/", StringComparison.Ordinal) || name.EndsWith('/')) continue;   // Finder's extras, folders
+                if (name != SuiteBackup.ManifestFile && !BundleManifest.SafeName(name))
+                    throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup, $"This backup holds an unexpected file ({name}), so it wasn't opened.");
+                if (!byKey.TryAdd(Key(name), e))
+                    throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup, $"This backup holds two files named {name}, so it wasn't opened.");
+                if (name == SuiteBackup.ManifestFile) manifestEntry = e;
             }
-            var manifest = BundleManifest.Parse(File.ReadAllBytes(Path.Combine(folder, SuiteBackup.ManifestFile)));
-            return new Opened(folder, manifest);
+            if (manifestEntry == null) throw NotABackup();
+
+            // The manifest first: a small bounded read, then its schema and the files it names.
+            var budget = new BundleBudget(limits);
+            budget.Admit(manifestEntry.Length, limits.ManifestBytes);
+            var manifestData = new MemoryStream();
+            using (var s = manifestEntry.Open()) budget.Copy(s, manifestData, manifestEntry.Length, limits.ManifestBytes, token, manifestEntry.Crc32);
+            var manifest = BundleManifest.Parse(manifestData.ToArray());
+            var named = new HashSet<string>(StringComparer.Ordinal);
+            var members = new List<(string File, ZipArchiveEntry Entry)>();
+            foreach (var file in manifest.Apps.Select(a => a.File).Append(manifest.LauncherFile).OfType<string>())
+            {
+                if (!named.Add(Key(file)))
+                    throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup, $"This backup's list names {file} twice, so it wasn't opened.");
+                if (!byKey.TryGetValue(Key(file), out var e)) continue;   // missing: the review shows it can't be read
+                if (e.FullName != file)
+                    throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup, $"This backup's list names {file} but holds {e.FullName}, so it wasn't opened.");
+                members.Add((file, e));
+            }
+
+            // Admit every named file by its declared size before anything is written.
+            foreach (var (_, e) in members) budget.Admit(e.Length, limits.MemberBytes);
+
+            folder = Path.Combine(scratchRoot ?? Path.GetTempPath(), "jbtt-restore-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var staged = new Dictionary<string, string>(StringComparer.Ordinal);
+            for (int i = 0; i < members.Count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                progress?.Invoke(i, members.Count);
+                var (file, e) = members[i];
+                var name = $"m{i + 1:D3}.{SuiteBackup.SettingsExt}";
+                using (var src = e.Open())
+                using (var dst = new FileStream(Path.Combine(folder, name), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    budget.Copy(src, dst, e.Length, limits.MemberBytes, token, e.Crc32);
+                staged[file] = name;
+            }
+            token.ThrowIfCancellationRequested();
+            progress?.Invoke(members.Count, members.Count);
+            return new Opened(folder, manifest, staged);
         }
-        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        catch (Exception ex)
         {
-            try { Directory.Delete(folder, true); } catch (Exception) { }
-            throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup, "This backup can't be unpacked (it may be damaged).");
-        }
-        catch
-        {
-            try { Directory.Delete(folder, true); } catch (Exception) { }
+            if (folder != null) { try { Directory.Delete(folder, true); } catch (Exception) { } }
+            if (ex is InvalidDataException or EndOfStreamException) throw Damaged();
+            if (ex is IOException or UnauthorizedAccessException)
+                throw new SuiteBackup.Failure(SuiteBackup.FailureKind.Other, $"The backup couldn't be unpacked ({ex.Message}). Nothing was changed.");
             throw;
         }
     }
+
+    /// <summary>Two names that would be the same file on Windows or macOS (case and Unicode form folded).</summary>
+    public static string Key(string name) => name.Normalize(NormalizationForm.FormC).ToUpperInvariant();
+
+    private static SuiteBackup.Failure NotABackup() => new(SuiteBackup.FailureKind.NotABackup);
+    internal static SuiteBackup.Failure Damaged() =>
+        new(SuiteBackup.FailureKind.NotABackup, "This backup can't be unpacked (it may be damaged). Nothing was changed.");
 
     public sealed record AppFileInfo(string? AppId, bool Protected, bool HasSecrets, bool Readable);
 

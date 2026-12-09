@@ -6,6 +6,7 @@ import com.jamesbreedon.jbtheatretools.net.GitHubException
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -222,13 +223,14 @@ class AnonymousClientTest {
         assertEquals(GitHubException.Kind.HTTP, downloadError(GitHubClient.server(base, "synthetic placeholder words"), 7).kind)
     }
 
-    @Test fun aRateLimitOrA403OnTheListIsAPlainHttpError() {
-        for (owner in listOf("limited", "forbidden")) {
+    @Test fun aRateLimitOnTheListIsBusyAndA403IsAPlainHttpError() {
+        for ((owner, kind) in listOf("limited" to GitHubException.Kind.BUSY, "forbidden" to GitHubException.Kind.HTTP)) {
             try {
                 GitHubClient.anonymous(base).releases(owner, "r")
                 fail("expected an error")
             } catch (e: GitHubException) {
-                assertEquals(owner, GitHubException.Kind.HTTP, e.kind)
+                assertEquals(owner, kind, e.kind)
+                assertNotEquals(owner, DownloadAccess.NEEDS_PASSPHRASE, e.message)
             }
         }
     }
@@ -253,6 +255,9 @@ class AnonymousClientTest {
         assertEquals(GitHubException.Kind.HTTP, kind(401, sent = false, relay = true, server = false))
         assertEquals(GitHubException.Kind.HTTP, kind(403, sent = false, relay = true, server = true))
         assertEquals(GitHubException.Kind.HTTP, kind(403, sent = true, relay = false, server = true))
-        assertEquals(GitHubException.Kind.HTTP, kind(429, sent = false, relay = true, server = true))
+        assertEquals(GitHubException.Kind.BUSY, kind(429, sent = false, relay = true, server = true))
+        assertEquals(GitHubException.Kind.BUSY, kind(503, sent = true, relay = false, server = true))
+        // The storage host after a redirect: its 429 / 503 is that host's, not the download server's.
+        assertEquals(GitHubException.Kind.HTTP, kind(503, sent = false, relay = true, server = false))
     }
 }

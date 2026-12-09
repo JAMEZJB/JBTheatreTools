@@ -86,7 +86,7 @@ class UpdateCheckJob : JobService() {
                 val repo = LauncherRepository(applicationContext)
                 val notifier = Notifier(applicationContext)
                 if (repo.settings.notifyUpdates && !repo.settings.showLock && notifier.canPost() && repo.canCheck()) {
-                    val statuses = repo.refresh()
+                    val statuses = repo.refresh(stopOnBusy = true)   // busy: the rest waits for the next run
                     val launcherUpdate = repo.checkLauncherUpdate()
                     UpdateAnnouncer.announce(repo.settings, notifier, statuses, launcherUpdate)
                 }
@@ -148,7 +148,7 @@ class AutoUpdateJob : JobService() {
             try {
                 val repo = LauncherRepository(applicationContext)
                 if (repo.settings.autoInstallUpdates && !repo.settings.showLock && repo.canCheck()) {
-                    val result = repo.autoUpdate(repo.refresh())
+                    val result = repo.autoUpdate(repo.refresh(stopOnBusy = true))   // busy: the rest waits for the next run
                     AutoUpdatePolicy.notification(result.updated, result.needsUser)?.let { (title, body) ->
                         Notifier(applicationContext).post(title, body)
                     }

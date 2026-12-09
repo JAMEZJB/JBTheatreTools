@@ -107,23 +107,36 @@ public static class DownloadAccess
         => IsPassphraseNeeded(viaServer, sentCredential) ? "needs-passphrase" : "unauthorized";
 
     /// <summary>Command line: which download server and passphrase to use. <c>Server</c> null = go direct to GitHub with the
-    /// token (if any). A null <c>Passphrase</c> with a server = full releases only.</summary>
-    public readonly record struct CliChoice(string? Server, string? Passphrase);
+    /// token (if any). A null <c>Passphrase</c> with a server = full releases only. <c>SavedWithheld</c>: the server isn't
+    /// the configured one, so the saved passphrase was not read for it (worth one log line). <c>Refused</c>: a usage
+    /// error (exit 2) with this message — nothing is sent.</summary>
+    public readonly record struct CliChoice(string? Server, string? Passphrase, bool SavedWithheld = false, string? Refused = null);
 
-    /// <summary>Command-line download access. Either server flag picks the download server (the URL defaulting to the
-    /// built-in one, the passphrase to the saved one); else a token goes direct to GitHub; else download-server mode uses
-    /// the built-in server, with the saved passphrase when there is one and without when there isn't.
-    /// <paramref name="savedPassphrase"/> is only called when needed (it reads the credential store).</summary>
+    /// <summary>Command-line download access (the same rules as the Mac CLI's <c>resolveServer</c>).
+    /// The SAVED passphrase goes only to the configured download server (<paramref name="configuredServer"/>: the settings
+    /// override, else the launcher's own catalog's <c>downloadServer</c>), compared with <see cref="ServerUrl.Same"/>;
+    /// <c>--server &lt;other&gt;</c> without <c>--server-pass</c> gets that server without a passphrase (full releases
+    /// only) and the saved one isn't read. An explicit <c>--server-pass</c> goes to <c>--server</c> (else the built-in
+    /// server) only over https, or plain http to this computer (127.0.0.1, ::1, localhost); anything else is refused, as is
+    /// any other plain-http <c>--server</c>. No flags: a token goes direct to GitHub; else download-server mode uses the
+    /// built-in server, with the saved passphrase when it is the configured server and there is one.
+    /// <paramref name="savedPassphrase"/> is only called when it may be sent (it reads the credential store).</summary>
     public static CliChoice ResolveCli(string? serverFlag, string? passFlag, string? token, string? authMode,
-                                       string? builtInServer, Func<string?> savedPassphrase)
+                                       string? builtInServer, string? configuredServer, Func<string?> savedPassphrase)
     {
+        CliChoice SavedFor(string server) => ServerUrl.Same(server, configuredServer)
+            ? new CliChoice(server, savedPassphrase())
+            : new CliChoice(server, null, SavedWithheld: true);
         if (serverFlag != null || passFlag != null)
         {
             var server = serverFlag ?? builtInServer;
-            return new CliChoice(server, server == null ? passFlag : passFlag ?? savedPassphrase());
+            if (server == null) return new CliChoice(null, null);
+            if (passFlag != null)
+                return ServerUrl.SecureEnough(server) ? new CliChoice(server, passFlag) : new CliChoice(null, null, Refused: ServerUrl.PassRefused);
+            return ServerUrl.SecureEnough(server) ? SavedFor(server) : new CliChoice(null, null, Refused: ServerUrl.ServerRefused);
         }
         if (token == null && IsServer(authMode) && builtInServer != null)
-            return new CliChoice(builtInServer, savedPassphrase());
+            return SavedFor(builtInServer);
         return new CliChoice(null, null);
     }
 }

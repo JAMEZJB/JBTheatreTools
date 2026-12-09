@@ -39,6 +39,9 @@ enum GitHubError: LocalizedError {
     /// The request URL couldn't be formed (e.g. a malformed relay base). Guards against a force-unwrap
     /// crash on a bad `apiBase`.
     case badURL
+    /// The download server (or GitHub) is protecting its rate limit: 429 / 503, or GitHub's 403 "rate limit" to a
+    /// token. Carries the friendly line (see `ServerBusy`). A row's error, never the global passphrase message.
+    case busy(String)
 
     var errorDescription: String? {
         switch self {
@@ -50,7 +53,49 @@ enum GitHubError: LocalizedError {
         case .assetNotFound(let n): return "Release has no asset named “\(n)”."
         case .badResponse: return "Unexpected response from GitHub."
         case .badURL: return "The download-server address is invalid. Check it in Settings."
+        case .busy(let message): return message
         }
+    }
+
+    /// The server's "busy" answer (see `busy`).
+    var isBusy: Bool { if case .busy = self { return true } else { return false } }
+}
+
+/// The download server answers 429 while it protects its rate limit (too many requests a minute from one address, or
+/// GitHub's hourly allowance nearly used), and may answer 503. Both read as "busy", with a friendly line instead of a
+/// bare HTTP code; GitHub's own 403 "rate limit" to a token says the token's allowance is used up. The same words and
+/// rules as the Windows and Android launchers.
+enum ServerBusy {
+    static let tokenLimit = "GitHub's limit for this token is used up for now. Try again later."
+    /// A batch's slots after a busy answer: nothing more is started.
+    static let notStarted = "Not started: the server is busy."
+
+    /// A Retry-After header that gives whole seconds (an HTTP date, zero or anything else: nil).
+    static func seconds(_ retryAfter: String?) -> Int? {
+        guard let t = retryAfter?.trimmingCharacters(in: .whitespaces), !t.isEmpty,
+              t.allSatisfy(\.isASCII), t.allSatisfy(\.isNumber), let n = Int(t), n > 0 else { return nil }
+        return n
+    }
+
+    /// "The download server is busy. Try again in a minute." — or in N seconds when Retry-After says so (whole minutes,
+    /// rounded up, above 90 seconds).
+    static func message(retryAfter: String?) -> String {
+        let when: String
+        if let n = seconds(retryAfter) {
+            if n > 90 { let m = (n + 59) / 60; when = "in \(m) minutes" }
+            else { when = "in \(n) second\(n == 1 ? "" : "s")" }
+        } else { when = "in a minute" }
+        return "The download server is busy. Try again \(when)."
+    }
+
+    /// The friendly line for a busy answer, or nil when `status` isn't one. `direct`: the request went straight to
+    /// api.github.com (token mode); `sentToken`: it carried a token. `body` is only read for a 403.
+    static func classify(status: Int, retryAfter: String?, body: Data?, direct: Bool, sentToken: Bool) -> String? {
+        if status == 429 || status == 503 { return message(retryAfter: retryAfter) }
+        if status == 403, direct, let body, String(decoding: body, as: UTF8.self).lowercased().contains("rate limit") {
+            return sentToken ? tokenLimit : message(retryAfter: retryAfter)
+        }
+        return nil
     }
 }
 
@@ -174,6 +219,17 @@ final class GitHubClient: NSObject, @unchecked Sendable {
         authValue == nil && apiBase != "https://api.github.com" ? .needsPassphrase : .unauthorized
     }
 
+    /// A busy answer (`ServerBusy`) from the download server or api.github.com itself — never from the storage host a
+    /// download is redirected to.
+    private func busyError(_ http: HTTPURLResponse, body: Data?) -> GitHubError? {
+        guard let host = URL(string: apiBase)?.host?.lowercased(), http.url?.host?.lowercased() == host,
+              let message = ServerBusy.classify(status: http.statusCode, retryAfter: http.value(forHTTPHeaderField: "Retry-After"),
+                                                body: body, direct: apiBase == "https://api.github.com",
+                                                sentToken: authValue?.hasPrefix("Bearer ") == true) else { return nil }
+        AppLog.shared.warn("github", "\(AppLog.hostPath(http.url)) answered HTTP \(http.statusCode) [\(mode)]: busy (\(message))")
+        return .busy(message)
+    }
+
     /// One request/response with a verbose log line: where it went, what came back and how long it took, or why it failed.
     private func traced(_ req: URLRequest, what: String) async throws -> (Data, URLResponse) {
         let t0 = Date()
@@ -228,6 +284,7 @@ final class GitHubClient: NSObject, @unchecked Sendable {
         guard let http = resp as? HTTPURLResponse else { throw GitHubError.badResponse }
         if http.statusCode == 401 { throw refusedError }
         if http.statusCode == 404 { throw GitHubError.noRelease }
+        if let busy = busyError(http, body: data) { throw busy }
         guard http.statusCode == 200 else { throw GitHubError.http(http.statusCode) }
         return try JSONDecoder().decode(ReleaseInfo.self, from: data)
     }
@@ -251,6 +308,7 @@ final class GitHubClient: NSObject, @unchecked Sendable {
         guard let http = resp as? HTTPURLResponse else { throw GitHubError.badResponse }
         if http.statusCode == 401 { AppLog.shared.debug("github", "\(owner)/\(repo): 401 (\(mode))"); throw refusedError }
         if http.statusCode == 404 { AppLog.shared.debug("github", "\(owner)/\(repo): 404, this credential can't see the repository, so the app is hidden"); throw GitHubError.notAccessible }
+        if let busy = busyError(http, body: data) { throw busy }
         guard http.statusCode == 200 else { throw GitHubError.http(http.statusCode) }
         do {
             let list = try JSONDecoder().decode([ReleaseInfo].self, from: data)
@@ -388,7 +446,8 @@ extension GitHubClient: URLSessionDownloadDelegate {
         guard let ctx = removeContext(for: task.taskIdentifier) else { return }
         if let http = task.response as? HTTPURLResponse, http.statusCode != 200 {
             AppLog.shared.warn("download", "\(AppLog.hostPath(task.currentRequest?.url)) answered HTTP \(http.statusCode) instead of the file")
-            ctx.continuation.resume(throwing: http.statusCode == 401 ? refusedError : GitHubError.http(http.statusCode)); return
+            ctx.continuation.resume(throwing: http.statusCode == 401 ? refusedError
+                                    : busyError(http, body: nil) ?? GitHubError.http(http.statusCode)); return
         }
         if let tooLarge = ctx.tooLarge { ctx.continuation.resume(throwing: tooLarge); return }
         if let error = error {

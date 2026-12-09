@@ -48,35 +48,66 @@ enum CLI {
     private static func hasAuth(token: String?) -> Bool { token != nil || serverConfigured }
 
     /// Which download server and passphrase the command line uses. `server` nil = straight to GitHub with the token (if
-    /// any); a server with a nil `passphrase` = the download server without one (full releases only).
+    /// any); a server with a nil `passphrase` = the download server without one (full releases only). `savedWithheld`:
+    /// the server isn't the configured one, so the saved passphrase was not read for it (worth one log line).
     struct ServerChoice: Equatable {
         let server: String?
         let passphrase: String?
+        var savedWithheld = false
     }
 
-    /// Command-line download access (the same rules as the Windows CLI). Either server flag picks the download server
-    /// (the URL defaulting to the built-in one, the passphrase to the saved one); else, with no token, download-server
-    /// mode uses the built-in server with the saved passphrase when there is one. A passphrase that is empty after
-    /// normalising (`--server-pass ""`, spaces or punctuation only) counts as none: the server is asked without one.
-    /// `savedPassphrase` is only called when needed (it reads the Keychain).
+    /// What the command line does about download access: use a server (or GitHub), or refuse with a usage error.
+    enum ServerResolution: Equatable {
+        case use(ServerChoice)
+        case refused(String)
+    }
+
+    /// Command-line download access (the same rules as the Windows CLI's `DownloadAccess.ResolveCli`).
+    /// - The SAVED passphrase goes only to the configured download server (`configuredServer`: the settings override,
+    ///   else the app's own catalog's `downloadServer`), compared with `ServerURL.same`. `--server <other>` without
+    ///   `--server-pass` gets the download server without a passphrase (full releases only); the saved one isn't read.
+    /// - An explicit `--server-pass` goes to `--server` (else the built-in server) only over https, or plain http to
+    ///   this computer (127.0.0.1, ::1, localhost); anything else is refused. So is any other plain-http `--server`.
+    /// - No flags: a token goes straight to GitHub; else download-server mode uses the built-in server, with the saved
+    ///   passphrase when it is the configured server.
+    /// A passphrase that is empty after normalising (`--server-pass ""`, spaces or punctuation only) counts as none.
+    /// `savedPassphrase` is only called when it may be sent (it reads the Keychain).
     static func resolveServer(serverFlag: String?, passFlag: String?, token: String?, serverMode: Bool,
-                              builtInServer: String?, savedPassphrase: () -> String?) -> ServerChoice {
+                              builtInServer: String?, configuredServer: String?,
+                              savedPassphrase: () -> String?) -> ServerResolution {
+        func usable(_ pass: String?) -> String? { Passphrase.usable(pass) == nil ? nil : pass }
+        func savedFor(_ server: String) -> ServerChoice {
+            ServerURL.same(server, configuredServer)
+                ? ServerChoice(server: server, passphrase: usable(savedPassphrase()))
+                : ServerChoice(server: server, passphrase: nil, savedWithheld: true)
+        }
         if serverFlag != nil || passFlag != nil {
-            guard let server = serverFlag ?? builtInServer else { return ServerChoice(server: nil, passphrase: nil) }
-            let pass = passFlag ?? savedPassphrase()
-            return ServerChoice(server: server, passphrase: Passphrase.usable(pass) == nil ? nil : pass)
+            guard let server = serverFlag ?? builtInServer else { return .use(ServerChoice(server: nil, passphrase: nil)) }
+            if let passFlag {
+                guard ServerURL.secureEnough(server) else { return .refused(ServerURL.passRefused) }
+                return .use(ServerChoice(server: server, passphrase: usable(passFlag)))
+            }
+            guard ServerURL.secureEnough(server) else { return .refused(ServerURL.serverRefused) }
+            return .use(savedFor(server))
         }
-        if token == nil, serverMode, let builtInServer {
-            let pass = savedPassphrase()
-            return ServerChoice(server: builtInServer, passphrase: Passphrase.usable(pass) == nil ? nil : pass)
-        }
-        return ServerChoice(server: nil, passphrase: nil)
+        if token == nil, serverMode, let builtInServer { return .use(savedFor(builtInServer)) }
+        return .use(ServerChoice(server: nil, passphrase: nil))
     }
 
-    private static func use(_ choice: ServerChoice) {
-        serverBase = choice.server
-        serverPass = choice.passphrase
-        serverAnonymous = choice.server != nil && choice.passphrase == nil
+    /// Applies the command line's download access, or exits 2 when it was refused.
+    private static func use(_ resolution: ServerResolution, cmd: String) {
+        switch resolution {
+        case .refused(let message):
+            AppLog.shared.log("cli: \(cmd) refused: \(message)")
+            exit(fail(ExitCode.usage, message))
+        case .use(let choice):
+            if choice.savedWithheld, let server = choice.server {
+                AppLog.shared.log("cli: \(cmd): \(AppLog.hostPath(URL(string: server))) isn't the configured download server, so the saved passphrase isn't sent to it (full releases only)")
+            }
+            serverBase = choice.server
+            serverPass = choice.passphrase
+            serverAnonymous = choice.server != nil && choice.passphrase == nil
+        }
     }
 
     static func run(args: [String]) {
@@ -151,17 +182,24 @@ enum CLI {
         // defaulting to the built-in relay); then a usable token; then the GUI-configured server mode
         // (built-in URL + saved passphrase) so a machine set up in the app works with no flags at all.
         let builtInServer = AppState.serverOverride ?? catalog.downloadServer
+        // The configured download server — the only one the saved passphrase goes to — is the app's own catalog's (or
+        // the settings override), never one named by a --catalog file.
+        let configuredServer = AppState.serverOverride
+            ?? (catalogPath == nil ? catalog.downloadServer : (try? Catalog.load())?.downloadServer)
         if cmd == "--self-update" {
             // Only what's on the command line (no Keychain): `--server <url>` alone is that download server without a
             // passphrase, as on Windows; no server flag goes straight to GitHub (the launcher's repo is public).
             use(resolveServer(serverFlag: serverBase, passFlag: serverPass, token: token, serverMode: false,
-                              builtInServer: builtInServer, savedPassphrase: { nil }))
+                              builtInServer: builtInServer, configuredServer: configuredServer, savedPassphrase: { nil }),
+                cmd: cmd)
         } else if !needsAuth {
             // Local verb — dispatch with no credentials resolved (and no Keychain access).
         } else {
             use(resolveServer(serverFlag: serverBase, passFlag: serverPass, token: token,
                               serverMode: AppState.authMode == .server, builtInServer: builtInServer,
-                              savedPassphrase: { ServerAuthStore.exists() ? ServerAuthStore.load() : nil }))
+                              configuredServer: configuredServer,
+                              savedPassphrase: { ServerAuthStore.exists() ? ServerAuthStore.load() : nil }),
+                cmd: cmd)
         }
 
         switch cmd {
@@ -332,7 +370,7 @@ enum CLI {
                     let flags = (rel.prerelease ? " [pre-release]" : "") + (hasMac ? "" : " [no macOS asset]")
                     print("  \(pad(rel.tagName, 12))\(flags)")
                 }
-            } catch { fputs("error: \(error.localizedDescription)\n", stderr); exit(1) }
+            } catch { exit(failed(error)) }
         }
     }
 
@@ -408,7 +446,7 @@ enum CLI {
                 print("Installed \(appName) \(rel.tagName) → \(dest.path)")
             } catch InstallError.appRunning {   // opened while it downloaded: install() never replaces a running app
                 exit(fail(ExitCode.appOpen, "\(appName) is open. Close it, then run this again (the command line never closes an open app)."))
-            } catch { fputs("error: \(error.localizedDescription)\n", stderr); exit(1) }
+            } catch { exit(failed(error)) }
         }
     }
 
@@ -433,6 +471,12 @@ enum CLI {
         let line = message.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " ")
         fputs("error: \(line)\n", stderr)
         return code
+    }
+
+    /// A network verb's failure: one "error:" line. The download server's busy answer exits 5 (download failed: retry
+    /// later) with its friendly line; anything else exits 1 as before.
+    private static func failed(_ error: Error) -> Int32 {
+        fail((error as? GitHubError)?.isBusy == true ? ExitCode.download : ExitCode.failed, error.localizedDescription)
     }
 
     private static func exitCode(for error: Error) -> Int32 {
@@ -562,7 +606,7 @@ enum CLI {
                 print("JB Theatre Tools: current v\(current), latest \(info.tagName) → \(newer ? "UPDATE AVAILABLE" : "up to date")")
             } catch GitHubError.noRelease {
                 print("JB Theatre Tools: current v\(current), no launcher release published yet")
-            } catch { fputs("error: \(error.localizedDescription)\n", stderr); exit(1) }
+            } catch { exit(failed(error)) }
         }
     }
 
@@ -598,7 +642,7 @@ enum CLI {
                 }
                 print("Verified \(asset.name) (signed sha256).")
                 print("Saved → \(dest.path)")
-            } catch { fputs("error: \(error.localizedDescription)\n", stderr); exit(1) }
+            } catch { exit(failed(error)) }
         }
     }
 
@@ -632,7 +676,7 @@ enum CLI {
                 // CONTRACT: Stagehand parses this line and "… is up to date." (same wording as Windows); change both together.
                 print("Updated JB Theatre Tools v\(current) -> \(target.tagName) in place: \(bundle.path)")
                 print("The next start runs it. The previous version is kept beside it as \(old.lastPathComponent) (delete it any time).")
-            } catch { fputs("error: \(error.localizedDescription)\n", stderr); exit(1) }
+            } catch { exit(failed(error)) }
         }
     }
 
@@ -665,9 +709,11 @@ enum CLI {
           --help                 This help
 
         Options: --token <pat>       GitHub PAT (else $GITHUB_TOKEN, else Keychain)
-                 --server <url>      Download-server (relay) base URL — use instead of a token
-                 --server-pass <p>   Suite passphrase for --server (else the saved Keychain one; without one,
-                                     the download server gives full releases only)
+                 --server <url>      Download-server (relay) base URL — use instead of a token. https only
+                                     (plain http only to this computer: 127.0.0.1, ::1, localhost)
+                 --server-pass <p>   Suite passphrase for --server (else the saved Keychain one, which goes only
+                                     to the configured download server; without one, the download server gives
+                                     full releases only)
                  --tag <vX.Y.Z>      Install a specific release (with --install)
                  --to-applications   Install into the Applications folder (with --install)
                  --edition <e>       An app's Light or Full edition (light / full; default: its first) — with
@@ -684,8 +730,9 @@ enum CLI {
               list / shell history). Prefer $GITHUB_TOKEN or the saved Keychain values where possible.
 
         Exit codes (--download, --list --json): 0 ok · 1 failed · 2 usage · 3 no access · 4 not found
-                    5 download failed (retry) · 6 verification failed · 9 the app is open (--install and
-                    --uninstall never close it: close it, then retry). Errors are one line on stderr, "error: ".
+                    5 download failed (retry; also when the download server is busy) · 6 verification failed
+                    9 the app is open (--install and --uninstall never close it: close it, then retry).
+                    Errors are one line on stderr, "error: ".
         """)
     }
 

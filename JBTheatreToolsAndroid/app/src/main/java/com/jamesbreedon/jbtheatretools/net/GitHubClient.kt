@@ -6,6 +6,7 @@ import com.jamesbreedon.jbtheatretools.core.DownloadLimits
 import com.jamesbreedon.jbtheatretools.core.DownloadTooLargeException
 import com.jamesbreedon.jbtheatretools.core.Passphrase
 import com.jamesbreedon.jbtheatretools.core.ReleasePaging
+import com.jamesbreedon.jbtheatretools.core.ServerBusy
 import com.jamesbreedon.jbtheatretools.core.WhatsNewNotes
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -43,9 +44,11 @@ class DownloadCancelledException : IOException("Download cancelled")
 class GitHubException(val kind: Kind, message: String) : IOException(message) {
     /**
      * [NEEDS_PASSPHRASE]: a 401 from the download server itself on a request that carried no credential (the passphrase
-     * would be needed). A 403, a rate limit, or anything the storage host says after the redirect is [HTTP].
+     * would be needed). [BUSY]: the download server (or GitHub) is protecting its rate limit — 429 / 503, or GitHub's 403
+     * "rate limit" to a token; the message is the friendly line ([ServerBusy]). Another 403, or anything the storage host
+     * says after the redirect, is [HTTP].
      */
-    enum class Kind { NO_RELEASE, NOT_ACCESSIBLE, UNAUTHORIZED, NEEDS_PASSPHRASE, HTTP, ASSET_NOT_FOUND, BAD_RESPONSE, BAD_URL }
+    enum class Kind { NO_RELEASE, NOT_ACCESSIBLE, UNAUTHORIZED, NEEDS_PASSPHRASE, HTTP, ASSET_NOT_FOUND, BAD_RESPONSE, BAD_URL, BUSY }
 
     companion object {
         fun noRelease() = GitHubException(Kind.NO_RELEASE, "No published release found.")
@@ -59,14 +62,24 @@ class GitHubException(val kind: Kind, message: String) : IOException(message) {
         /**
          * What an HTTP [code] other than 200 / a redirect means. Only a 401 from the download server ITSELF ([fromServer])
          * to a client that sent no credential ([toRelay] true) asks for the passphrase; the same 401 with a credential
-         * (or direct to GitHub) is "not accepted". Everything else — a 403, a 429, and any answer from the storage host
-         * after the redirect — is a plain HTTP error. The same rule as the macOS and Windows launchers.
+         * (or direct to GitHub) is "not accepted". A 429 or 503 from the download server or GitHub itself is [Kind.BUSY]
+         * (in [retryAfter]'s words, when it gives seconds), as is GitHub's 403 whose [body] says "rate limit" (direct to
+         * GitHub). Everything else — another 403, and any answer from the storage host after the redirect — is a plain
+         * HTTP error. The same rules as the macOS and Windows launchers.
          */
-        fun forStatus(code: Int, sentCredential: Boolean, toRelay: Boolean, fromServer: Boolean): GitHubException = when {
-            code == 401 && fromServer && !sentCredential && toRelay -> needsPassphrase()
-            code == 401 && fromServer -> unauthorized()
-            else -> http(code)
+        fun forStatus(
+            code: Int, sentCredential: Boolean, toRelay: Boolean, fromServer: Boolean,
+            retryAfter: String? = null, body: String? = null,
+        ): GitHubException {
+            if (code == 401 && fromServer && !sentCredential && toRelay) return needsPassphrase()
+            if (code == 401 && fromServer) return unauthorized()
+            if (fromServer) {
+                ServerBusy.classify(code, retryAfter, body, direct = !toRelay, sentToken = sentCredential && !toRelay)
+                    ?.let { return busy(it) }
+            }
+            return http(code)
         }
+        fun busy(message: String) = GitHubException(Kind.BUSY, message)
         fun http(code: Int) = GitHubException(Kind.HTTP, "The server returned HTTP $code.")
         fun assetNotFound(name: String) = GitHubException(Kind.ASSET_NOT_FOUND, "Release has no asset named “$name”.")
         fun badResponse() = GitHubException(Kind.BAD_RESPONSE, "Unexpected response from the release feed.")
@@ -142,9 +155,19 @@ class GitHubClient private constructor(
     /** Whether requests carry a credential (the passphrase or a token). */
     val sendsCredential: Boolean get() = authValue != null
 
-    /** An HTTP [code] from the download server itself (or GitHub), as an exception — see [GitHubException.forStatus]. */
-    private fun statusError(code: Int): GitHubException =
-        GitHubException.forStatus(code, sendsCredential, toRelay = isRelay, fromServer = true)
+    /**
+     * An HTTP [code] from the download server itself (or GitHub), as an exception — see [GitHubException.forStatus].
+     * [conn]'s Retry-After is read for a busy answer, and a 403's body (straight to GitHub) for its "rate limit".
+     */
+    private fun statusError(code: Int, conn: HttpURLConnection? = null): GitHubException {
+        val retryAfter = conn?.getHeaderField("Retry-After")
+        val body = if (code == 403 && !isRelay && conn != null) {
+            runCatching { conn.errorStream?.use { String(it.readBytes().take(16_384).toByteArray(), Charsets.UTF_8) } }.getOrNull()
+        } else null
+        val e = GitHubException.forStatus(code, sendsCredential, toRelay = isRelay, fromServer = true, retryAfter = retryAfter, body = body)
+        if (e.kind == GitHubException.Kind.BUSY) AppLog.current?.warn("github", "${conn?.url?.let { AppLog.hostPath(it) } ?: "the server"} answered HTTP $code [$mode]: busy (${e.message})")
+        return e
+    }
 
     /** Words for the log: how this client reaches the release feed. Never a credential. */
     private val mode: String
@@ -200,7 +223,7 @@ class GitHubClient private constructor(
             when (val code = conn.responseCode.also { traced("latest release of $owner/$repo", conn, t0, it) }) {
                 200 -> Unit
                 404 -> throw GitHubException.noRelease()
-                else -> throw statusError(code)
+                else -> throw statusError(code, conn)
             }
             val body = readBody(conn)
             return try {
@@ -240,7 +263,7 @@ class GitHubClient private constructor(
                     AppLog.current?.debug("github", "$owner/$repo: 404, this credential can't see the repository, so the app is hidden")
                     throw GitHubException.notAccessible()
                 }
-                else -> { traced("releases of $owner/$repo page $page", conn, t0, code); throw GitHubException.http(code) }
+                else -> { traced("releases of $owner/$repo page $page", conn, t0, code); throw statusError(code, conn) }
             }
             val body = readBody(conn)
             traced("releases of $owner/$repo page $page", conn, t0, 200, body.size.toLong())
@@ -337,7 +360,7 @@ class GitHubClient private constructor(
                         throw GitHubException.http(code)
                     }
                     code == 404 -> throw GitHubException.assetNotFound("asset $assetId")
-                    else -> throw statusError(code)
+                    else -> throw statusError(code, conn)
                 }
                 val total = conn.contentLengthLong
                 val label = name ?: dest.name

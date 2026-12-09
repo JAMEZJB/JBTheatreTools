@@ -89,7 +89,7 @@ public class DownloadAccessTests
     public void TheCommandLineUsesTheDownloadServerWithoutAPassphraseWhenNoneIsSaved()
     {
         var saved = new Saved(null);
-        var c = DownloadAccess.ResolveCli(null, null, token: null, "server", BuiltIn, saved.Load);
+        var c = DownloadAccess.ResolveCli(null, null, token: null, "server", BuiltIn, BuiltIn, saved.Load);
         Assert.Equal(BuiltIn, c.Server);
         Assert.Null(c.Passphrase);   // full releases only, no Authorization header
     }
@@ -97,7 +97,7 @@ public class DownloadAccessTests
     [Fact]
     public void TheCommandLineUsesTheSavedPassphraseWhenThereIsOne()
     {
-        var c = DownloadAccess.ResolveCli(null, null, token: null, "server", BuiltIn, new Saved("synthetic-placeholder").Load);
+        var c = DownloadAccess.ResolveCli(null, null, token: null, "server", BuiltIn, BuiltIn, new Saved("synthetic-placeholder").Load);
         Assert.Equal(BuiltIn, c.Server);
         Assert.Equal("synthetic-placeholder", c.Passphrase);
     }
@@ -106,11 +106,11 @@ public class DownloadAccessTests
     public void ATokenStillGoesStraightToGitHub()
     {
         var saved = new Saved("synthetic-placeholder");
-        var c = DownloadAccess.ResolveCli(null, null, token: "synthetic-token-placeholder", "server", BuiltIn, saved.Load);
+        var c = DownloadAccess.ResolveCli(null, null, token: "synthetic-token-placeholder", "server", BuiltIn, BuiltIn, saved.Load);
         Assert.Null(c.Server);
         Assert.Equal(0, saved.Reads);   // the credential store isn't read for a token run
         // Token mode with nothing at all: still no access (the command fails for missing credentials as before).
-        Assert.Null(DownloadAccess.ResolveCli(null, null, token: null, "token", BuiltIn, saved.Load).Server);
+        Assert.Null(DownloadAccess.ResolveCli(null, null, token: null, "token", BuiltIn, BuiltIn, saved.Load).Server);
     }
 
     [Fact]
@@ -118,21 +118,113 @@ public class DownloadAccessTests
     {
         var saved = new Saved("synthetic-saved-placeholder");
         // --server-pass alone: the built-in server with that passphrase; the saved one isn't read.
-        var c = DownloadAccess.ResolveCli(null, "synthetic-flag-placeholder", token: "synthetic-token-placeholder", "token", BuiltIn, saved.Load);
+        var c = DownloadAccess.ResolveCli(null, "synthetic-flag-placeholder", token: "synthetic-token-placeholder", "token", BuiltIn, BuiltIn, saved.Load);
         Assert.Equal((BuiltIn, "synthetic-flag-placeholder"), (c.Server, c.Passphrase));
         Assert.Equal(0, saved.Reads);
-        // --server alone: that server, with the saved passphrase.
-        c = DownloadAccess.ResolveCli("https://other.example.test", null, null, "token", BuiltIn, saved.Load);
-        Assert.Equal(("https://other.example.test", "synthetic-saved-placeholder"), (c.Server, c.Passphrase));
+        // --server naming ANOTHER server: that server WITHOUT the saved passphrase, which isn't even read (full releases only).
+        c = DownloadAccess.ResolveCli("https://other.example.test", null, null, "token", BuiltIn, BuiltIn, saved.Load);
+        Assert.Equal(("https://other.example.test", (string?)null, true), (c.Server, c.Passphrase, c.SavedWithheld));
+        Assert.Equal(0, saved.Reads);
+        // --server naming the configured server: the saved passphrase goes with it.
+        c = DownloadAccess.ResolveCli(BuiltIn + "/", null, null, "token", BuiltIn, BuiltIn, saved.Load);
+        Assert.Equal((BuiltIn + "/", "synthetic-saved-placeholder", false), (c.Server, c.Passphrase, c.SavedWithheld));
         // --server alone with nothing saved: that server without a passphrase.
-        c = DownloadAccess.ResolveCli("https://other.example.test", null, null, "server", BuiltIn, new Saved(null).Load);
+        c = DownloadAccess.ResolveCli("https://other.example.test", null, null, "server", BuiltIn, BuiltIn, new Saved(null).Load);
         Assert.Equal(("https://other.example.test", (string?)null), (c.Server, c.Passphrase));
     }
 
     [Fact]
     public void NoDownloadServerInTheBuildMeansNoServer()
     {
-        Assert.Null(DownloadAccess.ResolveCli(null, null, null, "server", builtInServer: null, new Saved(null).Load).Server);
-        Assert.Null(DownloadAccess.ResolveCli(null, "synthetic-flag-placeholder", null, "server", builtInServer: null, new Saved(null).Load).Server);
+        Assert.Null(DownloadAccess.ResolveCli(null, null, null, "server", builtInServer: null, configuredServer: null, new Saved(null).Load).Server);
+        Assert.Null(DownloadAccess.ResolveCli(null, "synthetic-flag-placeholder", null, "server", builtInServer: null, configuredServer: null, new Saved(null).Load).Server);
+    }
+
+    // ── The saved passphrase goes only to the configured download server ──
+
+    [Theory]
+    [InlineData("https://downloads.example.test")]
+    [InlineData("HTTPS://Downloads.Example.TEST/")]
+    [InlineData("https://downloads.example.test:443//")]
+    public void TheConfiguredServerHoweverWrittenGetsTheSavedPassphrase(string flag)
+    {
+        var saved = new Saved("synthetic-saved-placeholder");
+        var c = DownloadAccess.ResolveCli(flag, null, null, "server", BuiltIn, BuiltIn, saved.Load);
+        Assert.Equal("synthetic-saved-placeholder", c.Passphrase);
+        Assert.False(c.SavedWithheld);
+        Assert.Equal(1, saved.Reads);
+    }
+
+    [Theory]
+    [InlineData("https://other.example.test")]
+    [InlineData("https://downloads.example.test/elsewhere")]
+    [InlineData("https://downloads.example.test:8443")]
+    [InlineData("http://127.0.0.1:9/ghapi")]
+    [InlineData("http://localhost:9/ghapi")]
+    [InlineData("http://[::1]:9/ghapi")]
+    public void AnotherServerNeverGetsTheSavedPassphrase(string other)
+    {
+        var saved = new Saved("synthetic-saved-placeholder");
+        var c = DownloadAccess.ResolveCli(other, null, null, "server", BuiltIn, BuiltIn, saved.Load);
+        Assert.Equal(other, c.Server);
+        Assert.Null(c.Passphrase);
+        Assert.True(c.SavedWithheld);
+        Assert.Null(c.Refused);
+        Assert.Equal(0, saved.Reads);
+    }
+
+    [Fact]
+    public void ACatalogNamingAnotherServerGetsNoSavedPassphrase()
+    {
+        var saved = new Saved("synthetic-saved-placeholder");
+        var c = DownloadAccess.ResolveCli(null, null, null, "server", "https://other.example.test", BuiltIn, saved.Load);
+        Assert.Equal(("https://other.example.test", (string?)null, true), (c.Server, c.Passphrase, c.SavedWithheld));
+        Assert.Equal(0, saved.Reads);
+        // A build with no configured server at all: nothing saved is ever sent.
+        c = DownloadAccess.ResolveCli(BuiltIn, null, null, "server", BuiltIn, configuredServer: null, saved.Load);
+        Assert.Null(c.Passphrase);
+        Assert.Equal(0, saved.Reads);
+    }
+
+    [Theory]
+    [InlineData("https://other.example.test", true)]
+    [InlineData("http://127.0.0.1:9/ghapi", true)]
+    [InlineData("http://localhost:9/ghapi", true)]
+    [InlineData("http://[::1]:9/ghapi", true)]
+    [InlineData("http://other.example.test", false)]
+    [InlineData("http://192.0.2.10/ghapi", false)]
+    [InlineData("ftp://other.example.test/", false)]
+    [InlineData("not a url", false)]
+    public void AnExplicitPassGoesOnlyOverHttpsOrToThisComputer(string server, bool allowed)
+    {
+        var saved = new Saved("synthetic-saved-placeholder");
+        var c = DownloadAccess.ResolveCli(server, "synthetic-flag-placeholder", null, "server", BuiltIn, BuiltIn, saved.Load);
+        if (allowed) Assert.Equal((server, "synthetic-flag-placeholder", (string?)null), (c.Server, c.Passphrase, c.Refused));
+        else Assert.Equal((null, null, ServerUrl.PassRefused), (c.Server, c.Passphrase, c.Refused));
+        Assert.Equal(0, saved.Reads);
+    }
+
+    [Theory]
+    [InlineData("http://other.example.test/ghapi")]
+    [InlineData("http://10.0.0.5:8080/ghapi")]
+    public void PlainHttpToAnotherComputerIsRefusedEvenWithoutAPass(string server)
+    {
+        var saved = new Saved("synthetic-saved-placeholder");
+        var c = DownloadAccess.ResolveCli(server, null, null, "server", BuiltIn, BuiltIn, saved.Load);
+        Assert.Equal(ServerUrl.ServerRefused, c.Refused);
+        Assert.Null(c.Server);
+        Assert.Equal(0, saved.Reads);
+    }
+
+    [Fact]
+    public void ServerAddressesAreComparedNormalised()
+    {
+        Assert.True(ServerUrl.Same("https://a.example.test/ghapi", "HTTPS://A.EXAMPLE.TEST/ghapi/"));
+        Assert.True(ServerUrl.Same("http://127.0.0.1:80/x", "http://127.0.0.1/x"));
+        Assert.False(ServerUrl.Same("https://a.example.test/ghapi", "https://a.example.test/GHAPI"));   // the path keeps its case
+        Assert.False(ServerUrl.Same("https://a.example.test/ghapi", "http://a.example.test/ghapi"));
+        Assert.False(ServerUrl.Same("https://a.example.test/ghapi", "https://placeholder@a.example.test/ghapi"));
+        Assert.False(ServerUrl.Same(null, null));
+        Assert.False(ServerUrl.Same("not a url", "not a url"));
     }
 }

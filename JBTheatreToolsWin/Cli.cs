@@ -135,16 +135,28 @@ public static partial class Cli
         // without --tag) includes dev builds, so a PC on a dev build is neither told nothing is newer nor downgraded.
         Versions.DevChannel = settings.DevChannel;
         var builtInServer = AuthClient.ResolveServerUrl(settings, catalog.DownloadServer);
+        // The configured download server — the only one the saved passphrase goes to — is the launcher's own catalog's
+        // (or the settings override), never one named by a --catalog file.
+        var configuredServer = catalogPath == null ? builtInServer : AuthClient.ResolveServerUrl(settings, BuiltInCatalogServer());
         if (!needsAuth)
         {
             // Local verb — dispatch with no credentials resolved. --self-update takes only what's on the command line
             // (--server/--server-pass, --token/GITHUB_TOKEN): the launcher's repo is public, so it never reads the saved
             // passphrase by itself.
-            if (cmd == "--self-update" && (_serverBase != null || _serverPass != null)) _serverBase ??= builtInServer;
+            if (cmd == "--self-update" && (_serverBase != null || _serverPass != null))
+            {
+                var choice = DownloadAccess.ResolveCli(_serverBase, _serverPass, token, "token", builtInServer, configuredServer, () => null);
+                if (choice.Refused != null) { Log.Write($"cli: {cmd} refused: {choice.Refused}"); return Fail(ExitCode.Usage, choice.Refused); }
+                if (choice.SavedWithheld) LogSavedWithheld(cmd, choice.Server);
+                _serverBase = choice.Server;
+                _serverPass = choice.Passphrase;
+            }
         }
         else
         {
-            var choice = DownloadAccess.ResolveCli(_serverBase, _serverPass, token, settings.AuthMode, builtInServer, SafeLoadServerPass);
+            var choice = DownloadAccess.ResolveCli(_serverBase, _serverPass, token, settings.AuthMode, builtInServer, configuredServer, SafeLoadServerPass);
+            if (choice.Refused != null) { Log.Write($"cli: {cmd} refused: {choice.Refused}"); return Fail(ExitCode.Usage, choice.Refused); }
+            if (choice.SavedWithheld) LogSavedWithheld(cmd, choice.Server);
             if (choice.Server != null) { _serverBase = choice.Server; _serverPass = choice.Passphrase; }
             Log.RegisterSecret(_serverPass);
             if (ServerConfigured)
@@ -403,6 +415,7 @@ public static partial class Cli
             Console.WriteLine($"JB Theatre Tools: current v{current}, no launcher release published yet");
             return 0;
         }
+        catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Busy) { return Fail(ExitCode.Download, ge.Message); }
         catch (Exception ex) { Console.Error.WriteLine($"error: {ex.Message}"); return 1; }
     }
 
@@ -411,6 +424,16 @@ public static partial class Cli
     {
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) return null;
         try { return TokenStore.Load(); } catch { return null; }
+    }
+
+    /// <summary>One log line: the saved passphrase isn't sent to a server that isn't the configured one.</summary>
+    private static void LogSavedWithheld(string cmd, string? server) =>
+        Log.Write($"cli: {cmd}: {LogFile.HostPath(server)} isn't the configured download server, so the saved passphrase isn't sent to it (full releases only)");
+
+    /// <summary>The download server in the launcher's own (embedded) catalog — null when there is none (a bare build).</summary>
+    private static string? BuiltInCatalogServer()
+    {
+        try { return Catalog.Load().DownloadServer; } catch { return null; }
     }
 
     private static string? SafeLoadServerPass()
@@ -446,9 +469,10 @@ public static partial class Cli
 
         Options: --token <pat>       GitHub PAT (else %GITHUB_TOKEN%, else Credential Manager)
                  --server <url>      Download through the download server at <url> instead of GitHub (else
-                                     the built-in one). Full releases need no passphrase.
+                                     the built-in one). Full releases need no passphrase. https only (plain
+                                     http only to this computer: 127.0.0.1, ::1, localhost)
                  --server-pass <p>   Suite passphrase for the download server: adds development builds
-                                     (else the saved one)
+                                     (else the saved one, which goes only to the configured download server)
                  --tag <vX.Y.Z>      Install a specific release (with --install)
                  --edition <e>       An app's Light or Full edition (light / full; default: its first) — with
                                      --install, --install-file, --uninstall and --download
@@ -461,7 +485,8 @@ public static partial class Cli
                                      (else %JBTT_SETTINGS_PASSPHRASE%; never on the command line)
                  --apps <a,b>        Only these app ids;  --no-launcher: leave the launcher's own settings out
 
-        Exit codes: 0 ok · 1 failed · 2 usage · 3 no access · 4 not found · 5 download failed (retry)
+        Exit codes: 0 ok · 1 failed · 2 usage · 3 no access · 4 not found · 5 download failed (retry; also
+                    when the download server is busy)
                     6 verification failed / wrong file · 7 show lock on · 8 busy (another install) — retry
                     9 the app is open (install / install-file / uninstall never close it) — close it, retry
                     Errors are one line on stderr, starting "error: ".

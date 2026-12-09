@@ -119,37 +119,116 @@ final class DownloadServerAccessTests: XCTestCase {
         } catch GitHubError.needsPassphrase {}
     }
 
+    private func choice(_ r: CLI.ServerResolution, file: StaticString = #filePath, line: UInt = #line) -> CLI.ServerChoice? {
+        guard case .use(let c) = r else { XCTFail("refused: \(r)", file: file, line: line); return nil }
+        return c
+    }
+
     func testTheCommandLineTreatsAnEmptyServerPassAsNone() {
         let server = "http://127.0.0.1:9/ghapi"
         let noKeychain: () -> String? = { XCTFail("--server-pass was given: the saved passphrase must not be read"); return nil }
         // `--server-pass ""` (and spaces or punctuation only): the download server without a passphrase.
         for blank in ["", "  ", "?!"] {
-            XCTAssertEqual(CLI.resolveServer(serverFlag: server, passFlag: blank, token: nil, serverMode: true,
-                                             builtInServer: "https://downloads.example.invalid", savedPassphrase: noKeychain),
+            XCTAssertEqual(choice(CLI.resolveServer(serverFlag: server, passFlag: blank, token: nil, serverMode: true,
+                                                    builtInServer: "https://downloads.example.invalid",
+                                                    configuredServer: "https://downloads.example.invalid", savedPassphrase: noKeychain)),
                            CLI.ServerChoice(server: server, passphrase: nil))
         }
-        XCTAssertEqual(CLI.resolveServer(serverFlag: nil, passFlag: "placeholder phrase", token: nil, serverMode: false,
-                                         builtInServer: server, savedPassphrase: noKeychain),
+        XCTAssertEqual(choice(CLI.resolveServer(serverFlag: nil, passFlag: "placeholder phrase", token: nil, serverMode: false,
+                                                builtInServer: server, configuredServer: server, savedPassphrase: noKeychain)),
                        CLI.ServerChoice(server: server, passphrase: "placeholder phrase"))
         // The app's own setup with a saved passphrase that normalises to nothing: none.
-        XCTAssertEqual(CLI.resolveServer(serverFlag: nil, passFlag: nil, token: nil, serverMode: true,
-                                         builtInServer: server, savedPassphrase: { " - " }),
+        XCTAssertEqual(choice(CLI.resolveServer(serverFlag: nil, passFlag: nil, token: nil, serverMode: true,
+                                                builtInServer: server, configuredServer: server, savedPassphrase: { " - " })),
                        CLI.ServerChoice(server: server, passphrase: nil))
         // A token and no server flag goes straight to GitHub.
-        XCTAssertEqual(CLI.resolveServer(serverFlag: nil, passFlag: nil, token: "placeholder-token", serverMode: true,
-                                         builtInServer: server, savedPassphrase: noKeychain),
+        XCTAssertEqual(choice(CLI.resolveServer(serverFlag: nil, passFlag: nil, token: "placeholder-token", serverMode: true,
+                                                builtInServer: server, configuredServer: server, savedPassphrase: noKeychain)),
                        CLI.ServerChoice(server: nil, passphrase: nil))
     }
 
     func testSelfUpdateWithAServerAndNoPassUsesThatServerWithoutOne() {
         // --self-update reads nothing saved: `--server <url>` alone is that server without a passphrase, not GitHub.
         let server = "http://127.0.0.1:9/ghapi"
-        XCTAssertEqual(CLI.resolveServer(serverFlag: server, passFlag: nil, token: nil, serverMode: false,
-                                         builtInServer: "https://downloads.example.invalid", savedPassphrase: { nil }),
-                       CLI.ServerChoice(server: server, passphrase: nil))
-        XCTAssertEqual(CLI.resolveServer(serverFlag: nil, passFlag: nil, token: nil, serverMode: false,
-                                         builtInServer: "https://downloads.example.invalid", savedPassphrase: { nil }),
+        XCTAssertEqual(choice(CLI.resolveServer(serverFlag: server, passFlag: nil, token: nil, serverMode: false,
+                                                builtInServer: "https://downloads.example.invalid",
+                                                configuredServer: "https://downloads.example.invalid", savedPassphrase: { nil }))?.passphrase,
+                       nil)
+        XCTAssertEqual(choice(CLI.resolveServer(serverFlag: nil, passFlag: nil, token: nil, serverMode: false,
+                                                builtInServer: "https://downloads.example.invalid",
+                                                configuredServer: "https://downloads.example.invalid", savedPassphrase: { nil })),
                        CLI.ServerChoice(server: nil, passphrase: nil))
+    }
+
+    // MARK: - The saved passphrase goes only to the configured download server
+
+    private let configured = "https://downloads.example.invalid/ghapi"
+
+    func testTheSavedPassphraseGoesToTheConfiguredServer() {
+        var reads = 0
+        let saved: () -> String? = { reads += 1; return "placeholder saved" }
+        // No flags (download-server mode), and --server naming the configured server however it is written.
+        for flag in [nil, configured, "HTTPS://Downloads.Example.INVALID/ghapi/", "https://downloads.example.invalid:443/ghapi//"] {
+            let c = choice(CLI.resolveServer(serverFlag: flag, passFlag: nil, token: nil, serverMode: true,
+                                             builtInServer: configured, configuredServer: configured, savedPassphrase: saved))
+            XCTAssertEqual(c?.passphrase, "placeholder saved", flag ?? "no flag")
+            XCTAssertEqual(c?.savedWithheld, false)
+        }
+        XCTAssertEqual(reads, 4)
+    }
+
+    func testAnotherServerGetsNoSavedPassphraseAndItIsNotRead() {
+        let noKeychain: () -> String? = { XCTFail("the saved passphrase must not be read for another server"); return "placeholder saved" }
+        for other in ["https://other.example.invalid/ghapi", "https://downloads.example.invalid/elsewhere",
+                      "https://downloads.example.invalid:8443/ghapi", "http://127.0.0.1:9/ghapi", "http://localhost:9/ghapi",
+                      "http://[::1]:9/ghapi"] {
+            let c = choice(CLI.resolveServer(serverFlag: other, passFlag: nil, token: nil, serverMode: true,
+                                             builtInServer: configured, configuredServer: configured, savedPassphrase: noKeychain))
+            XCTAssertEqual(c?.server, other)
+            XCTAssertNil(c?.passphrase, other)          // full releases only
+            XCTAssertEqual(c?.savedWithheld, true, other)  // logged once
+        }
+        // A --catalog naming another server: download-server mode goes there, but without the saved passphrase.
+        let c = choice(CLI.resolveServer(serverFlag: nil, passFlag: nil, token: nil, serverMode: true,
+                                         builtInServer: "https://other.example.invalid/ghapi", configuredServer: configured,
+                                         savedPassphrase: noKeychain))
+        XCTAssertEqual(c, CLI.ServerChoice(server: "https://other.example.invalid/ghapi", passphrase: nil, savedWithheld: true))
+        // No configured server at all (a bare binary): nothing saved is ever sent.
+        XCTAssertNil(choice(CLI.resolveServer(serverFlag: configured, passFlag: nil, token: nil, serverMode: true,
+                                              builtInServer: nil, configuredServer: nil, savedPassphrase: noKeychain))?.passphrase)
+    }
+
+    func testAnExplicitPassGoesOnlyOverHttpsOrToThisComputer() {
+        let noKeychain: () -> String? = { XCTFail("--server-pass was given: the saved passphrase must not be read"); return nil }
+        for ok in ["https://other.example.invalid/ghapi", "http://127.0.0.1:9/ghapi", "http://localhost:9/ghapi", "http://[::1]:9/ghapi"] {
+            XCTAssertEqual(choice(CLI.resolveServer(serverFlag: ok, passFlag: "placeholder phrase", token: nil, serverMode: false,
+                                                    builtInServer: configured, configuredServer: configured, savedPassphrase: noKeychain))?.passphrase,
+                           "placeholder phrase", ok)
+        }
+        for bad in ["http://other.example.invalid/ghapi", "http://192.0.2.10/ghapi", "ftp://other.example.invalid/", "not a url"] {
+            XCTAssertEqual(CLI.resolveServer(serverFlag: bad, passFlag: "placeholder phrase", token: nil, serverMode: true,
+                                             builtInServer: configured, configuredServer: configured, savedPassphrase: noKeychain),
+                           .refused(ServerURL.passRefused), bad)
+        }
+    }
+
+    func testPlainHttpToAnotherComputerIsRefusedEvenWithoutAPass() {
+        let noKeychain: () -> String? = { XCTFail("must not be read"); return nil }
+        for bad in ["http://other.example.invalid/ghapi", "http://10.0.0.5:8080/ghapi"] {
+            XCTAssertEqual(CLI.resolveServer(serverFlag: bad, passFlag: nil, token: nil, serverMode: true,
+                                             builtInServer: configured, configuredServer: configured, savedPassphrase: noKeychain),
+                           .refused(ServerURL.serverRefused), bad)
+        }
+    }
+
+    func testServerAddressesAreComparedNormalised() {
+        XCTAssertTrue(ServerURL.same("https://a.example.invalid/ghapi", "HTTPS://A.EXAMPLE.INVALID/ghapi/"))
+        XCTAssertTrue(ServerURL.same("http://127.0.0.1:80/x", "http://127.0.0.1/x"))
+        XCTAssertFalse(ServerURL.same("https://a.example.invalid/ghapi", "https://a.example.invalid/GHAPI"))   // the path keeps its case
+        XCTAssertFalse(ServerURL.same("https://a.example.invalid/ghapi", "http://a.example.invalid/ghapi"))
+        XCTAssertFalse(ServerURL.same("https://a.example.invalid/ghapi", "https://placeholder@a.example.invalid/ghapi"))
+        XCTAssertFalse(ServerURL.same(nil, nil))
+        XCTAssertFalse(ServerURL.same("not a url", "not a url"))
     }
 
     func testNothingIsSavedFromAPassphraseThatNormalisesToNothing() {
@@ -177,17 +256,18 @@ final class DownloadServerAccessTests: XCTestCase {
         defer { stand.stop() }
         do {
             _ = try await GitHubClient(serverBase: stand.base).releasesPage(owner: "example", repo: "demo", page: 1)
-            XCTFail("expected HTTP 429")
+            XCTFail("expected a busy answer")
         } catch {
-            guard case GitHubError.http(429) = error else { return XCTFail("expected HTTP 429, got \(error)") }
+            // A 429 is "busy" (see ServerBusyTests), still the row's own error.
+            guard case GitHubError.busy = error else { return XCTFail("expected busy, got \(error)") }
             let outcome = FetchOutcome.from(error)
-            guard case .error = outcome else { return XCTFail("a 429 is the row's error, got \(outcome)") }
+            guard case .busy = outcome else { return XCTFail("a 429 is the row's busy error, got \(outcome)") }
             XCTAssertFalse(outcome.raisesGlobalMessage)
         }
         XCTAssertFalse(hasAuthorizationHeader(stand.request))
         XCTAssertTrue(FetchOutcome.from(GitHubError.needsPassphrase).raisesGlobalMessage)
         XCTAssertTrue(FetchOutcome.from(GitHubError.unauthorized).raisesGlobalMessage)
-        XCTAssertFalse(FetchOutcome.from(GitHubError.http(503)).raisesGlobalMessage)
+        XCTAssertFalse(FetchOutcome.from(GitHubError.busy(ServerBusy.message(retryAfter: nil))).raisesGlobalMessage)
         XCTAssertFalse(FetchOutcome.from(GitHubError.notAccessible).raisesGlobalMessage)
     }
 

@@ -4,7 +4,8 @@ namespace JBTheatreTools;
 
 /// <summary><c>claude.json</c> — Claude's switch, show lock and permissions, shared by Stagehand (the suite app that sets
 /// what Claude may do in each app), every app and this launcher, which writes only the suite-wide <c>showLock</c> so
-/// the three show locks stay in step. %APPDATA%\JBTheatreTools\claude.json, written atomically.</summary>
+/// the three show locks stay in step. %APPDATA%\JBTheatreTools\claude.json, written atomically under claude.json.lock
+/// (<see cref="SettingsFileLock"/>, docs/settings-file-lock.md).</summary>
 public static class ClaudeSettingsFile
 {
     public static string DefaultPath => Path.Combine(
@@ -26,10 +27,18 @@ public static class ClaudeSettingsFile
     /// <summary>Sets the suite-wide show lock and keeps the rest of the file. An unreadable file becomes a fresh,
     /// disconnected one rather than refusing the switch: the operator is never blocked. Never throws (false = not saved;
     /// the launcher's own show lock still holds). A refused replace is tried again up to <paramref name="retries"/> times,
-    /// 50 ms apart (0 = one try only, for code on the UI thread that mustn't wait).</summary>
-    public static bool SetSuiteShowLock(bool on, string? path = null, int retries = 40)
+    /// 50 ms apart (0 = one try only, for code on the UI thread that mustn't wait). The read and the write happen under
+    /// <see cref="SettingsFileLock"/>, waiting at most <paramref name="lockWait"/> for another writer (default: 2 s, or
+    /// <see cref="SettingsFileLock.QuickWait"/> when <paramref name="retries"/> is 0).</summary>
+    public static bool SetSuiteShowLock(bool on, string? path = null, int retries = 40, TimeSpan? lockWait = null,
+                                        Action<string>? warn = null)
     {
-        try { Write(on, path ?? DefaultPath, retries); return true; }
+        try
+        {
+            var p = path ?? DefaultPath;
+            var wait = lockWait ?? (retries == 0 ? SettingsFileLock.QuickWait : SettingsFileLock.DefaultWait);
+            return SettingsFileLock.With(p, () => { Write(on, p, retries); return true; }, wait, warn: warn);
+        }
         catch (Exception) { return false; }
     }
 
@@ -48,22 +57,28 @@ public static class ClaudeSettingsFile
         return set;
     }
 
-    /// <summary>One app's own Show lock (the launcher's app details), keeping the rest of the file. Never throws.</summary>
-    public static bool SetAppShowLock(string appId, bool on, string? path = null)
+    /// <summary>One app's own Show lock (the launcher's app details), keeping the rest of the file, under
+    /// <see cref="SettingsFileLock"/>. Never throws.</summary>
+    public static bool SetAppShowLock(string appId, bool on, string? path = null, TimeSpan? lockWait = null,
+                                      Action<string>? warn = null)
     {
         try
         {
             var p = path ?? DefaultPath;
-            JsonObject d = new() { ["schema"] = 1, ["enabled"] = false, ["showLock"] = false, ["apps"] = new JsonObject() };
-            if (File.Exists(p) && SuiteBackup.ParseObject(File.ReadAllBytes(p)) is { } old && SuiteBackup.Int(old["schema"]) == 1) d = old;
-            if (d["apps"] is not JsonObject apps) d["apps"] = apps = new JsonObject();
-            if (apps[appId] is not JsonObject app) apps[appId] = app = new JsonObject();
-            app["showLock"] = on;
-            for (int attempt = 0; ; attempt++)
+            return SettingsFileLock.With(p, () =>
             {
-                try { SuiteBackup.AtomicWrite(p, SuiteBackup.Json(d)); return true; }
-                catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < 40) { Thread.Sleep(50); }
-            }
+                JsonObject d = new() { ["schema"] = 1, ["enabled"] = false, ["showLock"] = false, ["apps"] = new JsonObject() };
+                if (File.Exists(p) && SuiteBackup.ParseObject(File.ReadAllBytes(p)) is { } old && SuiteBackup.Int(old["schema"]) == 1) d = old;
+                if (d["apps"] is not JsonObject apps) d["apps"] = apps = new JsonObject();
+                if (apps[appId] is not JsonObject app) apps[appId] = app = new JsonObject();
+                app["showLock"] = on;
+                // Readers hold the file for milliseconds; a refused replace is tried again, inside the lock.
+                for (int attempt = 0; ; attempt++)
+                {
+                    try { SuiteBackup.AtomicWrite(p, SuiteBackup.Json(d)); return true; }
+                    catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < 40) { Thread.Sleep(50); }
+                }
+            }, lockWait ?? SettingsFileLock.DefaultWait, warn: warn);
         }
         catch (Exception) { return false; }
     }

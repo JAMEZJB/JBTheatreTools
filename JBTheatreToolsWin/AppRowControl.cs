@@ -927,8 +927,23 @@ public sealed class AppRowControl : UserControl
         UpdateIcon();
     }
 
-    public void SetState(string? installed, string? latest, long? assetId, RowStatus status)
+    /// <summary>What an Error row's badge says on hover (a friendly line); null for any other state.</summary>
+    public string? ErrorNote { get; private set; }
+
+    /// <summary>The Error is the download server's busy answer: the badge says "Server busy".</summary>
+    public bool ErrorBusy { get; private set; }
+
+    public void SetState(string? installed, string? latest, long? assetId, RowStatus status) =>
+        Apply(installed, latest, assetId, status, null, false);
+
+    /// <summary>An Error row with the words to show for it (<paramref name="busy"/>: the download server is busy).</summary>
+    public void SetError(string? installed, string? latest, long? assetId, string? note, bool busy) =>
+        Apply(installed, latest, assetId, RowStatus.Error, note, busy);
+
+    private void Apply(string? installed, string? latest, long? assetId, RowStatus status, string? note, bool busy)
     {
+        ErrorNote = status == RowStatus.Error ? note : null;
+        ErrorBusy = status == RowStatus.Error && busy;
         Installed = installed;
         Latest = latest;
         LatestAssetId = assetId;
@@ -1164,7 +1179,7 @@ public sealed class AppRowControl : UserControl
             // A development release has Mac and Android builds only, so say why there's nothing here.
             RowStatus.MissingAsset => (Latest != null && VersionCompare.IsDev(Latest)
                 ? "No Windows build in this development release" : "No Windows build", Theme.Warn),
-            RowStatus.Error => ("Error", Theme.Danger),
+            RowStatus.Error => (ErrorBusy ? "Server busy" : "Error", Theme.Danger),
             RowStatus.Checking => ("Checking…", Theme.Sub(_dark)),
             _ => ("", Theme.Sub(_dark)),
         };
@@ -1176,7 +1191,8 @@ public sealed class AppRowControl : UserControl
         _lockPill.PillBack = Color.FromArgb(38, Theme.Warn);
         _tip.SetToolTip(_lockPill, _locked ? "Show lock is on for every app" : "Show lock is on for this app");
         _tip.SetToolTip(_badge, heldUpdate && Latest != null
-            ? $"{VersionCompare.Display(Latest)} is available — held at {VersionCompare.Display(Installed!)}" : null);
+            ? $"{VersionCompare.Display(Latest)} is available — held at {VersionCompare.Display(Installed!)}"
+            : Status == RowStatus.Error ? ErrorNote : null);
 
         bool installed = Installed != null;
         BackToReleaseTag = ComputeBackToRelease();

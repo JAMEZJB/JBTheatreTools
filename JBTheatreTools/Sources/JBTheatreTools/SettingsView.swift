@@ -31,6 +31,9 @@ struct SettingsView: View {
     @State private var backupSheet: BackupSheet?
     @State private var restoreError: String?
     @State private var openingBackup = false
+    /// Restore all's first step, while a backup is being opened: its one progress line and its Cancel.
+    @State private var openProgress = ""
+    @State private var openCancel: CancelFlag?
     // Dashboard web trigger: the fields as typed (applied by Save or the switch); the token is never shown back.
     @State private var triggerOn = false
     @State private var triggerBind = ""
@@ -492,6 +495,19 @@ struct SettingsView: View {
                         .tint(.selectorBlue)
                         .disabled(state.showLock || state.batchRunning || openingBackup)
                 }
+                if openingBackup {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(openProgress).font(JBFont.small).foregroundStyle(Color.jbText2)
+                            .lineLimit(1).truncationMode(.middle)
+                        Button("Cancel") {
+                            openCancel?.cancel()
+                            openProgress = "Stopping\u{2026}"
+                        }
+                        .controlSize(.small)
+                        .disabled(openCancel?.isCancelled ?? true)
+                    }
+                }
                 Text("Save every app's settings, and this launcher's, in one backup \u{2014} then restore them here or on a new show computer.")
                     .font(JBFont.small).foregroundStyle(Color.jbText2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -642,16 +658,43 @@ struct SettingsView: View {
         openRestore(url)
     }
 
+    /// Opens the backup off the main thread — the archive checked, then only the files its list names unpacked — with
+    /// one progress line and Cancel. A refused or cancelled backup leaves nothing behind and changes nothing installed.
     private func openRestore(_ url: URL) {
+        let cancel = CancelFlag()
+        openCancel = cancel
+        openProgress = "Opening \(url.lastPathComponent)\u{2026}"
         openingBackup = true
         Task {
-            let result = await Task.detached(priority: .userInitiated) { Result { try SuiteBundle.open(url) } }.value
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<(SuiteBundle.Opened, [String: SuiteBundle.AppFileInfo]), Error> in
+                Result {
+                    let opened = try SuiteBundle.open(url, progress: { done, total in
+                        let line = done >= total ? "Checking what it holds\u{2026}" : "Unpacking \(done + 1) of \(total)\u{2026}"
+                        Task { @MainActor in if !cancel.isCancelled { openProgress = line } }
+                    }, isCancelled: { cancel.isCancelled })
+                    do {
+                        let infos = try SuiteBundle.appFileInfos(opened, isCancelled: { cancel.isCancelled })
+                        if cancel.isCancelled { throw CancellationError() }
+                        return (opened, infos)
+                    } catch {
+                        try? FileManager.default.removeItem(at: opened.folder)
+                        throw error
+                    }
+                }
+            }.value
             openingBackup = false
+            openCancel = nil
             switch result {
-            case .success(let opened):
-                backupSheet = .restore(RestoreAllModel(opened: opened, apps: state.rows.map(\.app), targets: backupTargets()))
+            case .success(let (opened, infos)):
+                backupSheet = .restore(RestoreAllModel(opened: opened, apps: state.rows.map(\.app), targets: backupTargets(),
+                                                       infos: infos))
+            case .failure(let error as SuiteBackup.Failure):
+                // The backup file itself (its format, size, or room to unpack it) \u{2014} not an app's restore answer.
+                restoreError = "Backup not opened: " + (error.errorDescription ?? "")
+            case .failure(is CancellationError):
+                break   // cancelled: nothing was kept
             case .failure(let error):
-                restoreError = error.localizedDescription
+                restoreError = "Backup not opened: " + error.localizedDescription
             }
         }
     }

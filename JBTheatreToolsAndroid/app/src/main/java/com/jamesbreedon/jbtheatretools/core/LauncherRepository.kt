@@ -46,6 +46,8 @@ data class AppStatus(
     val held: Boolean = false,
     /** This check couldn't reach the release feed for the app (not "no release"): a scheduled check keeps the old row. */
     val checkFailed: Boolean = false,
+    /** The failed check was the download server's busy answer ([note] says so in plain words). */
+    val busy: Boolean = false,
 ) {
     val isInstalled: Boolean get() = installedVersion != null
     /** A development build is installed, or is what's on offer (Dev channel on). */
@@ -278,11 +280,33 @@ class LauncherRepository(private val context: Context) {
         return install(self, onProgress)
     }
 
-    /** Refreshes every app's status. Network failures land in the row's note, never as a crash. */
-    suspend fun refresh(): List<AppStatus> = withContext(Dispatchers.IO) {
+    /**
+     * Refreshes every app's status. Network failures land in the row's note, never as a crash. [stopOnBusy] (a scheduled
+     * check): once the download server says it's busy, the apps after it aren't asked — they come back as a failed check
+     * with the busy line (a scheduled check keeps their rows as they were) and the next scheduled check tries again.
+     */
+    suspend fun refresh(stopOnBusy: Boolean = false): List<AppStatus> = withContext(Dispatchers.IO) {
         val client = client()
         client?.whatsNewNotes()?.let { (parsed, bytes) -> notes = parsed; saveNotes(bytes) }
-        catalog.apps.map { app -> statusFor(app, client) }
+        var busy: String? = null
+        var skipped = 0
+        val statuses = catalog.apps.map { app ->
+            val seen = busy
+            if (seen != null) {
+                skipped++
+                val (line, lineVersion) = notes.resolved(app)
+                val installedVersion = installedVersionFor(app.id)
+                AppStatus(
+                    app = app, installedVersion = installedVersion,
+                    held = installedVersion != null && app.id in settings.heldApps,
+                    note = seen, whatsNew = line, whatsNewVersion = lineVersion, checkFailed = true,
+                )
+            } else statusFor(app, client).also { st ->
+                if (stopOnBusy && st.checkFailed && st.busy) busy = st.note
+            }
+        }
+        if (skipped > 0) log.log("check: the download server is busy — the rest of this scheduled check is skipped ($skipped app(s) not asked); the next scheduled check tries again")
+        statuses
     }
 
     private fun statusFor(app: CatalogApp, client: GitHubClient?): AppStatus {
@@ -328,6 +352,7 @@ class LauncherRepository(private val context: Context) {
                 whatsNew = line, whatsNewVersion = lineVersion,
                 hidden = noRelease && installedVersion == null && !settings.devChannel,
                 checkFailed = !noRelease,
+                busy = e is GitHubException && e.kind == GitHubException.Kind.BUSY,
             )
         }
     }
@@ -1031,8 +1056,11 @@ class LauncherRepository(private val context: Context) {
         return Minisign.SUITE_PUBLIC_KEY
     }
 
-    /** What a batch did: [done] installed, out of [attempted] (a held or already-running app isn't attempted). */
-    data class BatchCount(val done: Int, val attempted: Int)
+    /**
+     * What a batch did: [done] installed, out of [attempted] (a held or already-running app isn't attempted);
+     * [notStarted] apps were left after the download server said it was busy.
+     */
+    data class BatchCount(val done: Int, val attempted: Int, val notStarted: Int = 0)
 
     /**
      * Runs a batch — Update all, Install every app, a setup import — one PackageInstaller session at a time; a failure
@@ -1066,6 +1094,7 @@ class LauncherRepository(private val context: Context) {
                 }
             }
         }
+        var notStarted = 0
         while (true) {
             if (shouldStop() || settings.showLock) break
             val slot = queue.next(topUp) ?: break
@@ -1077,6 +1106,16 @@ class LauncherRepository(private val context: Context) {
             } else {
                 if (id !in ActiveInstalls.running) clearCancel(id)
                 var result = install(slot.app, onProgress, slot.tag, stop = shouldStop)
+                if (result == InstallResult.NOT_INSTALLED && ServerBusyStop.isBusy(lastFailure[id])) {
+                    // The download server is busy: start nothing more (asking again now only adds to its load). Each app
+                    // left says so in its row; the batch's own message counts them.
+                    attempted++
+                    val rest = queue.rest().filter { BatchRules.skipReason(it, installedVersionFor(it.app.id), it.app.id in settings.heldApps) == null }
+                    notStarted = rest.size
+                    rest.forEach { onProgress(InstallProgress(it.app.id, InstallProgress.Phase.FAILED, message = ServerBusy.NOT_STARTED)) }
+                    log.log("$title: the download server is busy (${lastFailure[id]?.message}) — ${rest.size} app(s) not started: ${rest.joinToString { it.app.id }}")
+                    break
+                }
                 if (result == InstallResult.NOT_INSTALLED && TransientError.isTransient(lastFailure[id]) &&
                     !shouldStop() && !settings.showLock && skip() == null
                 ) {
@@ -1094,8 +1133,8 @@ class LauncherRepository(private val context: Context) {
                 }
             }
         }
-        log.log("$title ${if (shouldStop() || settings.showLock) "stopped" else "complete"} ($done of $attempted installed)")
-        return BatchCount(done, attempted)
+        log.log("$title ${if (shouldStop() || settings.showLock) "stopped" else if (notStarted > 0) "stopped (the server is busy)" else "complete"} ($done of $attempted installed)")
+        return BatchCount(done, attempted, notStarted)
     }
 
     /** What an automatic update run did: [updated] (name, version) and the apps Android would only update after asking. */
@@ -1124,6 +1163,11 @@ class LauncherRepository(private val context: Context) {
             when (install(status.app, onProgress, stop = stop, unattended = true)) {
                 InstallResult.INSTALLED -> updated += status.app.name to (installedVersionFor(status.app.id) ?: status.latestVersion.orEmpty())
                 InstallResult.NEEDS_USER -> needsUser += status.app.name
+                InstallResult.NOT_INSTALLED -> if (ServerBusyStop.isBusy(lastFailure[status.app.id])) {
+                    // The download server is busy: the rest waits for the next run.
+                    log.log("automatic update: the download server is busy — the rest waits for the next run")
+                    break
+                }
                 else -> Unit   // failures are in the history and the log; the next run tries again
             }
         }

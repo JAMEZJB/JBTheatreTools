@@ -503,7 +503,10 @@ internal sealed class RestoreAllDialog : Form
     /// <summary>The launcher's own settings were restored: the main window re-reads them when this closes.</summary>
     public bool LauncherRestored { get; private set; }
 
-    public RestoreAllDialog(SuiteBundle.Opened opened, IReadOnlyList<CatalogApp> apps, IReadOnlyList<BackupTarget> targets,
+    /// <param name="infos">What each app's file says about itself, read with the backup off the window thread
+    /// (<see cref="OpenBackupDialog"/>); a file missing from it is read here.</param>
+    public RestoreAllDialog(SuiteBundle.Opened opened, IReadOnlyDictionary<string, SuiteBundle.AppFileInfo>? infos,
+                            IReadOnlyList<CatalogApp> apps, IReadOnlyList<BackupTarget> targets,
                             AppSettings settings, Func<string, string?, Task> install, Func<bool> locked, bool dark)
     {
         _opened = opened;
@@ -526,7 +529,8 @@ internal sealed class RestoreAllDialog : Form
             var cat = apps.FirstOrDefault(x => x.Id == a.Id);
             var (box, detail) = _list.Add(cat?.Name ?? a.Name, "", dark);
             box.Checked = true;
-            var row = new Row { App = a, File = file, Info = SuiteBundle.Info(file), Catalog = cat,
+            var row = new Row { App = a, File = file, Info = infos != null && infos.TryGetValue(a.File, out var known) ? known : SuiteBundle.Info(file),
+                                Catalog = cat,
                                 Target = targets.FirstOrDefault(t => t.Id == a.Id), Box = box, Detail = detail };
             if (row.Target == null && cat != null)
             {
@@ -754,5 +758,117 @@ internal sealed class RestoreAllDialog : Form
         }
         _pass.Box.Text = "";
         ShowResults();
+    }
+}
+
+/// <summary>Restore all's first step: opens the chosen backup off the window thread — the archive checked, then only
+/// the files its list names unpacked — with one progress line and Cancel. Cancel (Esc, the close box) stops it and
+/// removes what this run had unpacked; nothing installed is changed until the review's Restore.</summary>
+internal sealed class OpenBackupDialog : Form
+{
+    private readonly Label _line = new() { AutoSize = false, Dock = DockStyle.Fill, UseMnemonic = false, AutoEllipsis = true,
+                                            TextAlign = ContentAlignment.MiddleLeft };
+    private readonly HouseProgressBar _bar = new() { Dock = DockStyle.Bottom, Height = 6, Indeterminate = true };
+    private readonly HouseButton _cancel = DialogKit.Button("Cancel");
+    private readonly CancellationTokenSource _cts = new();
+    private readonly string _path;
+    private Task? _work;
+
+    /// <summary>The opened backup (its scratch folder now belongs to the caller); null when cancelled or refused.</summary>
+    public SuiteBundle.Opened? Opened { get; private set; }
+    public IReadOnlyDictionary<string, SuiteBundle.AppFileInfo>? Infos { get; private set; }
+    /// <summary>Why it wasn't opened (format, size or storage) — not an app's own restore answer.</summary>
+    public Exception? Error { get; private set; }
+
+    public OpenBackupDialog(string path, bool dark)
+    {
+        _path = path;
+        Text = "Restore all apps";
+        DialogKit.Style(this, dark, new Size(440, 132), sizable: false);
+        _line.Text = $"Opening {Path.GetFileName(path)}…";
+        _line.ForeColor = Theme.Fg(dark);
+        var body = new Panel { Dock = DockStyle.Fill, Padding = new Padding(18, 14, 18, 6) };
+        body.Controls.Add(_line);
+        body.Controls.Add(_bar);
+        var buttons = DialogKit.ButtonRow();
+        buttons.Controls.Add(_cancel);
+        _cancel.Click += (_, _) => RequestCancel();
+        CancelButton = _cancel;
+        FormClosing += (_, e) =>
+        {
+            if (_work is { IsCompleted: true }) return;
+            e.Cancel = true;   // stays until the work has stopped and removed its folder
+            RequestCancel();
+        };
+        FormClosed += (_, _) => _cts.Dispose();
+        Shown += async (_, _) => await RunAsync();
+        Controls.Add(body);
+        Controls.Add(buttons);
+        ResumeLayout(false);
+    }
+
+    private void RequestCancel()
+    {
+        if (_cts.IsCancellationRequested) return;
+        _cts.Cancel();
+        _cancel.Enabled = false;
+        _line.Text = "Stopping…";
+    }
+
+    private async Task RunAsync()
+    {
+        var token = _cts.Token;
+        IProgress<(int Done, int Total)> report = new Progress<(int Done, int Total)>(p =>
+        {
+            if (IsDisposed || token.IsCancellationRequested) return;
+            if (p.Done >= p.Total) { _line.Text = "Checking what it holds…"; _bar.Indeterminate = true; return; }
+            _line.Text = $"Unpacking {p.Done + 1} of {p.Total}…";
+            _bar.Indeterminate = false;
+            _bar.Value = p.Total == 0 ? 0 : (double)p.Done / p.Total;
+        });
+        var work = Task.Run(() =>
+        {
+            var opened = SuiteBundle.Open(_path, progress: (done, total) => report.Report((done, total)), token: token);
+            try
+            {
+                var infos = new Dictionary<string, SuiteBundle.AppFileInfo>(StringComparer.Ordinal);
+                foreach (var a in opened.Manifest.Apps)
+                {
+                    token.ThrowIfCancellationRequested();
+                    infos[a.File] = SuiteBundle.Info(opened.PathOf(a.File));
+                }
+                token.ThrowIfCancellationRequested();
+                return (opened, (IReadOnlyDictionary<string, SuiteBundle.AppFileInfo>)infos);
+            }
+            catch
+            {
+                try { Directory.Delete(opened.Folder, true); } catch (Exception) { }
+                throw;
+            }
+        }, token);
+        _work = work;
+        try
+        {
+            var (opened, infos) = await work;
+            if (token.IsCancellationRequested)   // Cancel pressed as it finished: keep nothing
+            {
+                try { Directory.Delete(opened.Folder, true); } catch (Exception) { }
+                throw new OperationCanceledException(token);
+            }
+            Opened = opened;
+            Infos = infos;
+            DialogResult = DialogResult.OK;
+        }
+        catch (OperationCanceledException)
+        {
+            Log.Write("restore all: opening the backup was cancelled; nothing was kept");
+            DialogResult = DialogResult.Cancel;
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"restore all: backup not opened: {ex.Message}");
+            Error = ex;
+            DialogResult = DialogResult.Abort;
+        }
     }
 }

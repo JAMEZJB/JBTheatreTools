@@ -393,7 +393,8 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.loading) return
         _state.update { it.copy(loading = true) }
         viewModelScope.launch {
-            val fresh = repo.refresh()
+            // A scheduled check stops asking once the download server says it's busy (the next one tries again).
+            val fresh = repo.refresh(stopOnBusy = scheduled)
             val launcherUpdate = repo.checkLauncherUpdate()
             lastCheck = Instant.now()
             _state.update { s ->
@@ -731,8 +732,9 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
                     busyAll = false,
                     // An app that was already installing from its own row isn't counted either way.
                     snackbar = if (count.attempted == 0) it.snackbar
-                    else if (installAll) "Installed ${count.done} of ${count.attempted}"
-                    else "Updated ${count.done} of ${count.attempted}",
+                    else (if (installAll) "Installed ${count.done} of ${count.attempted}"
+                    else "Updated ${count.done} of ${count.attempted}") +
+                        (if (count.notStarted > 0) " · ${count.notStarted} not started: the server is busy" else ""),
                 )
             }
             // The launcher goes LAST: replacing it ends this process, so every app update must be done first.
