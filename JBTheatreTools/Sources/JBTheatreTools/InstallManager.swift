@@ -1,6 +1,6 @@
 import Foundation
 import CryptoKit
-import AppKit   // NSWorkspace.runningApplications — refuse to replace a bundle that's open (audit F4)
+import AppKit   // NSWorkspace.runningApplications — refuse to replace a bundle that's open
 
 /// Outcome of integrity-checking a downloaded asset (verify-if-present): the file passed the SHA-256
 /// check, the release published no `SHA256SUMS` manifest at all, or it published one but this asset
@@ -14,7 +14,7 @@ enum VerifyResult: Equatable {
     /// SHA256SUMS exists but doesn't list this asset.
     case assetNotListed
     /// Asset listed and hash matches, but the manifest carries no suite signature — so it only proves
-    /// transport integrity, not authenticity. Accepted for explicit older-tag installs only (audit F1).
+    /// transport integrity, not authenticity. Accepted for explicit older-tag installs only.
     case unsigned
 }
 
@@ -41,7 +41,7 @@ enum InstallError: LocalizedError {
     case checksumMismatch(String)
     case unverified(reason: String)
     /// The app being updated/relocated is currently running — replacing its bundle would break the
-    /// running process mid-use (audit F4).
+    /// running process mid-use.
     case appRunning(String)
     /// Something the launcher didn't install already occupies the destination — don't destroy it (F6).
     case destinationOccupied(String)
@@ -71,7 +71,7 @@ enum InstallError: LocalizedError {
     }
 }
 
-/// Pure, unit-tested decisions behind the install-safety guards (audit F4 + F6), so the FileManager /
+/// Pure, unit-tested decisions behind the install-safety guards, so the FileManager /
 /// NSWorkspace glue that calls them stays a thin, reasoned-about layer.
 enum InstallGuard {
     /// True when `target` is one of the currently-running app bundles (path-normalised so a trailing
@@ -764,8 +764,9 @@ final class InstallManager: @unchecked Sendable {
         return nil
     }
 
-    /// Streams `url` through SHA-256 and returns the lowercase hex digest. Called from a Task that is cancelled (the
-    /// row's Cancel during "Verifying…"), it stops between 1 MB reads with a `CancellationError`.
+    /// Streams `url` through SHA-256 and returns the lowercase hex digest. When the Task it runs in is cancelled (the
+    /// row's Cancel while the download is being checked, before the install starts), it stops between 1 MB reads with a
+    /// `CancellationError`.
     static func sha256Hex(of url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }

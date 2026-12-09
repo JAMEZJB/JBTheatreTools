@@ -19,6 +19,10 @@ final class WebTriggerTests: XCTestCase {
         var lines: [String] = []
         var launchError: String?
         var lastCheck: Date? = Date().addingTimeInterval(-14 * 60)
+        /// claude.json can't be written: the launcher locks, the apps don't.
+        var sharedRefuses = false
+        /// What claude.json says the apps have.
+        var appsLock = false
 
         struct Failure: LocalizedError { let errorDescription: String? }
 
@@ -27,6 +31,7 @@ final class WebTriggerTests: XCTestCase {
                 showLock: { self.lock },
                 turnShowLockOn: { source in
                     self.lock = true
+                    if !self.sharedRefuses { self.appsLock = true }
                     self.lines.append("show lock on (\(source))")
                     let n = self.downloads
                     self.downloads = 0
@@ -50,7 +55,9 @@ final class WebTriggerTests: XCTestCase {
                     self.launched.append(key)
                 },
                 facts: { LauncherActions.Facts(showLock: self.lock, installed: 11, updates: 2, lastCheck: self.lastCheck, version: "1.36.0") },
-                log: { self.lines.append($0) })
+                log: { self.lines.append($0) },
+                showLockWarning: { self.lock && !self.appsLock ? SharedShowLock.onFailed : nil },
+                appsShowLock: { self.appsLock })
         }
     }
 
@@ -156,6 +163,47 @@ final class WebTriggerTests: XCTestCase {
         XCTAssertTrue(fake.lines.contains("show lock on (web trigger from 127.0.0.1)"))
         XCTAssertEqual(run(fake, "show-lock-on").1["summary"] as? String, "Show lock is already on")
         XCTAssertEqual(run(fake, "show-lock-off").0, 404)   // there is no "off", on purpose
+    }
+
+    func testShowLockOnThatTheAppsDidNotGetIsNotConfirmed() {
+        let fake = Fake()
+        fake.sharedRefuses = true
+        var (status, reply) = run(fake, "show-lock-on")
+        XCTAssertEqual(status, 502)
+        XCTAssertEqual(reply["ok"] as? Bool, false)
+        XCTAssertEqual(reply["error"] as? String, "Launcher locked. Couldn't turn on show lock for apps.")
+        XCTAssertEqual(reply["summary"] as? String, "Launcher locked. Couldn't turn on show lock for apps")
+        XCTAssertEqual(reply["show_lock"] as? Bool, true)
+        XCTAssertEqual(reply["apps_show_lock"] as? Bool, false)
+        XCTAssertEqual(reply["changed"] as? Bool, true)
+        XCTAssertTrue(fake.lock, "the launcher's own lock holds")
+        // Status says what the shared file says, not the local lock.
+        (status, reply) = run(fake, "status")
+        XCTAssertEqual(status, 200)
+        XCTAssertEqual(reply["show_lock"] as? Bool, true)
+        XCTAssertEqual(reply["apps_show_lock"] as? Bool, false)
+        XCTAssertEqual(reply["summary"] as? String,
+                       "Show lock on · 11 apps installed · 2 updates waiting (last check 14 min ago) · launcher 1.36.0 · Launcher locked. Couldn't turn on show lock for apps")
+        // Pressed again while it still can't be written: still not confirmed, and nothing claims a change.
+        (status, reply) = run(fake, "show-lock-on")
+        XCTAssertEqual(status, 502)
+        XCTAssertEqual(reply["changed"] as? Bool, false)
+        // The file can be written again: the next press gets it to the apps.
+        fake.sharedRefuses = false
+        (status, reply) = run(fake, "show-lock-on")
+        XCTAssertEqual(status, 200)
+        XCTAssertEqual(reply["summary"] as? String, "Show lock is on, now for the apps too")
+        XCTAssertEqual(run(fake, "status").1["apps_show_lock"] as? Bool, true)
+        XCTAssertEqual(run(fake, "show-lock-on").1["summary"] as? String, "Show lock is already on")
+    }
+
+    func testStatusReportsTheAppsLockFromTheFile() {
+        let fake = Fake()
+        XCTAssertEqual(run(fake, "status").1["apps_show_lock"] as? Bool, false)
+        fake.appsLock = true   // set in Stagehand or an app; the launcher's own lock is off
+        let reply = run(fake, "status").1
+        XCTAssertEqual(reply["show_lock"] as? Bool, false)
+        XCTAssertEqual(reply["apps_show_lock"] as? Bool, true)
     }
 
     func testOpenStartsTheFullEditionFirst() {

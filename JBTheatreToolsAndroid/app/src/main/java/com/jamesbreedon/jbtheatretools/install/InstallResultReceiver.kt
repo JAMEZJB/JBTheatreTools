@@ -8,7 +8,8 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 
 /**
- * Where a `PackageInstaller` session reports back.
+ * Where a `PackageInstaller` session reports back — and a `PackageInstaller.uninstall`, whose answer arrives the same
+ * way (its confirmation dialog is started from here too).
  *
  * A session can finish three ways: it succeeds, it fails, or (Android 10–13, and for any app the
  * launcher doesn't own the update of) it asks for the system's confirmation dialog first — which is
@@ -60,6 +61,8 @@ class InstallResultReceiver : BroadcastReceiver() {
     companion object {
         const val EXTRA_SESSION_KEY = "com.jamesbreedon.jbtheatretools.SESSION_KEY"
         const val EXTRA_UNATTENDED = "com.jamesbreedon.jbtheatretools.UNATTENDED"
+        /** A `PackageInstaller.uninstall` answer (same states: SUCCEEDED = removed, CANCELLED = the dialog was cancelled). */
+        const val ACTION_UNINSTALL_STATUS = "com.jamesbreedon.jbtheatretools.UNINSTALL_STATUS"
 
         private val _events = MutableSharedFlow<Event>(replay = 0, extraBufferCapacity = 32)
         val events: SharedFlow<Event> = _events

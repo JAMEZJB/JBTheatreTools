@@ -25,3 +25,7 @@ public static class DiskSpace
             ? null
             : $"Not enough disk space — needs about {ByteSize.Format(required)}, {ByteSize.Format(free)} free.";
 }
+
+/// <summary>The drive hasn't room for the install: an I/O problem on this PC, never a sign of a bad file (so the command
+/// line doesn't report it as rejected), and not worth an automatic retry either.</summary>
+public sealed class NotEnoughDiskSpaceException(string message) : IOException(message);

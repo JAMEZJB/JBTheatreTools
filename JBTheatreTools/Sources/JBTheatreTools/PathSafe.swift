@@ -1,7 +1,7 @@
 import Foundation
 
 /// Sanitises an API-supplied string (a release tag or asset name) before it's used as ONE local
-/// filename component (audit F8). Real GitHub tags obey refname rules, but the relay returns whatever
+/// filename component. Real GitHub tags obey refname rules, but the relay returns whatever
 /// JSON it emits — a hostile relay could answer `"tag_name": "../../Library/LaunchAgents/x"` and steer a
 /// cache write outside the caches dir (before verification runs). This keeps only `[A-Za-z0-9._-+]`,
 /// maps everything else (incl. `/` and `\`) to `_`, and never lets the result start with `.` — so no

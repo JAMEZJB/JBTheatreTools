@@ -2,7 +2,7 @@ namespace JBTheatreTools;
 
 /// <summary>
 /// Helpers for installing a heavy "Full" app that ships as a one-dir PyInstaller build inside a .zip
-/// (a single-file .exe would be huge and slow to start). Contract (controller-owned Full CI): the zip has
+/// (a single-file .exe would be huge and slow to start). Contract (what the Full release builds produce): the zip has
 /// one top-level "&lt;App&gt; &lt;Variant&gt;/" folder with "&lt;App&gt; &lt;Variant&gt;.exe" at its root and
 /// PyInstaller's <c>_internal/</c> alongside (which holds DLLs/pyd, never an .exe).
 ///

@@ -53,7 +53,7 @@ public sealed class SettingsDialog : Form
     private readonly HouseTextField _serverPassField = new();
     private TextBox _serverPass => _serverPassField.Box;
     private readonly Label _serverHint = new();    // forgiving-entry note (case & spaces don't matter)
-    private readonly Label _serverRelay = new();   // read-only effective relay host (audit F2)
+    private readonly Label _serverRelay = new();   // read-only effective relay host
     private readonly HouseButton _serverSave = new() { AutoSize = true };
     private readonly HouseButton _serverRemove = new() { AutoSize = true };
     private readonly HouseComboBox _updateMode = new();
@@ -220,7 +220,8 @@ public sealed class SettingsDialog : Form
         _serverSave.Click += (_, _) =>
         {
             var pass = _serverPass.Text.Trim();
-            if (pass.Length == 0 || AuthClient.ResolveServerUrl(_settings, _downloadServer) == null) return;
+            // Normalised first: one that is empty once normalised (spaces or punctuation only) would never be sent.
+            if (!DownloadAccess.IsUsablePassphrase(pass) || AuthClient.ResolveServerUrl(_settings, _downloadServer) == null) return;
             TokenStore.SaveServerPass(pass);
             _serverPass.Clear();
             UpdateServerState();
@@ -239,7 +240,7 @@ public sealed class SettingsDialog : Form
         // Forgiving-entry note: the passphrase is normalised (case- and spacing-insensitive) before it's sent.
         _serverHint.Text = "Capitalisation and spaces don't matter — type the phrase however you like.";
 
-        // Surface the effective relay host read-only (audit F2), so a non-default override is visible.
+        // Surface the effective relay host read-only, so a non-default override is visible.
         var relay = AuthClient.ResolveServerUrl(_settings, _downloadServer);
         _serverRelay.Text = Uri.TryCreate(relay, UriKind.Absolute, out var relayUri) ? $"Relay: {relayUri.Host}" : "";
 

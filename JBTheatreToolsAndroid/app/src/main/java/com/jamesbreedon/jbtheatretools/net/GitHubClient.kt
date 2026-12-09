@@ -41,7 +41,10 @@ data class ReleaseInfo(
 class DownloadCancelledException : IOException("Download cancelled")
 
 class GitHubException(val kind: Kind, message: String) : IOException(message) {
-    /** [NEEDS_PASSPHRASE]: a 401 on a request that carried no credential (the passphrase would be needed). */
+    /**
+     * [NEEDS_PASSPHRASE]: a 401 from the download server itself on a request that carried no credential (the passphrase
+     * would be needed). A 403, a rate limit, or anything the storage host says after the redirect is [HTTP].
+     */
     enum class Kind { NO_RELEASE, NOT_ACCESSIBLE, UNAUTHORIZED, NEEDS_PASSPHRASE, HTTP, ASSET_NOT_FOUND, BAD_RESPONSE, BAD_URL }
 
     companion object {
@@ -52,6 +55,18 @@ class GitHubException(val kind: Kind, message: String) : IOException(message) {
 
         /** A refusal: worded by whether the request carried a credential (no sign-out either way). */
         fun refused(sentCredential: Boolean) = if (sentCredential) unauthorized() else needsPassphrase()
+
+        /**
+         * What an HTTP [code] other than 200 / a redirect means. Only a 401 from the download server ITSELF ([fromServer])
+         * to a client that sent no credential ([toRelay] true) asks for the passphrase; the same 401 with a credential
+         * (or direct to GitHub) is "not accepted". Everything else — a 403, a 429, and any answer from the storage host
+         * after the redirect — is a plain HTTP error. The same rule as the macOS and Windows launchers.
+         */
+        fun forStatus(code: Int, sentCredential: Boolean, toRelay: Boolean, fromServer: Boolean): GitHubException = when {
+            code == 401 && fromServer && !sentCredential && toRelay -> needsPassphrase()
+            code == 401 && fromServer -> unauthorized()
+            else -> http(code)
+        }
         fun http(code: Int) = GitHubException(Kind.HTTP, "The server returned HTTP $code.")
         fun assetNotFound(name: String) = GitHubException(Kind.ASSET_NOT_FOUND, "Release has no asset named “$name”.")
         fun badResponse() = GitHubException(Kind.BAD_RESPONSE, "Unexpected response from the release feed.")
@@ -99,7 +114,9 @@ class GitHubClient private constructor(
          */
         fun server(serverBase: String, passphrase: String): GitHubClient {
             val base = serverBase.trim().trimEnd('/')
+            // Normalised FIRST: a passphrase that is empty after that is no passphrase, never Basic "suite:".
             val pass = Passphrase.normalize(passphrase)
+            if (pass.isEmpty()) return anonymous(base)
             val basic = Base64.getEncoder().encodeToString("suite:$pass".toByteArray(Charsets.UTF_8))
             AppLog.current?.registerSecret(passphrase)
             AppLog.current?.registerSecret(pass)
@@ -114,7 +131,7 @@ class GitHubClient private constructor(
 
         /**
          * The download server with NO Authorization header: it serves full releases (not development builds) to
-         * anyone. A request it refuses comes back as [GitHubException.Kind.NEEDS_PASSPHRASE].
+         * anyone. A 401 from it comes back as [GitHubException.Kind.NEEDS_PASSPHRASE].
          */
         fun anonymous(serverBase: String): GitHubClient =
             GitHubClient(serverBase.trim().trimEnd('/'), null, anonymousServer = true)
@@ -124,6 +141,10 @@ class GitHubClient private constructor(
 
     /** Whether requests carry a credential (the passphrase or a token). */
     val sendsCredential: Boolean get() = authValue != null
+
+    /** An HTTP [code] from the download server itself (or GitHub), as an exception — see [GitHubException.forStatus]. */
+    private fun statusError(code: Int): GitHubException =
+        GitHubException.forStatus(code, sendsCredential, toRelay = isRelay, fromServer = true)
 
     /** Words for the log: how this client reaches the release feed. Never a credential. */
     private val mode: String
@@ -178,9 +199,8 @@ class GitHubClient private constructor(
         try {
             when (val code = conn.responseCode.also { traced("latest release of $owner/$repo", conn, t0, it) }) {
                 200 -> Unit
-                401, 403 -> throw GitHubException.refused(sendsCredential)
                 404 -> throw GitHubException.noRelease()
-                else -> throw GitHubException.http(code)
+                else -> throw statusError(code)
             }
             val body = readBody(conn)
             return try {
@@ -214,7 +234,7 @@ class GitHubClient private constructor(
                 throw e
             }) {
                 200 -> Unit
-                401 -> { traced("releases of $owner/$repo page $page", conn, t0, code); throw GitHubException.refused(sendsCredential) }
+                401 -> { traced("releases of $owner/$repo page $page", conn, t0, code); throw statusError(code) }
                 404 -> {
                     traced("releases of $owner/$repo page $page", conn, t0, code)
                     AppLog.current?.debug("github", "$owner/$repo: 404, this credential can't see the repository, so the app is hidden")
@@ -309,11 +329,15 @@ class GitHubClient private constructor(
                     carryAuth = false
                     continue
                 }
-                when (code) {
-                    200 -> Unit
-                    401, 403 -> throw GitHubException.refused(sendsCredential)
-                    404 -> throw GitHubException.assetNotFound("asset $assetId")
-                    else -> throw GitHubException.http(code)
+                when {
+                    code == 200 -> Unit
+                    // The storage host after the redirect: its refusal is never about the passphrase.
+                    !carryAuth -> {
+                        AppLog.current?.warn("download", "${AppLog.hostPath(target)} answered HTTP $code instead of the file")
+                        throw GitHubException.http(code)
+                    }
+                    code == 404 -> throw GitHubException.assetNotFound("asset $assetId")
+                    else -> throw statusError(code)
                 }
                 val total = conn.contentLengthLong
                 val label = name ?: dest.name

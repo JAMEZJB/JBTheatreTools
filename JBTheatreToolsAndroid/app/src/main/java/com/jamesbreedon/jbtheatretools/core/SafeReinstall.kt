@@ -1,5 +1,9 @@
 package com.jamesbreedon.jbtheatretools.core
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -26,12 +30,15 @@ data class StagedBuild(
  *
  *   PREPARE  the exact release and Android build the confirmation showed, downloaded privately (space checked)
  *   VERIFY   size, the suite-signed checksum list, the SHA-256, the suite certificate and the package
- *   CONFIRM  the installed version, the install permission, show lock and Development builds are as they were
- *   REMOVE   Android's own uninstall dialog (the app is gone only once it says so)
+ *   CONFIRM  with the launcher in front (Android drops a dialog asked for from the background): the installed
+ *            version, the install permission, show lock and Development builds are as they were
+ *   REMOVE   Android's own uninstall dialog, and its answer (the app is gone only once it says so)
  *   INSTALL  the verified bytes
  *
- * Anything that stops before REMOVE leaves the installed app exactly as it was ([Outcome.Kept]). An install that
- * doesn't finish after the removal keeps the verified build for a retry ([Outcome.NotInstalled]).
+ * Anything that stops before REMOVE leaves the installed app exactly as it was ([Outcome.Kept]). Once Android has been
+ * asked to remove the app, nothing cancels the rest: leaving the screen can't stop it halfway. An install that doesn't
+ * finish after the removal keeps the verified build for a retry ([Outcome.NotInstalled]); so does a removal Android
+ * never answered while the app is still there ([Outcome.Unanswered]) — a build is only deleted on a real answer.
  */
 class SafeReinstall(
     private val resolver: Resolver,
@@ -89,11 +96,26 @@ class SafeReinstall(
         suspend fun verify(plan: Plan, target: Target, staged: StagedBuild): StagedBuild
     }
 
+    /** Android's answer to the removal request. */
+    enum class Removal {
+        /** It says the app is removed (or the app is plainly gone). */
+        REMOVED,
+        /** It says the app was not removed: the dialog was cancelled, or the removal failed. */
+        NOT_REMOVED,
+        /** No answer in the time allowed (the dialog may still be on screen). */
+        NO_ANSWER,
+    }
+
     interface Device {
         fun snapshot(appId: String): Snapshot
+        /**
+         * Suspends until the launcher is in front (a dialog started from the background is dropped by Android 10+), a
+         * Cancel or show lock turns up, or it gives up. False only when it gave up waiting.
+         */
+        suspend fun awaitForeground(appId: String): Boolean
+        /** Asks Android to remove the app; its answer comes from [awaitRemoval]. Throws when it can't even ask. */
         fun requestRemoval(plan: Plan)
-        /** True once the app is gone; false when it is still installed (the uninstall dialog was cancelled). */
-        suspend fun awaitRemoval(appId: String): Boolean
+        suspend fun awaitRemoval(appId: String): Removal
         suspend fun install(plan: Plan, staged: StagedBuild): InstallResult
         fun discard(staged: StagedBuild)
     }
@@ -101,11 +123,26 @@ class SafeReinstall(
     sealed class Outcome {
         data class Installed(val tag: String) : Outcome()
 
-        /** Stopped before anything was removed: the installed app is untouched. */
+        /**
+         * Stopped before anything was removed: the installed app is untouched. ([Why.REINSTALLED]: a retry found the
+         * app installed again some other way, so there was nothing left to do.)
+         */
         data class Kept(val why: Why, val reason: String) : Outcome()
 
         /** The app was removed but [staged] didn't install: the app is NOT installed now; [staged] is kept for a retry. */
         data class NotInstalled(val staged: StagedBuild, val reason: String, val result: InstallResult?) : Outcome()
+
+        /**
+         * Android was asked to remove the app and never answered; the app is still installed. [staged] is kept: if the
+         * app turns out to be gone later (an OK on a dialog still on screen), it is offered to install.
+         */
+        data class Unanswered(val staged: StagedBuild, val reason: String) : Outcome()
+
+        /**
+         * The app is not installed and the kept build is missing or no longer the one that was checked: it has been
+         * deleted, and the version has to be downloaded again.
+         */
+        data class Lost(val tag: String, val reason: String) : Outcome()
     }
 
     enum class Why {
@@ -115,8 +152,10 @@ class SafeReinstall(
         CANCELLED,
         /** The installed version, the install permission, show lock or Development builds changed meanwhile. */
         CHANGED,
-        /** Android's uninstall dialog was cancelled. */
+        /** Android didn't remove it: its dialog was cancelled, the removal failed, or it couldn't be asked. */
         NOT_REMOVED,
+        /** A retry found the app installed again some other way: the kept build is no longer needed. */
+        REINSTALLED,
     }
 
     suspend fun run(plan: Plan): Outcome {
@@ -141,40 +180,84 @@ class SafeReinstall(
             return Outcome.Kept(if (isCancellation(e)) Why.CANCELLED else Why.REFUSED, describe(e))
         }
 
-        // CONFIRM: just before Android is asked to remove anything.
-        onStep(Step.CONFIRM)
-        changedSince(plan, device.snapshot(plan.appId))?.let { (why, reason) ->
+        // CONFIRM: just before Android is asked to remove anything, with the launcher in front.
+        try {
+            onStep(Step.CONFIRM)
+            if (!device.awaitForeground(plan.appId)) {
+                device.discard(verified)
+                return Outcome.Kept(
+                    Why.NOT_REMOVED,
+                    "JB Theatre Tools wasn't open to ask Android, so nothing was removed: " +
+                        "${plan.name} is still at ${VersionCompare.display(plan.from)}",
+                )
+            }
+            changedSince(plan, device.snapshot(plan.appId))?.let { (why, reason) ->
+                device.discard(verified)
+                return Outcome.Kept(why, reason)
+            }
+            // The last moment a cancelled caller can still stop it with nothing removed.
+            currentCoroutineContext().ensureActive()
+        } catch (e: CancellationException) {
             device.discard(verified)
-            return Outcome.Kept(why, reason)
+            throw e
         }
 
-        // REMOVE: Android asks the person; only a confirmed removal goes on.
-        onStep(Step.REMOVE)
-        device.requestRemoval(plan)
-        val removed = try { device.awaitRemoval(plan.appId) } catch (e: CancellationException) {
-            device.discard(verified); throw e
-        }
-        if (!removed) {
-            device.discard(verified)
-            return Outcome.Kept(Why.NOT_REMOVED, "${plan.name} was not removed, so it's still at ${VersionCompare.display(plan.from)}")
-        }
-        return installRemoved(plan, verified)
+        // REMOVE + INSTALL: once Android has been asked, nothing cancels the rest.
+        return withContext(NonCancellable) { removeThenInstall(plan, verified) }
     }
 
-    /** Another try at a build kept by [Outcome.NotInstalled] (the app is still not installed). */
-    suspend fun retry(plan: Plan, staged: StagedBuild): Outcome = installRemoved(plan, staged)
+    /** Another try at a build kept by [Outcome.NotInstalled] or [Outcome.Unanswered] (the app is not installed). */
+    suspend fun retry(plan: Plan, staged: StagedBuild): Outcome = withContext(NonCancellable) { installRemoved(plan, staged) }
 
-    /** INSTALL, with the app already gone: anything short of installed keeps [staged]. */
+    private suspend fun removeThenInstall(plan: Plan, verified: StagedBuild): Outcome {
+        onStep(Step.REMOVE)
+        try {
+            device.requestRemoval(plan)
+        } catch (e: Exception) {
+            device.discard(verified)
+            return Outcome.Kept(if (isCancellation(e)) Why.CANCELLED else Why.REFUSED, describe(e))
+        }
+        val answer = device.awaitRemoval(plan.appId)
+        // Whatever the answer said, an app that is gone is gone: the checked build installs.
+        if (answer == Removal.REMOVED || device.snapshot(plan.appId).installedVersion == null) {
+            return installRemoved(plan, verified)
+        }
+        return when (answer) {
+            Removal.NO_ANSWER -> Outcome.Unanswered(
+                verified,
+                "Android hasn't answered yet, so ${plan.name} is still at ${VersionCompare.display(plan.from)}",
+            )
+            else -> {
+                device.discard(verified)
+                Outcome.Kept(Why.NOT_REMOVED, "${plan.name} was not removed, so it's still at ${VersionCompare.display(plan.from)}")
+            }
+        }
+    }
+
+    /** INSTALL, with the app already gone: anything short of installed keeps [staged] (unless it's unusable). */
     private suspend fun installRemoved(plan: Plan, staged: StagedBuild): Outcome {
         val now = device.snapshot(plan.appId)
         if (now.installedVersion != null) {
             // Installed again some other way meanwhile: the kept build is no longer needed.
             device.discard(staged)
-            return Outcome.Kept(Why.CHANGED, "${plan.name} is installed again (${VersionCompare.display(now.installedVersion)})")
+            return Outcome.Kept(Why.REINSTALLED, "${plan.name} is installed again (${VersionCompare.display(now.installedVersion)})")
+        }
+        // The bytes Android gets are the bytes that were checked: a kept build that is missing or changed can never
+        // install, so it is deleted rather than offered again for ever.
+        if (!intact(staged)) {
+            device.discard(staged)
+            return Outcome.Lost(
+                staged.tag,
+                "the checked ${VersionCompare.display(staged.tag)} was missing or had changed, so it was deleted — download it again",
+            )
         }
         when {
             now.showLock -> return Outcome.NotInstalled(staged, "show lock is on", null)
             !now.canInstall -> return Outcome.NotInstalled(staged, "JB Theatre Tools isn't allowed to install apps", null)
+        }
+        // Android's install dialog is dropped from the background too.
+        if (!device.awaitForeground(plan.appId)) {
+            return Outcome.NotInstalled(staged, "JB Theatre Tools wasn't open to ask Android", null)
         }
         onStep(Step.INSTALL)
         val result = try { device.install(plan, staged) } catch (e: CancellationException) { throw e } catch (e: Exception) {
@@ -192,6 +275,12 @@ class SafeReinstall(
     }
 
     companion object {
+        /** The kept file is there and still hashes to what was verified. */
+        fun intact(staged: StagedBuild): Boolean {
+            val sha = staged.sha256 ?: return false
+            return staged.file.isFile && runCatching { Sha256Sums.hexEquals(Sha256Sums.sha256Hex(staged.file), sha) }.getOrDefault(false)
+        }
+
         /** Why [plan] must not go on to a removal now, or null when everything is as it was when it was asked. */
         fun changedSince(plan: Plan, now: Snapshot): Pair<Why, String>? = when {
             now.cancelRequested -> Why.CANCELLED to "cancelled"

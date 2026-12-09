@@ -355,7 +355,7 @@ struct ContentView: View {
     private var banners: some View {
         if let v = state.launcherUpdateAvailable { launcherBanner(v) }
         if let v = state.launcherWhatsNew { whatsNewBanner(v) }
-        if state.showLock { lockBanner }
+        if state.showLock || state.showLockWarning != nil { lockBanner }
         if !state.hasCredentials { credentialsBanner }
     }
 
@@ -368,7 +368,9 @@ struct ContentView: View {
             if state.hasCredentials, state.noAppsAccessible {
                 banner(authMode == .token
                         ? "This token can’t access any apps. Check the token’s repository access in Settings, or ask whoever set up your access."
-                        : "No apps are reachable right now. Check the passphrase in Settings, or ask whoever set up your access.",
+                        : state.hasServerAuth
+                            ? "No apps are reachable through the download server right now. Check the passphrase in Settings, or press Refresh to try again."
+                            : "No apps are reachable through the download server right now. Press Refresh to try again, or ask whoever set up your access.",
                        systemImage: "lock.fill", tint: .jbWarn)
                 Spacer()
             } else if !state.hasVisibleRows {
@@ -404,21 +406,35 @@ struct ContentView: View {
         .bannerTint(.jbText3)
     }
 
-    /// Show lock is on: nothing installs, updates or uninstalls until it's turned off.
+    /// Show lock is on: nothing installs, updates or uninstalls until it's turned off. When claude.json couldn't be
+    /// written, the banner says the apps don't have the launcher's lock (warning colour) and offers Retry.
     private var lockBanner: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "lock.fill").foregroundStyle(Color.jbInfo)
+        let warning = state.showLockWarning
+        let tint: Color = warning != nil ? .jbWarn : .jbInfo
+        return HStack(spacing: 10) {
+            Image(systemName: warning != nil ? "exclamationmark.triangle.fill" : "lock.fill").foregroundStyle(tint)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Show lock is on").font(JBFont.status).foregroundStyle(Color.jbInfo)
-                Text("Installs, updates and uninstalls are paused. Launching still works.")
-                    .font(JBFont.small).foregroundStyle(Color.jbText2)
+                Text(warning ?? "Show lock is on").font(JBFont.status).foregroundStyle(tint)
+                    .fixedSize(horizontal: false, vertical: true)
+                if state.showLock {
+                    Text(warning != nil ? "Installs, updates and uninstalls are paused here. Launching still works."
+                                        : "Installs, updates and uninstalls are paused. Launching still works.")
+                        .font(JBFont.small).foregroundStyle(Color.jbText2)
+                }
             }
             Spacer()
-            Button("Turn Off") { state.requestShowLock(false) }
-                .buttonStyle(.jbPrimary)   // the confirm behind it keeps the lock on by default
+            if warning != nil {
+                Button("Retry") { state.retrySharedShowLock() }
+                    .buttonStyle(.jbSecondary)
+                    .help("Write show lock for the apps again")
+            }
+            if state.showLock {
+                Button("Turn Off") { state.requestShowLock(false) }
+                    .buttonStyle(.jbPrimary)   // the confirm behind it keeps the lock on by default
+            }
         }
         .padding(12)
-        .bannerTint(.jbInfo)
+        .bannerTint(tint)
     }
 
     /// Once, after the launcher itself has been updated.
@@ -509,7 +525,7 @@ struct ContentView: View {
                 Text(state.credentialsPrompt).font(JBFont.status).foregroundStyle(Color.jbWarn)
                 Text(authMode == .token
                      ? "Settings → paste a fine-grained PAT (Contents: read)."
-                     : "Settings → enter the suite passphrase (ask whoever set up your access).")
+                     : "Update JB Theatre Tools, or choose GitHub token under Settings → Download access.")
                     .font(JBFont.small).foregroundStyle(Color.jbText2)
             }
             Spacer()
@@ -1391,8 +1407,8 @@ struct AppRowView: View, Equatable {
             if row.busy && row.cancellable {
                 Button("Cancel") { state.cancelDownload(row.id) }
                     .buttonStyle(.jbSecondary)
-                    .help("Stop this download")
-                    .accessibilityLabel("Cancel downloading \(row.displayName)")
+                    .help(CancelWords.tip(checking: row.installing))
+                    .accessibilityLabel(CancelWords.label(checking: row.installing, name: row.displayName))
             } else if !locked {
                 // Install / Update / Retry — depends on the checked status. Show lock offers none of them, and a
                 // held app offers no Update / Retry (that would move it off its version).
@@ -1493,7 +1509,7 @@ struct AppIconImage: View {
     var size: CGFloat = 40
 
     /// `NSWorkspace.icon(forFile:)` is a comparatively heavy call; cache the result per path so a redraw
-    /// (e.g. during a download) doesn't re-resolve it every time (audit F12). A path's icon is stable for
+    /// (e.g. during a download) doesn't re-resolve it every time. A path's icon is stable for
     /// the session; a reinstall reuses the same path, which is fine.
     private static let iconCache = NSCache<NSString, NSImage>()
     private static func installedIcon(_ path: String) -> NSImage {
@@ -1562,7 +1578,7 @@ struct AppIconImage: View {
         }
     }
 
-    /// Cache decoded bundled icons too (audit F12 cached only the installed-app icon) — otherwise a
+    /// Cache decoded bundled icons too (not only the installed-app icon) — otherwise a
     /// not-installed row re-reads and re-decodes its PNG from the app bundle on every redraw, which during
     /// a drag-reorder (all rows redraw per frame) stutters the main thread.
     private static let bundledCache = NSCache<NSString, NSImage>()
@@ -1776,8 +1792,8 @@ struct AppGridTile: View, Equatable {
                 }
                 .buttonStyle(.jbIcon)
                 .padding(5)
-                .help("Stop this download")
-                .accessibilityLabel("Cancel downloading \(row.displayName)")
+                .help(CancelWords.tip(checking: row.installing))
+                .accessibilityLabel(CancelWords.label(checking: row.installing, name: row.displayName))
             }
         }
         .overlay {
@@ -1912,5 +1928,17 @@ private struct UninstallConfirmation: ViewModifier {
         let size = footprint.bytes > 0 ? " (\(ByteSize.format(footprint.bytes)))" : ""
         return base + "\n\n“Uninstall and Remove Its Data” also moves its settings, logs and cache\(size) to the Bin. "
             + "Files you saved are kept."
+    }
+}
+
+/// Cancel's words: a download in flight, or (once it has arrived) the check before the install starts.
+enum CancelWords {
+    static func tip(checking: Bool) -> String {
+        checking ? "Stop before it installs: the download is discarded and the installed version stays"
+                 : "Stop this download"
+    }
+
+    static func label(checking: Bool, name: String) -> String {
+        checking ? "Cancel installing \(name)" : "Cancel downloading \(name)"
     }
 }

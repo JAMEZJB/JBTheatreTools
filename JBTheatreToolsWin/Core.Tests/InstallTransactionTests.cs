@@ -204,4 +204,43 @@ public sealed class InstallTransactionTests : IDisposable
         var problem = InstallTransaction.ExpandedSizeProblem(entries, declared, free);
         if (expected == null) Assert.Null(problem); else Assert.Contains(expected, problem);
     }
+
+    /// <summary>A ZIP whose directory says it unpacks to far more than any drive holds (4,000 entries of just under
+    /// 4 GB each, about 17 TB), though every entry is empty: the sizes are written into the central directory only.</summary>
+    private string ZipClaimingMoreThanAnyDrive()
+    {
+        string path = Path.Combine(root, Guid.NewGuid().ToString("N") + ".zip");
+        using (var archive = System.IO.Compression.ZipFile.Open(path, System.IO.Compression.ZipArchiveMode.Create))
+        {
+            archive.CreateEntry("Demo.exe", System.IO.Compression.CompressionLevel.NoCompression);
+            for (int i = 0; i < 4000; i++) archive.CreateEntry($"data/placeholder-{i}.bin", System.IO.Compression.CompressionLevel.NoCompression);
+        }
+        var bytes = File.ReadAllBytes(path);
+        int patched = 0;
+        for (int i = 0; i + 46 <= bytes.Length; i++)
+        {
+            // Central directory file header: signature 0x02014b50, uncompressed size at offset 24.
+            if (bytes[i] != 0x50 || bytes[i + 1] != 0x4b || bytes[i + 2] != 0x01 || bytes[i + 3] != 0x02) continue;
+            int nameLength = BitConverter.ToUInt16(bytes, i + 28);
+            if (System.Text.Encoding.UTF8.GetString(bytes, i + 46, nameLength).StartsWith("data/"))
+            {
+                BitConverter.GetBytes(0xFFFF_FFFEu).CopyTo(bytes, i + 24);
+                patched++;
+            }
+        }
+        Assert.Equal(4000, patched);
+        File.WriteAllBytes(path, bytes);
+        return path;
+    }
+
+    [Fact]
+    public void NoRoomOnTheDriveIsADiskErrorNotABadFile()
+    {
+        var error = Assert.Throws<NotEnoughDiskSpaceException>(() => InstallTransaction.Install(AppDir, "demo",
+            ZipClaimingMoreThanAnyDrive(), "Demo.zip", "Demo", _ => throw new Exception("must not commit"), expandedMax: long.MaxValue));
+        Assert.IsAssignableFrom<IOException>(error);              // the command line's "failed", never "rejected"
+        Assert.IsNotType<InvalidDataException>(error);
+        Assert.StartsWith("Not enough disk space", error.Message);
+        AssertOldIntact();
+    }
 }

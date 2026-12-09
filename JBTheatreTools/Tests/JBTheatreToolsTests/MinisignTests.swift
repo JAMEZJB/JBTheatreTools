@@ -2,7 +2,7 @@ import XCTest
 @testable import JBTheatreTools
 
 /// Signature verification against the REAL signed manifest from the public JBTheatreTools v1.15.0
-/// release (Fixtures/SHA256SUMS + .minisig, signed offline by the controller with the suite key), so
+/// release (Fixtures/SHA256SUMS + .minisig, signed offline with the suite key), so
 /// these prove interoperability with the actual signing side — not just self-consistency.
 final class MinisignTests: XCTestCase {
     private let release = "JBTheatreTools v1.15.0"
@@ -23,7 +23,7 @@ final class MinisignTests: XCTestCase {
 
     func testParseExtractsFields() throws {
         let sig = try Minisign.parse(minisig)
-        XCTAssertTrue(sig.prehashed, "controller signs in minisign's default \"ED\" mode (Ed25519 over BLAKE2b-512)")
+        XCTAssertTrue(sig.prehashed, "releases are signed in minisign's default \"ED\" mode (Ed25519 over BLAKE2b-512)")
         XCTAssertEqual(sig.trustedComment, release)
         XCTAssertEqual(sig.signature.count, 64)
         XCTAssertEqual(sig.globalSignature.count, 64)

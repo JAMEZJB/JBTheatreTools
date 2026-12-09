@@ -1,6 +1,6 @@
 import Foundation
 
-/// Guards the download-relay URL (audit F2).
+/// Guards the download-relay URL.
 ///
 /// The built-in relay URL lives in the catalog and is trusted. There is also a user-INVISIBLE emergency
 /// override (`theatre.serverURL` in defaults) so a machine on an old build can be repointed if the relay

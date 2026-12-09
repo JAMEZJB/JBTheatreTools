@@ -130,7 +130,7 @@ class DownloadCeilingClientTest {
         thread.join(2_000)
     }
 
-    private fun refused(assetId: Long) {
+    private fun refused(assetId: Long, announced: Boolean) {
         val dest = File.createTempFile("sig", ".minisig").apply { delete(); deleteOnExit() }
         try {
             GitHubClient.anonymous(base).downloadAsset("o", "r", assetId, dest,
@@ -140,16 +140,21 @@ class DownloadCeilingClientTest {
             assertTrue(e.message!!.startsWith("SHA256SUMS.minisig is "))
             assertTrue(e.message!!.contains("a signature can be"))
         }
-        // Never more than the ceiling on disk.
-        assertTrue(!dest.exists() || dest.length() <= DownloadLimits.SIGNATURE_MAX)
+        if (announced) {
+            // Refused on the announced size, before a byte was written: no file at all.
+            assertFalse("nothing written for an announced oversize", dest.exists())
+        } else {
+            // Stopped while streaming: never more than the ceiling on disk.
+            assertTrue(!dest.exists() || dest.length() <= DownloadLimits.SIGNATURE_MAX)
+        }
         dest.delete()
     }
 
     @Test fun anAnnouncedOversizeIsRefusedBeforeWriting() {
-        refused(2)
+        refused(2, announced = true)
     }
 
     @Test fun anUnannouncedOversizeIsStoppedWhileStreaming() {
-        refused(3)
+        refused(3, announced = false)
     }
 }

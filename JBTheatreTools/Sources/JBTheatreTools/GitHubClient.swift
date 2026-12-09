@@ -37,7 +37,7 @@ enum GitHubError: LocalizedError {
     case assetNotFound(String)
     case badResponse
     /// The request URL couldn't be formed (e.g. a malformed relay base). Guards against a force-unwrap
-    /// crash on a bad `apiBase` (audit F2).
+    /// crash on a bad `apiBase`.
     case badURL
 
     var errorDescription: String? {
@@ -120,7 +120,7 @@ final class GitHubClient: NSObject, @unchecked Sendable {
 
     /// A `URLSession` with a delegate strongly retains that delegate (this client) until it's invalidated;
     /// AppState builds a fresh client per refresh/install/self-check, so without this each client + its
-    /// session + connection pool would live for the whole process (audit F7). Only touch `session` if it
+    /// session + connection pool would live for the whole process. Only touch `session` if it
     /// was actually created (don't spin one up just to tear it down).
     deinit { if sessionCreated { session.finishTasksAndInvalidate() } }
 
@@ -138,17 +138,22 @@ final class GitHubClient: NSObject, @unchecked Sendable {
     /// (fixed username "suite" + the suite passphrase). The relay injects its own GitHub token
     /// server-side and passes responses through — including the 302 to S3, which we follow with the
     /// Authorization header stripped exactly as in direct mode.
-    init(serverBase: String, passphrase: String) {
+    init(serverBase: String, passphrase: String?) {
         var base = serverBase.trimmingCharacters(in: .whitespacesAndNewlines)
         while base.hasSuffix("/") { base.removeLast() }
         apiBase = base
         // Normalise the passphrase before auth so entry is case- and spacing-insensitive; the relay
-        // recognises the same normalised phrases. (An empty result — e.g. all-punctuation — just won't match.)
-        let pass = Passphrase.normalize(passphrase)
-        authValue = "Basic " + Data("suite:\(pass)".utf8).base64EncodedString()
-        mode = "through the download server (passphrase)"
+        // recognises the same normalised phrases. Nothing left after normalising (empty, or spaces and punctuation
+        // only) counts as no passphrase: the request goes without a credential, never as an empty one.
         AppLog.shared.registerSecret(passphrase)
-        AppLog.shared.registerSecret(pass)
+        if let pass = Passphrase.usable(passphrase) {
+            authValue = "Basic " + Data("suite:\(pass)".utf8).base64EncodedString()
+            mode = "through the download server (passphrase)"
+            AppLog.shared.registerSecret(pass)
+        } else {
+            authValue = nil
+            mode = "through the download server (no passphrase)"
+        }
         super.init()
     }
 
@@ -277,7 +282,8 @@ final class GitHubClient: NSObject, @unchecked Sendable {
     /// Downloads a release asset by id to `dest`, reporting fractional progress (0…1). Cancelling the calling Task
     /// cancels the transfer (the caller sees `URLError(.cancelled)` or a `CancellationError`; nothing is written).
     /// `maxBytes` (from `DownloadLimits.maxFor`; 0 = none) stops a file the server announces as bigger as soon as the
-    /// size is known, and one that grows past it as it arrives — a `DownloadLimits.TooLarge` naming `name`.
+    /// size is known, and one that grows past it as it arrives — a `DownloadLimits.TooLarge` naming `name`. A reply that
+    /// isn't HTTP 200 is reported as that HTTP error whatever its size (the status is checked before the limit).
     func downloadAsset(owner: String, repo: String, assetId: Int, to dest: URL, maxBytes: Int64 = 0, name: String? = nil,
                        progress: (@Sendable (Double) -> Void)? = nil) async throws {
         guard let url = URL(string: "\(apiBase)/repos/\(owner)/\(repo)/releases/assets/\(assetId)") else { throw GitHubError.badURL }
@@ -335,6 +341,12 @@ extension GitHubClient: URLSessionDownloadDelegate {
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
         guard let ctx = context(for: downloadTask.taskIdentifier) else { return }
+        // The HTTP status first: an error page is not the file, so it is reported as the HTTP error (even a large one),
+        // never as "too big". Its body isn't wanted, so the transfer stops here.
+        if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
+            downloadTask.cancel()
+            return
+        }
         if ctx.maxBytes > 0, ctx.tooLarge == nil {
             // The announced length on the first chunk, then what has actually arrived (a server can lie about the length).
             let size = max(totalBytesExpectedToWrite, totalBytesWritten)
@@ -374,11 +386,11 @@ extension GitHubClient: URLSessionDownloadDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let ctx = removeContext(for: task.taskIdentifier) else { return }
-        if let tooLarge = ctx.tooLarge { ctx.continuation.resume(throwing: tooLarge); return }
         if let http = task.response as? HTTPURLResponse, http.statusCode != 200 {
             AppLog.shared.warn("download", "\(AppLog.hostPath(task.currentRequest?.url)) answered HTTP \(http.statusCode) instead of the file")
             ctx.continuation.resume(throwing: http.statusCode == 401 ? refusedError : GitHubError.http(http.statusCode)); return
         }
+        if let tooLarge = ctx.tooLarge { ctx.continuation.resume(throwing: tooLarge); return }
         if let error = error {
             AppLog.shared.warn("download", "\(AppLog.hostPath(task.originalRequest?.url)) failed: \(Self.explain(error))")
             ctx.continuation.resume(throwing: error); return

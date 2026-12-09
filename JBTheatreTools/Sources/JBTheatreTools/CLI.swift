@@ -47,6 +47,38 @@ enum CLI {
     /// Whether this invocation has ANY usable download auth (token or server pair).
     private static func hasAuth(token: String?) -> Bool { token != nil || serverConfigured }
 
+    /// Which download server and passphrase the command line uses. `server` nil = straight to GitHub with the token (if
+    /// any); a server with a nil `passphrase` = the download server without one (full releases only).
+    struct ServerChoice: Equatable {
+        let server: String?
+        let passphrase: String?
+    }
+
+    /// Command-line download access (the same rules as the Windows CLI). Either server flag picks the download server
+    /// (the URL defaulting to the built-in one, the passphrase to the saved one); else, with no token, download-server
+    /// mode uses the built-in server with the saved passphrase when there is one. A passphrase that is empty after
+    /// normalising (`--server-pass ""`, spaces or punctuation only) counts as none: the server is asked without one.
+    /// `savedPassphrase` is only called when needed (it reads the Keychain).
+    static func resolveServer(serverFlag: String?, passFlag: String?, token: String?, serverMode: Bool,
+                              builtInServer: String?, savedPassphrase: () -> String?) -> ServerChoice {
+        if serverFlag != nil || passFlag != nil {
+            guard let server = serverFlag ?? builtInServer else { return ServerChoice(server: nil, passphrase: nil) }
+            let pass = passFlag ?? savedPassphrase()
+            return ServerChoice(server: server, passphrase: Passphrase.usable(pass) == nil ? nil : pass)
+        }
+        if token == nil, serverMode, let builtInServer {
+            let pass = savedPassphrase()
+            return ServerChoice(server: builtInServer, passphrase: Passphrase.usable(pass) == nil ? nil : pass)
+        }
+        return ServerChoice(server: nil, passphrase: nil)
+    }
+
+    private static func use(_ choice: ServerChoice) {
+        serverBase = choice.server
+        serverPass = choice.passphrase
+        serverAnonymous = choice.server != nil && choice.passphrase == nil
+    }
+
     static func run(args: [String]) {
         // The command verb may appear anywhere (options like `--token X` can precede it), so find the
         // first recognised verb rather than assuming it's args[0] — otherwise `--token X --install helo`
@@ -94,7 +126,7 @@ enum CLI {
         }
         // Only verbs that talk to GitHub need credentials. Local verbs (--installed / --uninstall /
         // --launch / --code-id) must never touch the Keychain: a read there can raise an OS prompt that
-        // a headless run can't answer (audit F14).
+        // a headless run can't answer.
         // --self-update: the launcher's repo is public — only credentials given on the command line are used.
         let needsAuth = !["--installed", "--uninstall", "--launch", "--code-id", "--self-update",
                           "--backup-all", "--restore-all"].contains(cmd)
@@ -118,19 +150,18 @@ enum CLI {
         // Resolve download auth: explicit server flags win (either flag implies server mode, the URL
         // defaulting to the built-in relay); then a usable token; then the GUI-configured server mode
         // (built-in URL + saved passphrase) so a machine set up in the app works with no flags at all.
-        if !needsAuth {
+        let builtInServer = AppState.serverOverride ?? catalog.downloadServer
+        if cmd == "--self-update" {
+            // Only what's on the command line (no Keychain): `--server <url>` alone is that download server without a
+            // passphrase, as on Windows; no server flag goes straight to GitHub (the launcher's repo is public).
+            use(resolveServer(serverFlag: serverBase, passFlag: serverPass, token: token, serverMode: false,
+                              builtInServer: builtInServer, savedPassphrase: { nil }))
+        } else if !needsAuth {
             // Local verb — dispatch with no credentials resolved (and no Keychain access).
-        } else if serverBase != nil || serverPass != nil {
-            serverBase = serverBase ?? AppState.serverOverride ?? catalog.downloadServer
-            if serverPass == nil, ServerAuthStore.exists() { serverPass = ServerAuthStore.load() }
-            serverAnonymous = serverPass == nil
-        } else if token == nil, AppState.authMode == .server,
-                  let base = AppState.serverOverride ?? catalog.downloadServer {
-            // The app's own setup: the saved passphrase if there is one, else the download server without it
-            // (full releases only).
-            serverBase = base
-            if ServerAuthStore.exists() { serverPass = ServerAuthStore.load() }
-            serverAnonymous = serverPass == nil
+        } else {
+            use(resolveServer(serverFlag: serverBase, passFlag: serverPass, token: token,
+                              serverMode: AppState.authMode == .server, builtInServer: builtInServer,
+                              savedPassphrase: { ServerAuthStore.exists() ? ServerAuthStore.load() : nil }))
         }
 
         switch cmd {
@@ -336,13 +367,21 @@ enum CLI {
                 let zip = im.cacheDir.appendingPathComponent("\(PathSafe.component(slot))-\(PathSafe.component(rel.tagName)).zip")
                 final class PctBox: @unchecked Sendable { var last = -1 }
                 let pctBox = PctBox()
-                try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: asset.id, to: zip) { p in
-                    let pct = Int(p * 100)
-                    if pct != pctBox.last, pct % 10 == 0 { pctBox.last = pct; print("  \(pct)%") }
-                }
                 var signedHash: String?
-                let verification = try await AppState.verifyDownload(zip, asset: asset, release: rel, app: app, client: client,
+                let verification: VerifyResult
+                do {
+                    try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: asset.id, to: zip,
+                                                   maxBytes: DownloadLimits.maxFor(asset.name, listedSize: Int64(asset.size)),
+                                                   name: asset.name) { p in
+                        let pct = Int(p * 100)
+                        if pct != pctBox.last, pct % 10 == 0 { pctBox.last = pct; print("  \(pct)%") }
+                    }
+                    verification = try await AppState.verifyDownload(zip, asset: asset, release: rel, app: app, client: client,
                                                                      onVerifiedHash: { signedHash = $0 })
+                } catch {
+                    try? FileManager.default.removeItem(at: zip)   // refused (too big, a bad signature…): nothing stays
+                    throw error
+                }
                 // Strict for current releases (no --tag): must checksum-verify. An explicit --tag install
                 // (older build) stays verify-if-present. A hash mismatch always aborts (throws above).
                 if tag == nil, verification != .verified {
@@ -400,7 +439,7 @@ enum CLI {
         switch error {
         case ReleaseDownload.Failure.missingFile: return ExitCode.download
         case ReleaseDownload.Failure.badAssetName: return ExitCode.usage
-        case is ReleaseDownload.Failure, is Minisign.VerifyError:
+        case is ReleaseDownload.Failure, is Minisign.VerifyError, is DownloadLimits.TooLarge:
             return ExitCode.rejected
         case GitHubError.unauthorized, GitHubError.needsPassphrase, GitHubError.notAccessible: return ExitCode.noAccess
         case GitHubError.noRelease, GitHubError.assetNotFound: return ExitCode.notFound
@@ -460,7 +499,8 @@ enum CLI {
                 let result = try await ReleaseDownload.run(folder: dir, assetName: asset.name, expectedSize: asset.size,
                                                            repo: app.repo, tag: rel.tagName) { name, dest in
                     guard let a = files.first(where: { $0.name == name }) else { throw GitHubError.assetNotFound(name) }
-                    try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: a.id, to: dest)
+                    try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: a.id, to: dest,
+                                                   maxBytes: DownloadLimits.maxFor(name, listedSize: Int64(a.size)), name: name)
                 }
                 AppLog.shared.log("cli: downloaded \(app.id) \(rel.tagName) \(asset.name) (sha256 ok)")
                 if json {
@@ -538,11 +578,19 @@ enum CLI {
                 }
                 let dest = URL(fileURLWithPath: destDir).appendingPathComponent(PathSafe.component(asset.name))
                 print("Downloading \(asset.name) (\(byteString(asset.size))) @ \(info.tagName)…")
-                try await client.downloadAsset(owner: s.owner, repo: s.repo, assetId: asset.id, to: dest)
-                // Strict verify, exactly like the GUI self-update (audit F5): size + suite-signed
-                // SHA256SUMS + hash. A failure deletes the download and exits non-zero.
-                let verification = try await AppState.verifyDownload(dest, asset: asset, release: info,
+                // Strict verify, exactly like the GUI self-update: size + suite-signed SHA256SUMS + hash. A failure
+                // deletes the download and exits non-zero.
+                let verification: VerifyResult
+                do {
+                    try await client.downloadAsset(owner: s.owner, repo: s.repo, assetId: asset.id, to: dest,
+                                                   maxBytes: DownloadLimits.maxFor(asset.name, listedSize: Int64(asset.size)),
+                                                   name: asset.name)
+                    verification = try await AppState.verifyDownload(dest, asset: asset, release: info,
                                                                      app: CatalogApp.forSelf(s), client: client)
+                } catch {
+                    try? FileManager.default.removeItem(at: dest)
+                    throw error
+                }
                 guard verification == .verified else {
                     try? FileManager.default.removeItem(at: dest)
                     fputs("error: refusing to keep \(asset.name) — \(AppState.strictFailureReason(verification, assetName: asset.name)).\n", stderr)

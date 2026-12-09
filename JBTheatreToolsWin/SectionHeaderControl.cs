@@ -7,10 +7,13 @@ namespace JBTheatreTools;
 /// categories, not the Pinned group) small up/down buttons to move the whole section. Click the header — or Tab to it
 /// and press Space or Enter — to collapse/expand the section. While the list is filtered every section shows open and
 /// the header neither folds nor moves (its click does nothing, and says why on hover). Mirrors the macOS section
-/// header; on Windows the reorder is buttons rather than a live drag (robust on a platform this build isn't
-/// runtime-tested on).
+/// header; on Windows the section moves with buttons rather than a live drag.
+///
+/// A plain Control, not a UserControl: a UserControl is a container, and Tab into one goes straight to its first child
+/// that takes focus (▲), so Space would move the section instead of folding it. Here the header itself is the first stop
+/// (Space or Enter folds and unfolds it), then ▲ and ▼.
 /// </summary>
-public sealed class SectionHeaderControl : UserControl
+public sealed class SectionHeaderControl : Control
 {
     /// <summary>One StringFormat for the count capsule (StringFormat.GenericTypographic builds a new one per call).</summary>
     private static readonly StringFormat CountFormat = new(StringFormat.GenericTypographic);
@@ -39,8 +42,8 @@ public sealed class SectionHeaderControl : UserControl
 
     public SectionHeaderControl()
     {
-        AutoScaleMode = AutoScaleMode.None;   // Rescale() owns the geometry, absolutely, from DeviceDpi
-        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw
+        // Rescale() owns the geometry, absolutely, from DeviceDpi (the window's own AutoScale pass is off).
+        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor
                  | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint, true);
         BackColor = Color.Transparent;
         Cursor = Cursors.Hand;

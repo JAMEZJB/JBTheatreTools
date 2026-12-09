@@ -3,9 +3,10 @@
 The Android build of the JB Theatre Tools launcher — the same suite launcher as the macOS and Windows
 apps in this repository, written in Kotlin and Jetpack Compose.
 
-On Android the launcher is also **the installer**. The tools are not on Google Play: you enter the
-suite passphrase once, and the launcher reads the tools' releases, verifies each download, and installs
-it through Android's own `PackageInstaller`. Updates, "Update all" and "Remove" work the same way.
+On Android the launcher is also **the installer**. The tools are not on Google Play: the launcher reads
+the tools' releases, verifies each download, and installs it through Android's own `PackageInstaller`.
+Full releases download with no passphrase; development builds need the suite passphrase, entered once
+in About, under Download access. Updates, "Update all" and "Remove" work the same way.
 
 | | |
 |---|---|

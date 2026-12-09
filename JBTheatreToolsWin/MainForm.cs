@@ -42,7 +42,8 @@ public sealed class MainForm : Form
     /// <summary>Retry, shown when claude.json couldn't take the launcher's show lock (the apps don't see it).</summary>
     private readonly HouseButton _retryLockBtn = new(HouseRole.Secondary);
     /// <summary>The suite-wide show lock in claude.json, and a write to it that didn't land.</summary>
-    private readonly SharedShowLock _sharedLock = new(on => ClaudeSettingsFile.SetSuiteShowLock(on), () => ClaudeSettingsFile.SuiteShowLock());
+    private readonly SharedShowLock _sharedLock = new(on => ClaudeSettingsFile.SetSuiteShowLock(on), () => ClaudeSettingsFile.SuiteShowLock(),
+        writeOnce: on => ClaudeSettingsFile.SetSuiteShowLock(on, retries: 0));   // on activation: one try, never a wait on the UI thread
     private readonly Panel _whatsNewBanner = new();
     private readonly Label _whatsNewText = new();
     private readonly HouseButton _whatsNewBtn = new(HouseRole.Secondary);
@@ -498,9 +499,16 @@ public sealed class MainForm : Form
         return _lockBanner;
     }
 
-    /// <summary>The lock banner's buttons, right to left: Turn Off (while locked), then Retry (while the apps don't see it).</summary>
-    private void LayoutLockBanner() =>
-        LayoutBanner(_lockBanner, _lockBannerText, new[] { _unlockBtn, _retryLockBtn }.Where(b => b.Visible).ToArray());
+    /// <summary>The lock banner's buttons, right to left: Turn Off (while locked), then Retry (while the apps don't see it).
+    /// Chosen from the state, not from Visible: while the window is hidden in the tray every control reads not visible,
+    /// and the banner laid out then would place no button at all.</summary>
+    private void LayoutLockBanner()
+    {
+        var buttons = new List<Button>();
+        if (Locked) buttons.Add(_unlockBtn);
+        if (_sharedLock.Warning != null) buttons.Add(_retryLockBtn);
+        LayoutBanner(_lockBanner, _lockBannerText, buttons.ToArray());
+    }
 
     /// <summary>Info blue for the lock itself; warn orange while the apps don't see it.</summary>
     private Color LockTint => _sharedLock.Pending != null ? Theme.Warn : Theme.Info;
@@ -1231,14 +1239,27 @@ public sealed class MainForm : Form
         if (on) StopEverything();
     }
 
-    /// <summary>The banner's Retry: writes the waiting show lock to claude.json again (the rest of the file is kept).</summary>
-    private void RetrySharedLock()
+    /// <summary>The banner's Retry: writes the waiting show lock to claude.json again (the rest of the file is kept). The
+    /// write keeps trying for up to about 2 s while the file is held, so it runs off the UI thread; the button is off meanwhile.</summary>
+    private async void RetrySharedLock()
     {
         var waiting = _sharedLock.Pending;
         if (waiting == null) { ApplyLock(); return; }
-        if (_sharedLock.Retry()) Log.Write($"show lock {(waiting == true ? "on" : "off")} now written for the apps (retry)");
-        else Log.Warn("show-lock", "retry: claude.json still couldn't be written");
-        ApplyLock();
+        _retryLockBtn.Enabled = false;
+        try
+        {
+            if (await _sharedLock.RetryAsync()) Log.Write($"show lock {(waiting == true ? "on" : "off")} now written for the apps (retry)");
+            else Log.Warn("show-lock", "retry: claude.json still couldn't be written");
+        }
+        catch (Exception ex) { Log.Error("show-lock", "retry failed", ex); }
+        finally
+        {
+            if (!IsDisposed)
+            {
+                _retryLockBtn.Enabled = true;
+                ApplyLock();
+            }
+        }
     }
 
     /// <summary>Reads the suite show lock from claude.json. At start: either side locked → both locked (never unlock
@@ -1591,7 +1612,7 @@ public sealed class MainForm : Form
         // These handlers run as `async void` (Shown / Refresh.Click), so an exception that escapes here —
         // e.g. AuthClient.Active → Credential Manager P/Invoke throwing on a corrupt blob or a locked-down
         // image — would be an unobserved async-void fault that kills the launcher at startup. Guard the
-        // whole body: on failure, log and show the no-credentials notice instead of crashing (audit F15).
+        // whole body: on failure, log and show the no-credentials notice instead of crashing.
         GitHubClient? active;
         try
         {
@@ -2006,6 +2027,7 @@ public sealed class MainForm : Form
     {
         Show();
         WindowState = FormWindowState.Normal;
+        ApplyLock();   // show lock may have changed while the window was hidden (the web trigger, Stagehand): lay the banner out again
         Activate();
         _hiddenToTray = false;
         UpdateTrayVisibility();
@@ -2142,7 +2164,7 @@ public sealed class MainForm : Form
         if (BlockedByLock($"install {row.App.Id}")) return null;
         GitHubClient? client;
         try { client = AuthClient.Active(_settings, _catalog.DownloadServer); }
-        catch (Exception ex)   // it can throw (audit F15): a failed slot, never a stuck batch
+        catch (Exception ex)   // it can throw (reading a saved credential can fail): a failed slot, never a stuck batch
         {
             FailSlot(row, ex, interactive, variantId, tag);
             return null;
@@ -2326,13 +2348,19 @@ public sealed class MainForm : Form
                     Log.Write($"install {row.App.Id} {rel.TagName}: postponed — {name} is open");
                     return null;
                 }
-                bool closed = await Task.Run(() =>
+                // Cancelled while the question was up: close nothing (it ends as cancelled, below).
+                verifyCts.Token.ThrowIfCancellationRequested();
+                var closing = Task.Run(() =>
                 {
                     foreach (var p in running) { try { p.CloseMainWindow(); } catch { } }
                     return running.All(p => { try { return p.WaitForExit(15_000); } catch { return true; } });
                 });
+                // Cancel during the wait for it to close counts at once, and ends as cancelled — never "Install failed"
+                // (the close already asked for still goes ahead; nothing is installed).
+                bool closed = await closing.WaitAsync(verifyCts.Token);
                 if (!closed)
                 {
+                    verifyCts.Token.ThrowIfCancellationRequested();
                     _ = Task.Run(() => InstallManager.TryDelete(cache));
                     throw new Exception($"{name} didn't close — close it, then try again.");
                 }
@@ -2421,8 +2449,9 @@ public sealed class MainForm : Form
     /// failures (strict-verify BLOCKED, checksum/size mismatch, minisign) are deliberately NOT retried; nor are
     /// auth/access errors or "no asset". Another launcher process holding the install lock past its wait is.</summary>
     private static bool IsTransient(Exception ex) =>
-        ex is HttpRequestException or IOException or OperationCanceledException
-        || (ex is GitHubException ge && ge.Kind == GitHubErrorKind.Http);
+        ex is not NotEnoughDiskSpaceException
+        && (ex is HttpRequestException or IOException or OperationCanceledException
+            || (ex is GitHubException ge && ge.Kind == GitHubErrorKind.Http));
 
     /// <summary>Runs install slots with ONE download of lookahead: while slot N verifies + extracts (CPU/disk),
     /// slot N+1 is already downloading (network) — serially the network sat idle through every hash + extract.
@@ -3261,13 +3290,21 @@ public sealed class MainForm : Form
     {
         public bool ShowLock => f._settings.ShowLock;
         public string? ShowLockWarning => f._sharedLock.Warning;
+        public bool? AppsShowLock => ClaudeSettingsFile.SuiteShowLock() == true;
 
         /// <summary>Exactly Ctrl+L: the launcher's lock, the suite lock in claude.json, and every download stopped. Already
         /// on for the launcher only: the write to claude.json is tried again.</summary>
         public int TurnShowLockOn(string source)
         {
             int downloads = f._rowCts.Values.Sum(active => active.Count);
-            if (f._settings.ShowLock) { f.RetrySharedLock(); return 0; }
+            if (f._settings.ShowLock)
+            {
+                // One quick try, answered at once (this runs on the window's thread); the banner's Retry keeps trying longer.
+                var waiting = f._sharedLock.Pending;
+                if (waiting != null && f._sharedLock.RetryOnce()) JBTheatreTools.Log.Write($"show lock {(waiting == true ? "on" : "off")} now written for the apps ({source})");
+                f.ApplyLock();
+                return 0;
+            }
             f.SetShowLock(true, by: source);
             return downloads;
         }

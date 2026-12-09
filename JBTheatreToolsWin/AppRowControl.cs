@@ -871,8 +871,11 @@ public sealed class AppRowControl : UserControl
         _tilePressed = false;
         // A tile's ⋯ stays on while busy (its menu then has Cancel and Details); a list row's goes off (it has buttons).
         _more.Enabled = !IsBusy || compact;
-        _more.TabIndex = compact ? 0 : 10;   // a tile: ⋯ (top-left) before the edition picker; a row: after the buttons
-        _variant.TabIndex = compact ? 1 : 0;
+        // Tab follows the screen, each stop with an index of its own: a tile has ⋯ (top-left) and then the edition picker;
+        // a row runs left to right: edition picker, Install/Update, Launch, Cancel, ⋯.
+        var tabOrder = compact ? new Control[] { _more, _variant, _install, _launch, _cancel }
+                               : new Control[] { _variant, _install, _launch, _cancel, _more };
+        for (int i = 0; i < tabOrder.Length; i++) tabOrder[i].TabIndex = i;
         if (_nameFont != null && _nameTileFont != null) _name.Font = compact ? _nameTileFont : _nameFont;
         BackColor = RowBack();
         if (compact)
@@ -1158,7 +1161,7 @@ public sealed class AppRowControl : UserControl
             RowStatus.NotInstalled => ("Not installed", Theme.Sub(_dark)),
             RowStatus.Installed => ("Installed", Theme.Sub(_dark)),
             RowStatus.NoRelease => ("No release", Theme.Sub(_dark)),
-            // A dev pre-release is mac + Android only (built on the maintainer's Mac), so say why there's nothing here.
+            // A development release has Mac and Android builds only, so say why there's nothing here.
             RowStatus.MissingAsset => (Latest != null && VersionCompare.IsDev(Latest)
                 ? "No Windows build in this development release" : "No Windows build", Theme.Warn),
             RowStatus.Error => ("Error", Theme.Danger),

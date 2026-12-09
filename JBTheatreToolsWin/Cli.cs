@@ -50,6 +50,12 @@ public static partial class Cli
     private static GitHubClient MakeClient(string? token) =>
         ServerConfigured ? new GitHubClient(_serverBase!, _serverPass) : new GitHubClient(token);
 
+    /// <summary>What to do when this invocation has no way to download (token mode with no token, or a build without a
+    /// download server).</summary>
+    private const string NoAccessHelp =
+        "no access: save a token in the app, set %GITHUB_TOKEN% or pass --token, or use the download server (--server <url>). " +
+        "Full releases need no passphrase; --server-pass adds development builds.";
+
     /// <summary>Whether this invocation can download: a token, or the download server (passphrase optional).</summary>
     private static bool HasAuth(string? token) => token != null || ServerConfigured;
 
@@ -97,7 +103,7 @@ public static partial class Cli
             }
         }
         // Only verbs that talk to GitHub need credentials. Local verbs (--installed / --uninstall /
-        // --launch) must never touch the Credential Manager / Keychain-equivalent (audit F14).
+        // --launch) must never touch the Credential Manager / Keychain-equivalent.
         var needsAuth = cmd is not ("--installed" or "--uninstall" or "--launch" or "--self-update" or "--install-file");
         if (needsAuth) token ??= SafeLoadToken();
         Log.RegisterSecret(token);
@@ -142,7 +148,7 @@ public static partial class Cli
             if (choice.Server != null) { _serverBase = choice.Server; _serverPass = choice.Passphrase; }
             Log.RegisterSecret(_serverPass);
             if (ServerConfigured)
-                Log.Debug("cli", $"{cmd}: through the download server {(_serverPass != null ? "with the passphrase" : "without a passphrase (full releases only)")}");
+                Log.Debug("cli", $"{cmd}: through the download server {(DownloadAccess.IsUsablePassphrase(_serverPass) ? "with the passphrase" : "without a passphrase (full releases only)")}");
         }
 
         // Show lock (set in the app) pauses installs, updates and removals — the command line honours it too.
@@ -194,10 +200,11 @@ public static partial class Cli
                 }
                 catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.NotAccessible) { latest = "—"; note = "HIDDEN — token has no access to this repo"; }
                 catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Unauthorized)
-                    { latest = "—"; note = client.SendsCredential ? "token invalid or expired" : ge.Message; }
+                    { latest = "—"; note = !client.SendsCredential ? ge.Message
+                                         : ServerConfigured ? "the download server refused the passphrase" : "token invalid or expired"; }
                 catch (Exception ex) { latest = "error"; note = ex.Message; }
             }
-            else note = "no auth — set $GITHUB_TOKEN, pass --token, or --server + --server-pass";
+            else note = NoAccessHelp;
 
             Console.WriteLine($"  {Pad(app.Name, 20)}  installed={Pad(installed, 8)}  latest={Pad(latest, 10)}  {note}");
         }
@@ -229,7 +236,7 @@ public static partial class Cli
     {
         var app = id != null ? catalog.Apps.FirstOrDefault(a => a.Id == id) : null;
         if (app == null) return Fail(ExitCode.Usage, $"pass an app id. Known ids: {string.Join(", ", catalog.Apps.Select(a => a.Id))}");
-        if (!HasAuth(token)) return Fail(ExitCode.NoAccess, "no auth (token or --server + --server-pass).");
+        if (!HasAuth(token)) return Fail(ExitCode.NoAccess, NoAccessHelp);
         using var client = MakeClient(token);
         try
         {
@@ -254,7 +261,7 @@ public static partial class Cli
             return Fail(ExitCode.Usage, $"{app.Name} has no edition \"{edition}\". Editions: {app.EditionChoices}.");
         var slot = app.InstallKey(variant);
         var appName = app.Name + app.VariantSuffix(variant);
-        if (!HasAuth(token)) return Fail(ExitCode.NoAccess, "no auth (set $GITHUB_TOKEN, pass --token, save one in the app, or use --server + --server-pass).");
+        if (!HasAuth(token)) return Fail(ExitCode.NoAccess, NoAccessHelp);
 
         using var client = MakeClient(token);
         bool downloading = false;
@@ -437,9 +444,11 @@ public static partial class Cli
           --restore-all <file>   Restore them from that file (installed apps only; close each app first)
           --help                 This help
 
-        Options: --token <pat>       GitHub PAT (else $GITHUB_TOKEN, else Credential Manager)
-                 --server <url>      Download-server (relay) base URL — use instead of a token
-                 --server-pass <p>   Suite passphrase for --server (else the saved one)
+        Options: --token <pat>       GitHub PAT (else %GITHUB_TOKEN%, else Credential Manager)
+                 --server <url>      Download through the download server at <url> instead of GitHub (else
+                                     the built-in one). Full releases need no passphrase.
+                 --server-pass <p>   Suite passphrase for the download server: adds development builds
+                                     (else the saved one)
                  --tag <vX.Y.Z>      Install a specific release (with --install)
                  --edition <e>       An app's Light or Full edition (light / full; default: its first) — with
                                      --install, --install-file, --uninstall and --download
@@ -458,7 +467,7 @@ public static partial class Cli
                     Errors are one line on stderr, starting "error: ".
 
         Note: a secret passed via --token / --server-pass is visible to other local users (process
-              list / shell history). Prefer $GITHUB_TOKEN or the saved Credential Manager values.
+              list / shell history). Prefer %GITHUB_TOKEN% or the saved Credential Manager values.
         """);
 
     private static int PrintHelpReturn() { PrintHelp(); return 0; }

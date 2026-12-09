@@ -120,6 +120,13 @@ class AnonymousClientTest {
         val query = target.substringAfter('?', "")
         return when {
             path.endsWith("/releases/assets/9") && auth == null -> 401 to """{"message":"Requires authentication"}"""
+            path.endsWith("/releases/assets/8") -> 403 to """{"message":"Forbidden"}"""
+            path.endsWith("/releases/assets/7") -> 302 to "/storage/placeholder-object"
+            path.endsWith("/storage/placeholder-object") -> 401 to "<Error>placeholder</Error>"
+            path.endsWith("/releases/assets/6") -> 302 to "/storage/forbidden-object"
+            path.endsWith("/storage/forbidden-object") -> 403 to "<Error>placeholder</Error>"
+            path.contains("/repos/limited/") -> 429 to """{"message":"rate limited"}"""
+            path.contains("/repos/forbidden/") -> 403 to """{"message":"Forbidden"}"""
             path.endsWith("/releases") && query.contains("page=1") ->
                 200 to """[{"tag_name":"v1.2.0","prerelease":false,"draft":false,"assets":[]}]"""
             path.endsWith("/releases") -> 200 to "[]"
@@ -144,8 +151,9 @@ class AnonymousClientTest {
                     authSeen.add(auth)
                     val (code, body) = answer(target, auth)
                     val bytes = body.toByteArray()
+                    val location = if (code == 302) "Location: $body\r\n" else ""
                     val head = "HTTP/1.1 $code X\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\n" +
-                        "Connection: close\r\n\r\n"
+                        location + "Connection: close\r\n\r\n"
                     c.getOutputStream().apply { write(head.toByteArray(Charsets.ISO_8859_1)); write(bytes); flush() }
                 }
             }
@@ -185,5 +193,66 @@ class AnonymousClientTest {
         client.releases("o", "r")
         assertTrue(authSeen.isNotEmpty())
         assertTrue(authSeen.all { it != null && it.startsWith("Basic ") })
+    }
+
+    private fun downloadError(client: GitHubClient, assetId: Long): GitHubException {
+        val dest = java.io.File.createTempFile("asset", ".apk").apply { delete(); deleteOnExit() }
+        try {
+            client.downloadAsset("o", "r", assetId, dest)
+        } catch (e: GitHubException) {
+            return e
+        }
+        fail("expected a refusal")
+        throw IllegalStateException()
+    }
+
+    @Test fun a403FromTheServerIsNotAPassphraseQuestion() {
+        val e = downloadError(GitHubClient.anonymous(base), 8)
+        assertEquals(GitHubException.Kind.HTTP, e.kind)
+        assertTrue(e.message!!.contains("403"))
+    }
+
+    @Test fun aStorageHostRefusalAfterTheRedirectIsNotAPassphraseQuestion() {
+        for (asset in listOf(7L, 6L)) {
+            val e = downloadError(GitHubClient.anonymous(base), asset)
+            assertEquals("asset $asset", GitHubException.Kind.HTTP, e.kind)
+            assertTrue(e.message != DownloadAccess.NEEDS_PASSPHRASE)
+        }
+        // With the passphrase too: the storage host's 401 isn't "not accepted" either.
+        assertEquals(GitHubException.Kind.HTTP, downloadError(GitHubClient.server(base, "synthetic placeholder words"), 7).kind)
+    }
+
+    @Test fun aRateLimitOrA403OnTheListIsAPlainHttpError() {
+        for (owner in listOf("limited", "forbidden")) {
+            try {
+                GitHubClient.anonymous(base).releases(owner, "r")
+                fail("expected an error")
+            } catch (e: GitHubException) {
+                assertEquals(owner, GitHubException.Kind.HTTP, e.kind)
+            }
+        }
+    }
+
+    @Test fun anEmptyOrPunctuationOnlyPassphraseSendsNoHeader() {
+        for (raw in listOf("", "   ", "!!! ... ---")) {
+            authSeen.clear()
+            val client = GitHubClient.server(base, raw)
+            assertFalse("\"$raw\" sends no credential", client.sendsCredential)
+            client.releases("o", "r")
+            assertTrue(authSeen.isNotEmpty())
+            assertTrue("no Authorization header for \"$raw\"", authSeen.all { it == null })
+        }
+    }
+
+    @Test fun onlyA401FromTheServerToNoCredentialAsksForThePassphrase() {
+        fun kind(code: Int, sent: Boolean, relay: Boolean, server: Boolean) =
+            GitHubException.forStatus(code, sentCredential = sent, toRelay = relay, fromServer = server).kind
+        assertEquals(GitHubException.Kind.NEEDS_PASSPHRASE, kind(401, sent = false, relay = true, server = true))
+        assertEquals(GitHubException.Kind.UNAUTHORIZED, kind(401, sent = true, relay = true, server = true))
+        assertEquals(GitHubException.Kind.UNAUTHORIZED, kind(401, sent = false, relay = false, server = true))
+        assertEquals(GitHubException.Kind.HTTP, kind(401, sent = false, relay = true, server = false))
+        assertEquals(GitHubException.Kind.HTTP, kind(403, sent = false, relay = true, server = true))
+        assertEquals(GitHubException.Kind.HTTP, kind(403, sent = true, relay = false, server = true))
+        assertEquals(GitHubException.Kind.HTTP, kind(429, sent = false, relay = true, server = true))
     }
 }

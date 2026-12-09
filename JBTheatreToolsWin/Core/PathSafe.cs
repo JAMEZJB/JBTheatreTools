@@ -3,7 +3,7 @@ using System.Text;
 namespace JBTheatreTools;
 
 /// <summary>Sanitises an API-supplied string (release tag / asset name) before it's used as ONE local
-/// filename component (audit F8): keep [A-Za-z0-9._-+], map everything else (incl. / and \) to '_', and
+/// filename component: keep [A-Za-z0-9._-+], map everything else (incl. / and \) to '_', and
 /// never let it start with '.', so no component can traverse (..) or hide. Defence-in-depth against a
 /// hostile relay steering a cache write outside the caches dir.</summary>
 public static class PathSafe

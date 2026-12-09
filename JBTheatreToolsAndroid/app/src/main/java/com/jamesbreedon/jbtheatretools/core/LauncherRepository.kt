@@ -11,10 +11,17 @@ import com.jamesbreedon.jbtheatretools.net.GitHubClient
 import com.jamesbreedon.jbtheatretools.net.GitHubException
 import com.jamesbreedon.jbtheatretools.net.RelayPolicy
 import com.jamesbreedon.jbtheatretools.net.ReleaseInfo
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.cancellation.CancellationException
 import java.io.File
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
@@ -98,6 +105,15 @@ object ActiveInstalls {
     fun addToQueue(ids: Collection<String>) { queued.addAll(ids) }
     fun clearQueue() = queued.clear()
     fun ids(): Set<String> = running + queued
+}
+
+/**
+ * Work that must outlive the screen that started it: an older version's removal and install. A Back press, a
+ * rotation the system handles by recreating the activity, or the view model going away must never strand an app
+ * removed with nothing installed. Process-wide, never cancelled.
+ */
+object LauncherWork {
+    val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 }
 
 /**
@@ -327,8 +343,17 @@ class LauncherRepository(private val context: Context) {
     /** Why each app's last install failed (an exception, not a refusal by Android) — a batch's retry looks here. */
     private val lastFailure = ConcurrentHashMap<String, Throwable>()
 
-    /** Asks an in-flight download of [catalogId] to stop; a no-op once it has moved on to verify / install. */
-    fun requestCancel(catalogId: String) { cancelRequests.add(catalogId) }
+    /** Apps Android has been asked to remove for an older version: from then on Cancel can't stop it (guarded by [cancelLock]). */
+    private val removing = HashSet<String>()
+    private val cancelLock = Any()
+
+    /**
+     * Asks an install of [catalogId] to stop: honoured while it downloads, verifies or waits its turn, up to the moment
+     * it goes to the system installer (or, for an older version, until Android is asked to remove the app).
+     */
+    fun requestCancel(catalogId: String) {
+        synchronized(cancelLock) { if (catalogId !in removing) cancelRequests.add(catalogId) }
+    }
 
     /** Forgets a stale Cancel for [catalogId] — called just before a new install of it starts. */
     fun clearCancel(catalogId: String) { cancelRequests.remove(catalogId) }
@@ -397,43 +422,81 @@ class LauncherRepository(private val context: Context) {
     /** Where a downgrade's verified build waits: the launcher's private storage, apart from the download cache. */
     private val stagedDir: File get() = File(context.noBackupFilesDir, "staged")
 
+    /** The record beside each kept build, so a retry outlives the screen and the process. */
+    private val kept by lazy { KeptBuildStore(stagedDir) }
+
     /**
      * Back to release, Roll back or an older pick from Install version — see [SafeReinstall]: the exact [plan] tag is
      * downloaded and verified before Android is asked to remove the installed app. The app's install slot is held from
      * the first download to the end, so no row, batch or automatic update touches the app meanwhile. Download Cancel
      * works while the build is being prepared. [onRemovalRequested] hears the moment Android is asked to remove it.
-     * Null when the app is already downloading or installing (nothing started).
+     * [kind] is the request's kind, kept with a retry. Null when the app is already downloading or installing.
+     *
+     * It runs in [LauncherWork.scope]: if the caller goes away first, a download or check still under way is cancelled
+     * (nothing has been removed then), but once Android has been asked to remove the app the rest carries on, and a
+     * build it couldn't install is kept on disk with its record.
      */
     suspend fun reinstallOlder(
         app: CatalogApp,
         plan: SafeReinstall.Plan,
+        kind: String,
         onProgress: (InstallProgress) -> Unit,
         onRemovalRequested: () -> Unit,
-    ): SafeReinstall.Outcome? = reserved(app) {
-        log.log("reinstall ${app.id}: ${plan.from} → ${plan.tag} — preparing it before anything is removed")
-        reported(app, plan, onProgress, safeReinstall(app, onProgress, onRemovalRequested).run(plan))
+    ): SafeReinstall.Outcome? = detached(app) {
+        reserved(app) {
+            log.log("reinstall ${app.id}: ${plan.from} → ${plan.tag} — preparing it before anything is removed")
+            reported(app, plan, kind, onProgress, safeReinstall(app, onProgress, onRemovalRequested).run(plan))
+        }
     }
 
     /** Another try at installing a build [reinstallOlder] kept after the app was removed. Null when already running. */
     suspend fun retryReinstall(
         app: CatalogApp,
-        plan: SafeReinstall.Plan,
-        staged: StagedBuild,
+        record: KeptBuild,
         onProgress: (InstallProgress) -> Unit,
-    ): SafeReinstall.Outcome? = reserved(app) {
-        log.log("reinstall ${app.id}: trying ${staged.tag} again (the app is not installed)")
-        reported(app, plan, onProgress, safeReinstall(app, onProgress) {}.retry(plan, staged))
+    ): SafeReinstall.Outcome? = detached(app) {
+        reserved(app) {
+            val staged = record.staged(stagedDir)
+            log.log("reinstall ${app.id}: trying ${staged.tag} again (the app is not installed)")
+            reported(app, record.plan(), record.kind, onProgress, safeReinstall(app, onProgress) {}.retry(record.plan(), staged))
+        }
     }
 
-    /** Deletes a kept build (the retry was dismissed, or the app was installed some other way). */
-    fun discardStaged(staged: StagedBuild) {
+    /** Runs [block] in [LauncherWork.scope]; a caller that goes away asks the work to stop where it still can. */
+    private suspend fun <T> detached(app: CatalogApp, block: suspend () -> T): T {
+        val work = LauncherWork.scope.async { block() }
+        return try { work.await() } catch (e: CancellationException) {
+            requestCancel(app.id)
+            throw e
+        }
+    }
+
+    /** The kept builds on this device (each one's record), oldest first. */
+    fun keptBuilds(): List<KeptBuild> = runCatching { kept.load() }.getOrDefault(emptyList())
+
+    /** Deletes a kept build and its record (the retry was dismissed, or the app was installed some other way). */
+    fun discardKept(record: KeptBuild) {
+        kept.forget(record, deleteBuild = true)
+        log.debug("reinstall", "${record.appId}: kept build ${record.fileName} deleted")
+    }
+
+    /** A removal Android never answered has happened after all: the kept build is now an ordinary retry. */
+    fun keptNowRemoved(record: KeptBuild): KeptBuild {
+        val now = record.copy(awaitingRemoval = false, reason = "Android's answer came after the launcher had stopped waiting")
+        runCatching { kept.save(now) }.onFailure { log.log("reinstall ${record.appId}: couldn't update the kept build's record: ${it.message}") }
+        log.log("reinstall ${record.appId}: removed after all; ${record.tag} is offered to install")
+        return now
+    }
+
+    /** Deletes a build handed to [SafeReinstall]'s device (and its record, if it had one). */
+    private fun discardStaged(staged: StagedBuild) {
+        kept.forgetFile(staged.file.name)
         if (staged.file.delete()) log.debug("reinstall", "${staged.appId}: kept build ${staged.file.name} deleted")
     }
 
-    /** Deletes kept builds older than [olderThanMs] (a retry offered before the launcher last closed). */
+    /** Deletes left-overs older than [olderThanMs]: a build with no record (an unfinished download). Kept builds stay. */
     fun sweepStaged(olderThanMs: Long) {
-        val cutoff = System.currentTimeMillis() - olderThanMs
-        stagedDir.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { runCatching { it.delete() } }
+        runCatching { kept.sweep(olderThanMs, System.currentTimeMillis()) }
     }
 
     /** Runs [block] holding [app]'s one-install-at-a-time slot; null when another install of it holds the slot. */
@@ -446,21 +509,31 @@ class LauncherRepository(private val context: Context) {
             lastFailure.remove(app.id)
             try { block() } finally {
                 ActiveInstalls.running.remove(app.id)
-                cancelRequests.remove(app.id)
+                synchronized(cancelLock) {
+                    removing.remove(app.id)
+                    cancelRequests.remove(app.id)
+                }
             }
         }
 
-    /** Logs [outcome], records a refusal in the history, and leaves the row showing how it ended. */
+    /** Keeps [staged]'s record beside it, so the retry is still offered after the launcher closes. */
+    private fun keep(plan: SafeReinstall.Plan, kind: String, staged: StagedBuild, reason: String, awaitingRemoval: Boolean) {
+        runCatching { kept.save(KeptBuild.of(plan, staged, kind, reason, awaitingRemoval, System.currentTimeMillis())) }
+            .onFailure { log.log("reinstall ${plan.appId}: couldn't keep the retry's record: ${it.message}") }
+    }
+
+    /** Logs [outcome], keeps or drops the retry record, records a refusal in the history, and leaves the row showing how it ended. */
     private fun reported(
         app: CatalogApp,
         plan: SafeReinstall.Plan,
+        kind: String,
         onProgress: (InstallProgress) -> Unit,
         outcome: SafeReinstall.Outcome,
     ): SafeReinstall.Outcome {
         when (outcome) {
             is SafeReinstall.Outcome.Installed -> log.log("reinstall ${app.id}: ${outcome.tag} installed")
             is SafeReinstall.Outcome.Kept -> {
-                log.log("reinstall ${app.id}: stopped before anything was removed (${outcome.why.name.lowercase()}): ${outcome.reason}")
+                log.log("reinstall ${app.id}: stopped (${outcome.why.name.lowercase()}): ${outcome.reason}")
                 if (outcome.why == SafeReinstall.Why.REFUSED) {
                     addHistory(app.id, app.name, "failed", null, plan.tag, outcome.reason)
                     onProgress(InstallProgress(app.id, InstallProgress.Phase.FAILED, message = outcome.reason))
@@ -470,10 +543,21 @@ class LauncherRepository(private val context: Context) {
             }
             is SafeReinstall.Outcome.NotInstalled -> {
                 log.log("reinstall ${app.id}: removed, but ${outcome.staged.tag} did not install (${outcome.reason}); the checked build is kept for another try")
+                keep(plan, kind, outcome.staged, outcome.reason, awaitingRemoval = false)
                 onProgress(InstallProgress(
                     app.id, InstallProgress.Phase.FAILED,
                     message = "Not installed — ${VersionCompare.display(outcome.staged.tag)} is ready to install again",
                 ))
+            }
+            is SafeReinstall.Outcome.Unanswered -> {
+                log.log("reinstall ${app.id}: Android didn't answer the removal in time and ${app.id} is still installed; ${outcome.staged.tag} is kept in case it is removed")
+                keep(plan, kind, outcome.staged, outcome.reason, awaitingRemoval = true)
+                onProgress(InstallProgress(app.id, InstallProgress.Phase.CANCELLED))
+            }
+            is SafeReinstall.Outcome.Lost -> {
+                log.log("reinstall ${app.id}: ${outcome.reason}")
+                addHistory(app.id, app.name, "failed", null, outcome.tag, outcome.reason)
+                onProgress(InstallProgress(app.id, InstallProgress.Phase.FAILED, message = outcome.reason))
             }
         }
         return outcome
@@ -488,6 +572,7 @@ class LauncherRepository(private val context: Context) {
         val noStop: () -> Boolean = { false }
         @Suppress("UNCHECKED_CAST")
         fun sourceOf(target: SafeReinstall.Target) = target.source as Pair<GitHubClient, ReleaseInfo>
+        var answer: Deferred<ApkInstaller.RemovalAnswer>? = null
         return SafeReinstall(
             resolver = { plan ->
                 if (cancelled(app, noStop)) throw DownloadCancelledException()
@@ -530,18 +615,54 @@ class LauncherRepository(private val context: Context) {
                     cancelRequested = appId in cancelRequests,
                 )
 
-                override fun requestRemoval(plan: SafeReinstall.Plan) {
-                    onProgress(InstallProgress(app.id, InstallProgress.Phase.INSTALLING, 1.0))
-                    onRemovalRequested()
-                    remove(plan.appId)
+                override suspend fun awaitForeground(appId: String): Boolean {
+                    if (AppVisibility.foreground) return true
+                    log.log("reinstall $appId: ready, waiting for JB Theatre Tools to be open before Android is asked")
+                    // Before the removal Cancel still applies; after it (the app is gone) nothing can be taken back.
+                    val phase = if (isInstalled(appId)) InstallProgress.Phase.VERIFYING else InstallProgress.Phase.INSTALLING
+                    onProgress(InstallProgress(appId, phase, 1.0, message = "Ready — open JB Theatre Tools to continue"))
+                    val inFront = withTimeoutOrNull(FOREGROUND_WAIT_MS) {
+                        while (!AppVisibility.foreground && appId !in cancelRequests && !settings.showLock) delay(500)
+                        true
+                    } ?: false
+                    if (inFront && AppVisibility.foreground) delay(FOREGROUND_SETTLE_MS)   // let the window come up first
+                    return inFront
                 }
 
-                override suspend fun awaitRemoval(appId: String): Boolean {
-                    for (i in 0 until 240) {          // up to 2 minutes for the system uninstall dialog
-                        delay(500)
-                        if (!isInstalled(appId)) return true
+                override fun requestRemoval(plan: SafeReinstall.Plan) {
+                    // From here Cancel can't stop it: a Cancel that got in first wins, and nothing is asked.
+                    synchronized(cancelLock) {
+                        if (plan.appId in cancelRequests || settings.showLock) throw DownloadCancelledException()
+                        removing.add(plan.appId)
                     }
-                    return !isInstalled(appId)
+                    val pkg = PackageIds.packageId(plan.appId) ?: throw IllegalStateException("${plan.name} has no Android package")
+                    onProgress(InstallProgress(app.id, InstallProgress.Phase.INSTALLING, 1.0))
+                    onRemovalRequested()
+                    log.log("reinstall ${plan.appId}: asked Android to remove $pkg (${plan.from})")
+                    answer = installer.uninstall(pkg, "remove:${plan.appId}", LauncherWork.scope)
+                }
+
+                override suspend fun awaitRemoval(appId: String): SafeReinstall.Removal {
+                    val pending = answer ?: return SafeReinstall.Removal.NO_ANSWER
+                    // Android's answer, or the app plainly gone; a cancelled dialog answers at once.
+                    val result: ApkInstaller.RemovalAnswer? = withTimeoutOrNull(REMOVAL_ANSWER_MS) {
+                        var got: ApkInstaller.RemovalAnswer? = null
+                        while (got == null) {
+                            got = when {
+                                pending.isCompleted -> pending.await()
+                                !isInstalled(appId) -> ApkInstaller.RemovalAnswer.REMOVED
+                                else -> { delay(500); null }
+                            }
+                        }
+                        got
+                    }
+                    log.log("reinstall $appId: Android's answer to the removal: ${result?.name?.lowercase() ?: "none in time"}")
+                    if (result == null) watchLateAnswer(appId, pending)
+                    return when (result) {
+                        ApkInstaller.RemovalAnswer.REMOVED -> SafeReinstall.Removal.REMOVED
+                        null -> SafeReinstall.Removal.NO_ANSWER
+                        else -> SafeReinstall.Removal.NOT_REMOVED
+                    }
                 }
 
                 override suspend fun install(plan: SafeReinstall.Plan, staged: StagedBuild): InstallResult {
@@ -567,6 +688,22 @@ class LauncherRepository(private val context: Context) {
             describe = { UserMessage.of(it) },
             onStep = { step -> log.debug("reinstall", "${app.id}: ${step.name.lowercase()}") },
         )
+    }
+
+    /**
+     * A removal Android didn't answer in time: its dialog may still be on screen. A late "not removed" (the dialog
+     * cancelled) with the app still there drops the kept build; a late OK leaves it, and the details offer it once the
+     * app is seen to be gone. Nothing is deleted on silence.
+     */
+    private fun watchLateAnswer(appId: String, pending: Deferred<ApkInstaller.RemovalAnswer>) {
+        LauncherWork.scope.launch {
+            val late = withTimeoutOrNull(LATE_ANSWER_MS) { pending.await() }
+            if (late == null) { pending.cancel(); return@launch }
+            log.log("reinstall $appId: Android answered the removal late: ${late.name.lowercase()}")
+            if (late != ApkInstaller.RemovalAnswer.REMOVED && isInstalled(appId)) {
+                kept.forApp(appId)?.takeIf { it.awaitingRemoval }?.let(::discardKept)
+            }
+        }
     }
 
     /**
@@ -1153,6 +1290,14 @@ private const val MAX_RELEASE_PAGES = 4
 
 /** No release feed to reach (no download server set, or a debug feed with no address). */
 private const val NO_FEED = "No download server is set"
+
+/** How long Android's answer to a removal is waited for before the build is kept and the slot freed. */
+private const val REMOVAL_ANSWER_MS = 10 * 60 * 1000L
+/** How much longer a late answer is listened for (it can only drop a kept build, never install one). */
+private const val LATE_ANSWER_MS = 2 * 60 * 60 * 1000L
+/** How long a ready build waits for the launcher to be in front before it's set aside (nothing removed). */
+private const val FOREGROUND_WAIT_MS = 30 * 60 * 1000L
+private const val FOREGROUND_SETTLE_MS = 750L
 
 /** Keeps a release tag safe to use as a filename component. */
 object PathSafe {

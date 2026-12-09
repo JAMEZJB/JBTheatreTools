@@ -225,10 +225,18 @@ enum SelfUpdate {
         clearStaleStaging()
         let pid = ProcessInfo.processInfo.processIdentifier
         let zip = stagingDir.appendingPathComponent("\(pid)-\(PathSafe.component(asset.name))")
-        try await client.downloadAsset(owner: s.owner, repo: s.repo, assetId: asset.id, to: zip)
         var signedHash: String?
-        let verification = try await AppState.verifyDownload(zip, asset: asset, release: target, app: CatalogApp.forSelf(s),
+        let verification: VerifyResult
+        do {
+            try await client.downloadAsset(owner: s.owner, repo: s.repo, assetId: asset.id, to: zip,
+                                           maxBytes: DownloadLimits.maxFor(asset.name, listedSize: Int64(asset.size)),
+                                           name: asset.name)
+            verification = try await AppState.verifyDownload(zip, asset: asset, release: target, app: CatalogApp.forSelf(s),
                                                              client: client, onVerifiedHash: { signedHash = $0 })
+        } catch {
+            try? fm.removeItem(at: zip)   // refused or failed: nothing of it stays in the staging folder
+            throw error
+        }
         guard verification == .verified, let signedHash else {
             try? fm.removeItem(at: zip)
             throw NSError(domain: "JBTheatreTools", code: 2, userInfo: [NSLocalizedDescriptionKey:

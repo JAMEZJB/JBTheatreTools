@@ -13,7 +13,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Pure-managed Ed25519 + BLAKE2b for minisign verification: .NET's BCL has no Ed25519 (audit F1).
+    <!-- Pure-managed Ed25519 + BLAKE2b for minisign verification: .NET's BCL has no Ed25519.
          Pinned to an exact version (no floating range) — bump deliberately. -->
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
   </ItemGroup>

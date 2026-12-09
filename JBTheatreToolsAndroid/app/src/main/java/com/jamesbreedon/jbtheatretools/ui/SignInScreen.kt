@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import com.jamesbreedon.jbtheatretools.BuildConfig
 import com.jamesbreedon.jbtheatretools.core.AuthMode
 import com.jamesbreedon.jbtheatretools.core.DownloadAccess
+import com.jamesbreedon.jbtheatretools.core.Passphrase
 
 /**
  * Download access (opened from About): the suite passphrase (or a fine-grained PAT) is pasted once and kept in
@@ -128,6 +129,8 @@ fun SignInScreen(vm: LauncherViewModel) {
                 modifier = Modifier.fillMaxWidth(),
                 enabled = when (mode) {
                     AuthMode.DEBUG_FEED -> feedBase.isNotBlank()
+                    // A passphrase counts only if something is left once it's normalised (not punctuation alone).
+                    AuthMode.SERVER -> Passphrase.isUsable(secret)
                     else -> secret.isNotBlank()
                 },
             ) { vm.signIn(secret, mode, feedBase, feedKey) }

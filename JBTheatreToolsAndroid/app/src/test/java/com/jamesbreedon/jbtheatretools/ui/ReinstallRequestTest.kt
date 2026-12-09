@@ -2,6 +2,7 @@ package com.jamesbreedon.jbtheatretools.ui
 
 import com.jamesbreedon.jbtheatretools.core.AppStatus
 import com.jamesbreedon.jbtheatretools.core.CatalogApp
+import com.jamesbreedon.jbtheatretools.core.KeptBuild
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -53,5 +54,25 @@ class ReinstallRequestTest {
 
     @Test fun nothingInstalledMeansNoPlan() {
         assertNull(ReinstallRequest.picked(app, "v0.9.0", installed = null, devChannel = false).plan())
+    }
+
+    @Test fun aKeptRecordComesBackAsTheSameRetry() {
+        val record = KeptBuild(
+            appId = "dmx", name = "DMX Tools", tag = "v1.1.0", assetName = "DMXTools-1.1.0-android-arm64.apk",
+            sha256 = "placeholder", fileName = "dmx-v1.1.0-placeholder.apk", from = "1.3.0", kind = "ROLL_BACK",
+            lenient = false, devChannel = true, reason = "the install was cancelled",
+        )
+        val retry = ReinstallRetry.of(record, app)!!
+        assertEquals("v1.1.0", retry.plan.tag)          // the exact version, not the latest
+        assertEquals("1.3.0", retry.plan.from)
+        assertTrue(retry.plan.devChannel)
+        assertEquals(ReinstallRequest.Kind.ROLL_BACK, retry.request.kind)   // a roll back is still held after it installs
+        assertEquals("1.1.0", retry.request.target)
+        assertTrue(retry.request.needsRemoval)
+        assertEquals("the install was cancelled", retry.reason)
+        assertFalse(retry.awaitingRemoval)
+        assertNull(ReinstallRetry.of(record, null))   // no longer in the catalog
+        // An unknown kind (a newer launcher's record) reads as a hand-picked version.
+        assertEquals(ReinstallRequest.Kind.PICKED, ReinstallRetry.of(record.copy(kind = "SOMETHING_NEW"), app)!!.request.kind)
     }
 }

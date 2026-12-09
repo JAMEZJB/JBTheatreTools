@@ -19,20 +19,26 @@ enum ClaudeSettingsFile {
     }
 
     /// Sets the suite-wide show lock, keeping everything else in the file. An unreadable file is replaced by a fresh,
-    /// disconnected one rather than refusing the switch: the operator is never blocked.
-    static func setSuiteShowLock(_ on: Bool, at url: URL = url) {
+    /// disconnected one rather than refusing the switch: the operator is never blocked. True when the file now says
+    /// `on`; false when it couldn't be saved (the caller keeps its own lock and says so: see `SharedShowLock`).
+    @discardableResult
+    static func setSuiteShowLock(_ on: Bool, at url: URL = url) -> Bool {
         var d: [String: Any] = ["schema": 1, "enabled": false, "showLock": false, "apps": [String: Any]()]
         if let data = try? Data(contentsOf: url), let old = SuiteBackup.jsonObject(data),
            (old["schema"] as? NSNumber)?.intValue == 1 {
             d = old
         }
-        guard d["showLock"] as? Bool != on || !FileManager.default.fileExists(atPath: url.path) else { return }
+        guard d["showLock"] as? Bool != on || !FileManager.default.fileExists(atPath: url.path) else { return true }
         d["showLock"] = on
         do {
             try writePrivate(try SuiteBackup.jsonData(d), to: url)
             AppLog.shared.debug("claude", "claude.json: suite show lock set to \(on ? "on" : "off") (shared with Stagehand and the apps)")
+            return true
         }
-        catch { AppLog.shared.error("claude", "claude.json could not be saved at \(url.path), so the show lock change is not shared", error) }
+        catch {
+            AppLog.shared.error("claude", "claude.json could not be saved at \(url.path), so the show lock change is not shared", error)
+            return false
+        }
     }
 
     /// Apps whose own Show lock is on (their in-window switch, Stagehand, or the launcher's app details).
@@ -74,6 +80,80 @@ enum ClaudeSettingsFile {
             throw error
         }
     }
+}
+
+/// Keeps the launcher's own show lock and the suite-wide one in claude.json (what Stagehand and every app read) in step,
+/// and remembers a write that didn't land (the same rules as the Windows launcher). The launcher's own lock always takes
+/// effect at once; when the shared file can't be written the switch is kept as `pending`, the window says so (`warning`)
+/// with a Retry, and nothing read back from the file may undo it meanwhile: a stale "off" in claude.json is never adopted
+/// while a lock-on waits to be written.
+final class SharedShowLock {
+    static let onFailed = "Launcher locked. Couldn't turn on show lock for apps."
+    static let offFailed = "Launcher unlocked. Couldn't turn off show lock for apps, so they still have it on."
+
+    /// Writes the suite-wide lock; false (or a throw) = not saved.
+    private let write: (Bool) throws -> Bool
+    /// Reads it; nil = no file, or unreadable.
+    private let read: () -> Bool?
+
+    /// The value the launcher holds that the apps don't see yet (a failed write), or nil when in step.
+    private(set) var pending: Bool?
+
+    init(write: @escaping (Bool) throws -> Bool, read: @escaping () -> Bool?) {
+        self.write = write
+        self.read = read
+    }
+
+    /// The one-line warning for the window, or nil when the apps see what the launcher does.
+    var warning: String? { pending.map { $0 ? Self.onFailed : Self.offFailed } }
+
+    /// The warning as the two files say it now, for a reader that didn't make the write itself (the hidden copy behind
+    /// the web trigger): the launcher's settings have show lock on and claude.json doesn't.
+    static func warningFor(launcherLock: Bool, shared: Bool?) -> String? {
+        launcherLock && shared != true ? onFailed : nil
+    }
+
+    /// Writes `on` for every app. True = saved; false = kept as `pending`.
+    @discardableResult
+    func publish(_ on: Bool) -> Bool {
+        let ok = (try? write(on)) ?? false
+        pending = ok ? nil : on
+        return ok
+    }
+
+    /// Tries the waiting write again (the Retry button). True when nothing is waiting any more.
+    @discardableResult
+    func retry() -> Bool {
+        guard let p = pending else { return true }
+        return publish(p)
+    }
+
+    /// At start: either side locked → both locked (never unlock silently). True when the launcher must turn its own lock
+    /// on to match; a launcher lock the file doesn't have yet is written (and kept pending if that fails).
+    func start(local: Bool) -> Bool {
+        let shared = read()
+        if shared == true && !local { return true }
+        if local && shared != true { publish(true) }
+        return false
+    }
+
+    /// The window came forward: what the launcher should take from claude.json (a change made in Stagehand or an app's
+    /// own switch), or nil for nothing. A lock-on still waiting is tried again (once) first and, while it can't be
+    /// written, nothing is taken. A lock-off still waiting is not retried by itself (it would undo a lock someone has
+    /// since turned on elsewhere): it clears when the file reads off, and until then nothing is taken.
+    func activated(local: Bool) -> Bool? {
+        if pending == true && !retry() { return nil }
+        let shared = read()
+        if pending == false {
+            if shared == false { pending = nil }
+            return nil
+        }
+        if let s = shared, s != local { return s }
+        return nil
+    }
+
+    /// The launcher's lock was set from claude.json itself: there is nothing left to write.
+    func adopted() { pending = nil }
 }
 
 /// The words every show lock switch uses (the apps', Stagehand's and the launcher's), so they read the same.

@@ -42,7 +42,7 @@ public sealed class Catalog
             return r.ReadToEnd();
         }
 
-        // No walking up from the CWD (audit F9): a catalog.json in a parent of an arbitrary working
+        // No walking up from the CWD: a catalog.json in a parent of an arbitrary working
         // directory must never be trusted to dictate owners/repos/relay. The shipped exe embeds it;
         // bare-binary / dev use must pass --catalog explicitly.
         throw new FileNotFoundException("catalog.json is not embedded; pass --catalog <path>.");

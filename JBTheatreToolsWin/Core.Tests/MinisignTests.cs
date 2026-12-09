@@ -4,7 +4,7 @@ using Xunit;
 namespace JBTheatreTools.Tests;
 
 /// <summary>Signature verification against the REAL signed manifest from the public JBTheatreTools v1.15.0
-/// release (Fixtures/), signed offline by the controller with the suite key — so these prove interoperability
+/// release (Fixtures/), signed offline with the suite key — so these prove interoperability
 /// with the actual signing side, not just self-consistency.</summary>
 public class MinisignTests
 {
@@ -24,7 +24,7 @@ public class MinisignTests
     public void ParseExtractsFields()
     {
         var sig = Minisign.Parse(Minisig);
-        Assert.True(sig.Prehashed, "controller signs in minisign's default \"ED\" mode (Ed25519 over BLAKE2b-512)");
+        Assert.True(sig.Prehashed, "releases are signed in minisign's default \"ED\" mode (Ed25519 over BLAKE2b-512)");
         Assert.Equal(Release, sig.TrustedComment);
         Assert.Equal(64, sig.Sig.Length);
         Assert.Equal(64, sig.GlobalSig.Length);

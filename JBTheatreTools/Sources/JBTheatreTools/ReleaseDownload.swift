@@ -4,7 +4,9 @@ import Foundation
 /// folder, for a PC that has no internet of its own (Stagehand copies the three files over and runs `--install-file`
 /// there). The files are checked here with the same rules as `--install-file`: the signature must verify with the
 /// embedded suite key for "<repo> <tag>", the asset must be listed in the signed SHA256SUMS with a matching hash, and its
-/// size must be the one the release lists. Each file is downloaded under a hidden staging name in the folder and only
+/// size must be the one the release lists. SHA256SUMS and its signature are held to their size ceilings
+/// (`DownloadLimits`): the command line passes each file's ceiling to the download, and they are read back bounded.
+/// Each file is downloaded under a hidden staging name in the folder and only
 /// renamed into place once all three check out, so a failure leaves nothing behind (and never touches a file that was
 /// already there).
 enum ReleaseDownload {
@@ -90,8 +92,10 @@ enum ReleaseDownload {
     static func verify(file: URL, assetName: String, expectedSize: Int, sums: URL, sig: URL,
                        repo: String, tag: String, publicKey: String = Minisign.suitePublicKey) throws -> (Int, String) {
         let release = "\(repo) \(tag)"
-        let sumsData = try Data(contentsOf: sums)
-        let sigText = String(decoding: try Data(contentsOf: sig), as: UTF8.self)
+        // Both small files are read with their ceilings held (DownloadLimits), whatever wrote them.
+        let sumsData = try DownloadLimits.read(sums, name: sumsName, max: DownloadLimits.maxFor(sumsName, listedSize: 0))
+        let sigText = String(decoding: try DownloadLimits.read(sig, name: sigName, max: DownloadLimits.maxFor(sigName, listedSize: 0)),
+                             as: UTF8.self)
         do {
             try Minisign.verify(manifest: sumsData, minisig: sigText, expectedTrustedComment: release, publicKeyBase64: publicKey)
         } catch {

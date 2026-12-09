@@ -5,9 +5,9 @@ import CryptoKit
 ///
 /// Why: a `SHA256SUMS` fetched from the same release, over the same channel, as the payload only proves
 /// the download wasn't corrupted in transit — it can't tell a hostile release (or a hostile relay) from a
-/// real one. The controller signs every release's `SHA256SUMS` OFFLINE with the suite's minisign key,
+/// real one. Every release's `SHA256SUMS` is signed offline with the suite's minisign key,
 /// and the launcher embeds the public key: a manifest is trusted only if that signature verifies.
-/// The key never leaves the controller; this code only ever verifies. (Audit F1.)
+/// This code holds no secret key: it only ever verifies, against the pinned public key.
 ///
 /// minisign file format (`SHA256SUMS.minisig`):
 ///   untrusted comment: <ignored>
@@ -15,7 +15,7 @@ import CryptoKit
 ///   trusted comment: <text>
 ///   base64( global signature(64) )                     Ed25519 over ( signature ‖ trusted comment )
 ///
-/// The controller's trusted comment is `<repo> <tag>`; verifying it against the release being installed
+/// The signed trusted comment is `<repo> <tag>`; verifying it against the release being installed
 /// binds a manifest to ONE release, so a validly-signed manifest from another release can't be replayed.
 enum Minisign {
     /// The suite's minisign public key (key id FC6699A439B42178). Rotating it means a launcher release.
@@ -80,7 +80,7 @@ enum Minisign {
     }
 
     /// Verifies `minisig` over `manifest` with the suite key, failing closed on any problem. When
-    /// `expectedTrustedComment` is given (the controller signs `<repo> <tag>`), the signed comment must
+    /// `expectedTrustedComment` is given (releases are signed with `<repo> <tag>`), the signed comment must
     /// match it exactly, binding the manifest to that one release.
     static func verify(manifest: Data, minisig: String, expectedTrustedComment: String?,
                        publicKeyBase64: String = suitePublicKey) throws {

@@ -32,7 +32,7 @@ struct Catalog: Decodable {
         if let url = Bundle.main.url(forResource: "catalog", withExtension: "json") {
             return try Data(contentsOf: url)
         }
-        // No walking up from the CWD (audit F9): trusting the first catalog.json found in a parent of an
+        // No walking up from the CWD: trusting the first catalog.json found in a parent of an
         // arbitrary working directory would let a downloaded folder's catalog dictate owners/repos/relay.
         // The shipped .app always has it bundled; bare-binary / dev use must pass --catalog explicitly.
         throw CocoaError(.fileNoSuchFile, userInfo: [

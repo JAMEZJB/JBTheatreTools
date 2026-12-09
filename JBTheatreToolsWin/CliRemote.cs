@@ -45,6 +45,7 @@ public static partial class Cli
     private static int CodeFor(Exception ex, bool downloading = false) => ex switch
     {
         SupportLock.BusyException => ExitCode.Busy,
+        NotEnoughDiskSpaceException => ExitCode.Failed,   // this PC's drive is full: not a bad file, not worth a retry
         InstallVerificationException or InvalidDataException or DownloadTooLargeException => ExitCode.Rejected,
         GitHubException { Kind: GitHubErrorKind.Unauthorized or GitHubErrorKind.NotAccessible } => ExitCode.NoAccess,
         GitHubException { Kind: GitHubErrorKind.NoRelease or GitHubErrorKind.AssetNotFound } => ExitCode.NotFound,
@@ -114,10 +115,11 @@ public static partial class Cli
                     }
                 }
                 catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.NotAccessible) { o["status"] = "no-access"; }
+                // The same words as the Mac: "needs-passphrase" when the download server refused a request that carried
+                // no passphrase, "unauthorized" when it (or GitHub) refused the passphrase or token that was sent.
                 catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.Unauthorized)
                 {
-                    o["status"] = "unauthorized";
-                    if (!client.SendsCredential) o["error"] = ge.Message;   // the download server wants the passphrase
+                    o["status"] = DownloadAccess.ListStatusForRefusal(ServerConfigured, client.SendsCredential);
                 }
                 catch (Exception ex) { o["status"] = "error"; o["error"] = ex.Message; }
             }
@@ -226,7 +228,7 @@ public static partial class Cli
             if (!names.Contains(assetName))
                 return Fail(ExitCode.Usage, $"{assetName} isn't a build of {app.Name}{app.VariantSuffix(variant)}. Its builds: {string.Join(", ", names.OrderBy(n => n, StringComparer.Ordinal))}.");
         }
-        if (!HasAuth(token)) return Fail(ExitCode.NoAccess, "no auth (save a token or the suite passphrase in the app, set %GITHUB_TOKEN%, or pass --server + --server-pass).");
+        if (!HasAuth(token)) return Fail(ExitCode.NoAccess, NoAccessHelp);
 
         using var client = MakeClient(token);
         try

@@ -265,6 +265,20 @@ fun LauncherScreen(vm: LauncherViewModel, widthClass: WindowWidthSizeClass) {
                     VSpace(12.dp)
                 }
                 val retry = state.reinstallRetries[app.id]
+                if (retry != null && retry.awaitingRemoval && status?.isInstalled == true) {
+                    // Android never answered the removal: the checked build waits in case the app is removed.
+                    val kept = VersionCompare.display(retry.plan.tag)
+                    SmallText(
+                        "Android didn't answer when asked to remove ${app.name}. The checked $kept is kept: " +
+                            "if ${app.name} is removed, it's offered here to install.",
+                        color = c.text2, weight = FontWeight.Medium, maxLines = 4,
+                    )
+                    VSpace(10.dp)
+                    SecondaryButton("Delete the kept $kept", Modifier.fillMaxWidth(), enabled = progress?.isActive != true) {
+                        vm.forgetRetry(app.id)
+                    }
+                    VSpace(10.dp)
+                }
                 if (retry != null && status?.isInstalled != true) {
                     // Removed for an older version that didn't install: say so plainly, and offer the kept build.
                     val again = VersionCompare.display(retry.plan.tag)
@@ -296,7 +310,10 @@ fun LauncherScreen(vm: LauncherViewModel, widthClass: WindowWidthSizeClass) {
                         vm.askBackToRelease(app)
                     }
                     VSpace(10.dp)
-                } else if (!state.showLock && status?.canInstall == true && (!status.isInstalled || status.updatePending)) {
+                } else if (!state.showLock && status?.canInstall == true && (!status.isInstalled || status.updatePending) &&
+                    !(retry != null && !status.isInstalled)
+                ) {
+                    // (With a kept build the app installs that exact version, above — never "the latest" from here.)
                     SecondaryButton(
                         if (status.isInstalled) "Update" else "Install",
                         Modifier.fillMaxWidth(),

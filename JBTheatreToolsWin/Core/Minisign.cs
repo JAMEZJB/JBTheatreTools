@@ -10,9 +10,9 @@ namespace JBTheatreTools;
 ///
 /// Why: a <c>SHA256SUMS</c> fetched from the same release, over the same channel, as the payload only proves
 /// the download wasn't corrupted in transit — it can't tell a hostile release (or a hostile relay) from a
-/// real one. The controller signs every release's <c>SHA256SUMS</c> OFFLINE with the suite's minisign key,
-/// and the launcher embeds the public key: a manifest is trusted only if that signature verifies. The key
-/// never leaves the controller; this code only ever verifies. (Audit F1.)
+/// real one. Every release's <c>SHA256SUMS</c> is signed OFFLINE with the suite's minisign key, and the
+/// launcher embeds the public key: a manifest is trusted only if that signature verifies. The secret key
+/// never goes near the release builds; this code only ever verifies.
 ///
 /// minisign file format (<c>SHA256SUMS.minisig</c>):
 ///   untrusted comment: (ignored)
@@ -20,7 +20,7 @@ namespace JBTheatreTools;
 ///   trusted comment: (text)
 ///   base64( global signature(64) )                  Ed25519 over ( signature ‖ trusted comment )
 ///
-/// The controller's trusted comment is "&lt;repo&gt; &lt;tag&gt;"; verifying it against the release being installed
+/// The signed trusted comment is "&lt;repo&gt; &lt;tag&gt;"; verifying it against the release being installed
 /// binds a manifest to ONE release, so a validly-signed manifest from another release can't be replayed.
 /// </summary>
 public static class Minisign
@@ -74,7 +74,7 @@ public static class Minisign
 
     /// <summary>
     /// Verifies <paramref name="minisig"/> over <paramref name="manifest"/> with the suite key, failing closed
-    /// on any problem. When <paramref name="expectedTrustedComment"/> is given (the controller signs
+    /// on any problem. When <paramref name="expectedTrustedComment"/> is given (the signature's comment is
     /// "&lt;repo&gt; &lt;tag&gt;"), the signed comment must match it exactly, binding the manifest to that one release.
     /// </summary>
     public static void Verify(byte[] manifest, string minisig, string? expectedTrustedComment, string? publicKeyBase64 = null)

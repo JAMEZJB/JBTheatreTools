@@ -3,8 +3,11 @@ import Foundation
 /// How big each kind of release file may be (parity with the Windows and Android launchers). A build is bounded by the
 /// size its release lists; the two small files that vouch for it (SHA256SUMS and its minisign signature) get fixed
 /// ceilings far above anything a real release publishes, so a wrong or hostile server can't make the launcher fill the
-/// disk or memory with a "checksum list". Checked against the size the server announces as soon as it's known, while
-/// the bytes arrive, and on a copy read from a folder (`--install-file`).
+/// disk or memory with a "checksum list". Every release download on this Mac passes its ceiling to
+/// `GitHubClient.downloadAsset` (installs and updates in the window, the launcher's own update, and the command line's
+/// `--install`, `--download`, `--self-download` and `--self-update`): it is checked against the size the server
+/// announces as soon as it's known, while the bytes arrive, and on the finished file. SHA256SUMS and its signature are
+/// then read back with `read`, which holds the same ceiling.
 enum DownloadLimits {
     /// A real SHA256SUMS lists a few dozen builds in a few KB.
     static let sumsMax: Int64 = 1_000_000

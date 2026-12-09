@@ -1,6 +1,6 @@
 namespace JBTheatreTools;
 
-/// <summary>Lenient, overflow-safe version-string comparison (audit F13). Tolerates a leading "v" and
+/// <summary>Lenient, overflow-safe version-string comparison. Tolerates a leading "v" and
 /// differing component counts; parses each numeric segment into a <c>long</c> with saturation, so a long
 /// numeric tag (e.g. "v20260906123456") can't wrap a 32-bit int and compare as OLDER than the installed
 /// build — which would silently hide an update. Shared by the WinForms <c>Versions</c> facade so there's

@@ -87,4 +87,38 @@ public sealed class HeadlessHostTests
         Assert.Equal(64, a.Length);
         Assert.NotEqual(a, b);   // unreadable → an unguessable stand-in refuses every press
     }
+
+    [Fact]
+    public void TheHiddenCopyReportsWhatClaudeJsonSaysAfterTheWindowsWriteFailed()
+    {
+        // The window locked the launcher earlier but couldn't write claude.json: settings say on, the apps' file says off.
+        bool settingsLock = true;
+        bool? shared = false;
+        bool refuse = true;
+        var apps = new List<LauncherActions.App> { new("dmxtools", "DMX Tools", new[] { new LauncherActions.Slot("dmxtools", "") }) };
+        // Composed as TriggerHostMain composes it, with stand-ins for the two files.
+        var host = new HeadlessActionHost(apps, () => settingsLock || shared == true,
+            () => { settingsLock = true; if (!refuse) shared = true; },
+            () => new List<string>(), _ => null, _ => false, _ => { }, "1.41.0", _ => { },
+            showLockWarning: () => SharedShowLock.WarningFor(settingsLock, shared),
+            appsShowLock: () => shared == true);
+        var trigger = new LauncherTrigger(host, HeadlessTrigger.Gate(() => true, () => { }), () => "");
+        Assert.Equal("", trigger.Server.Start("127.0.0.1", 0));
+        int port = trigger.Server.Port;
+        try
+        {
+            var status = JsonNode.Parse(Post(port, "/actions/status").Body)!;
+            Assert.True(status["show_lock"]!.GetValue<bool>());
+            Assert.False(status["apps_show_lock"]!.GetValue<bool>());   // what the file says, not what the launcher wants
+            var press = Post(port, "/actions/show-lock-on");
+            Assert.Equal(502, press.Status);                              // tried again, still not for the apps
+            Assert.False(JsonNode.Parse(press.Body)!["apps_show_lock"]!.GetValue<bool>());
+            refuse = false;
+            Assert.Equal(200, Post(port, "/actions/show-lock-on").Status);
+            Assert.True(JsonNode.Parse(Post(port, "/actions/status").Body)!["apps_show_lock"]!.GetValue<bool>());
+            shared = null;                                                // claude.json gone: the apps have no lock
+            Assert.False(JsonNode.Parse(Post(port, "/actions/status").Body)!["apps_show_lock"]!.GetValue<bool>());
+        }
+        finally { trigger.Server.Stop(); }
+    }
 }

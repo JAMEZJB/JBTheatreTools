@@ -13,6 +13,9 @@ public interface ILauncherActionHost
     /// <summary>Set when the apps don't see the launcher's show lock (claude.json couldn't be written):
     /// <see cref="SharedShowLock.Warning"/>. Null when they agree.</summary>
     string? ShowLockWarning => null;
+    /// <summary>What claude.json says the apps have (the suite-wide show lock), read from the file; null = not known, and
+    /// the reply then works it out from <see cref="ShowLock"/> and <see cref="ShowLockWarning"/>.</summary>
+    bool? AppsShowLock => null;
     /// <summary>The catalog's apps, in catalog order, each with its install slots (the Full edition first).</summary>
     IReadOnlyList<LauncherActions.App> Apps();
     /// <summary>The app ids ticked in Settings → Dashboard web trigger (only these can be opened).</summary>
@@ -68,7 +71,7 @@ public static class LauncherActions
             var warning = host.ShowLockWarning;
             return (200, WebTriggerContract.Reply(true, id, "Launcher status",
                 StatusLine(f, now) + (warning != null ? " · " + warning.TrimEnd('.') : ""), Secs(),
-                ("show_lock", f.ShowLock), ("apps_show_lock", warning == null ? f.ShowLock : !f.ShowLock), ("apps_installed", f.Installed), ("updates_waiting", f.LastCheck == null ? null : f.Updates),
+                ("show_lock", f.ShowLock), ("apps_show_lock", host.AppsShowLock ?? (warning == null ? f.ShowLock : !f.ShowLock)), ("apps_installed", f.Installed), ("updates_waiting", f.LastCheck == null ? null : f.Updates),
                 ("last_check", f.LastCheck?.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture)),
                 ("launcher_version", VersionCompare.Norm(f.Version))));
         }
@@ -82,7 +85,7 @@ public static class LauncherActions
             if (host.ShowLockWarning is { } warning)
             {
                 var partial = WebTriggerContract.Reply(false, id, "Show lock on", warning.TrimEnd('.'), Secs(),
-                    ("show_lock", host.ShowLock), ("apps_show_lock", false), ("changed", changed), ("downloads_stopped", stopped));
+                    ("show_lock", host.ShowLock), ("apps_show_lock", host.AppsShowLock ?? false), ("changed", changed), ("downloads_stopped", stopped));
                 partial["error"] = warning;
                 return (502, partial);
             }

@@ -25,10 +25,11 @@ public static class ClaudeSettingsFile
 
     /// <summary>Sets the suite-wide show lock and keeps the rest of the file. An unreadable file becomes a fresh,
     /// disconnected one rather than refusing the switch: the operator is never blocked. Never throws (false = not saved;
-    /// the launcher's own show lock still holds).</summary>
-    public static bool SetSuiteShowLock(bool on, string? path = null)
+    /// the launcher's own show lock still holds). A refused replace is tried again up to <paramref name="retries"/> times,
+    /// 50 ms apart (0 = one try only, for code on the UI thread that mustn't wait).</summary>
+    public static bool SetSuiteShowLock(bool on, string? path = null, int retries = 40)
     {
-        try { Write(on, path ?? DefaultPath); return true; }
+        try { Write(on, path ?? DefaultPath, retries); return true; }
         catch (Exception) { return false; }
     }
 
@@ -67,7 +68,7 @@ public static class ClaudeSettingsFile
         catch (Exception) { return false; }
     }
 
-    private static void Write(bool on, string p)
+    private static void Write(bool on, string p, int retries)
     {
         JsonObject d = new() { ["schema"] = 1, ["enabled"] = false, ["showLock"] = false, ["apps"] = new JsonObject() };
         try
@@ -81,7 +82,7 @@ public static class ClaudeSettingsFile
         for (int attempt = 0; ; attempt++)
         {
             try { SuiteBackup.AtomicWrite(p, SuiteBackup.Json(d)); return; }
-            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < 40) { Thread.Sleep(50); }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < retries) { Thread.Sleep(50); }
         }
     }
 }

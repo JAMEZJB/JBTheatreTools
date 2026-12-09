@@ -368,10 +368,12 @@ public sealed class HeadlessActionHost(
     Action<string> launch,
     string version,
     Action<string> log,
-    Func<string?>? showLockWarning = null) : ILauncherActionHost
+    Func<string?>? showLockWarning = null,
+    Func<bool?>? appsShowLock = null) : ILauncherActionHost
 {
     public bool ShowLock => showLock();
     public string? ShowLockWarning => showLockWarning?.Invoke();
+    public bool? AppsShowLock => appsShowLock?.Invoke();
 
     public int TurnShowLockOn(string source)
     {

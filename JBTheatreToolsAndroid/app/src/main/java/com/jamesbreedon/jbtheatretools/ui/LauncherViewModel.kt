@@ -19,6 +19,7 @@ import com.jamesbreedon.jbtheatretools.core.AppVisibility
 import com.jamesbreedon.jbtheatretools.core.Appearance
 import com.jamesbreedon.jbtheatretools.core.AppStatus
 import com.jamesbreedon.jbtheatretools.core.AuthMode
+import com.jamesbreedon.jbtheatretools.core.Passphrase
 import com.jamesbreedon.jbtheatretools.core.AutoUpdatePolicy
 import com.jamesbreedon.jbtheatretools.core.AutoUpdateScheduler
 import com.jamesbreedon.jbtheatretools.core.CatalogApp
@@ -31,7 +32,7 @@ import com.jamesbreedon.jbtheatretools.core.LauncherWhatsNew
 import com.jamesbreedon.jbtheatretools.core.Notifier
 import com.jamesbreedon.jbtheatretools.core.SafeReinstall
 import com.jamesbreedon.jbtheatretools.core.SetupPlanner
-import com.jamesbreedon.jbtheatretools.core.StagedBuild
+import com.jamesbreedon.jbtheatretools.core.KeptBuild
 import com.jamesbreedon.jbtheatretools.core.SetupProfile
 import com.jamesbreedon.jbtheatretools.core.StatusFilter
 import com.jamesbreedon.jbtheatretools.core.UpdateAnnouncer
@@ -137,15 +138,33 @@ data class ReinstallRequest(
 
 /**
  * An older version whose install didn't finish after Android removed the app: the app is NOT installed now, and the
- * verified build is kept so it can install again without another download.
+ * verified build is kept so it can install again without another download. [record] is its copy on disk (beside the
+ * build), so the offer is still there after the launcher closes.
  */
 data class ReinstallRetry(
     val request: ReinstallRequest,
     val plan: SafeReinstall.Plan,
-    val staged: StagedBuild,
+    val record: KeptBuild,
+) {
     /** Why the install didn't finish ("the install was cancelled", "show lock is on", …). */
-    val reason: String,
-)
+    val reason: String get() = record.reason
+
+    /** Android never answered the removal: the app may still be installed; offered to install once it's gone. */
+    val awaitingRemoval: Boolean get() = record.awaitingRemoval
+
+    companion object {
+        /** The retry a kept build's [record] stands for, or null when [app] isn't in the catalog any more. */
+        fun of(record: KeptBuild, app: CatalogApp?): ReinstallRetry? {
+            app ?: return null
+            val kind = runCatching { ReinstallRequest.Kind.valueOf(record.kind) }.getOrDefault(ReinstallRequest.Kind.PICKED)
+            val request = ReinstallRequest(
+                app, record.tag, VersionCompare.norm(record.tag), record.from, kind, needsRemoval = true,
+                devChannel = record.devChannel,
+            )
+            return ReinstallRetry(request, record.plan().copy(name = app.name), record)
+        }
+    }
+}
 
 data class LauncherUiState(
     /** There is a release feed to check. True without a passphrase: full releases download with no credential. */
@@ -323,11 +342,14 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         AppVisibility.foreground = true   // the view model is created with the activity, i.e. on screen
-        // Builds kept for a retry live only as long as the screen that offered it; older ones are left-overs.
-        viewModelScope.launch(Dispatchers.IO) { repo.sweepStaged(olderThanMs = 6 * 60 * 60 * 1000L) }
+        // A build kept for a retry stays (with its record) until it's installed or dismissed; a download that never
+        // finished is a left-over. Then what's installed and each app's previous version, off the main thread.
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { repo.sweepStaged(olderThanMs = 6 * 60 * 60 * 1000L) }
+            refreshInstalledOnly()
+        }
         prepareLauncherWhatsNew()
         reloadHistory()
-        refreshInstalledOnly()   // what's installed and each app's previous version, off the main thread
         if (repo.canCheck()) refresh()
         updateShortcuts()
         if (_state.value.notifyUpdates) notifier.ensureChannel()
@@ -509,7 +531,14 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     fun signIn(secret: String, mode: AuthMode, debugBase: String = "", debugKey: String = "") {
         when (mode) {
             AuthMode.TOKEN -> repo.secrets.saveToken(secret)
-            AuthMode.SERVER -> repo.secrets.savePassphrase(secret)
+            AuthMode.SERVER -> {
+                // Empty once normalised (blank, or punctuation alone) is no passphrase: nothing is saved or sent.
+                if (!Passphrase.isUsable(secret)) {
+                    _state.update { it.copy(snackbar = "That isn't a passphrase — it needs letters or numbers.") }
+                    return
+                }
+                repo.secrets.savePassphrase(secret)
+            }
             AuthMode.DEBUG_FEED -> {
                 repo.settings.debugFeedBase = debugBase
                 if (debugKey.isNotBlank()) repo.settings.debugFeedMinisignKey = debugKey
@@ -605,6 +634,12 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     ) {
         _state.update { it.copy(sheetFor = null) }
         if (blockedByLock()) return
+        // Removed for an older version that didn't install: an ordinary Install would fetch the latest instead of the
+        // version chosen. Offer the kept build (the sheet says why); a hand-picked version still goes ahead.
+        _state.value.reinstallRetries[app.id]?.let { retry ->
+            val installed = _state.value.statuses.firstOrNull { it.app.id == app.id }?.isInstalled == true
+            if (tag == null && !installed) { _state.update { it.copy(retrySheet = retry) }; return }
+        }
         if (!repo.canRequestInstalls()) {
             _state.update {
                 it.copy(snackbar = "Allow JB Theatre Tools to install apps, then try again.")
@@ -666,7 +701,10 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         // Re-derived when the list runs out, so an update found (or a hold released) meanwhile is picked up too.
         val derive: () -> List<BatchSlot> = {
             val s = _state.value.statuses
-            (if (installAll) BatchRules.installAllWork(s) else BatchRules.updateWork(s)).map(BatchRules::slotOf)
+            // An app with a kept build waits for that exact version (its own button), never "the latest".
+            val kept = _state.value.reinstallRetries.keys
+            (if (installAll) BatchRules.installAllWork(s) else BatchRules.updateWork(s))
+                .filter { it.app.id !in kept }.map(BatchRules::slotOf)
         }
         val work = derive()
         if (work.isEmpty() && (installAll || _state.value.launcherUpdate == null)) return
@@ -831,13 +869,12 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
             }
             val held = repo.settings.heldApps
             val previous = ids.mapNotNull { id -> repo.settings.previousVersion(id)?.let { id to it } }.toMap()
-            // Installed again (from its row, say): a kept build for that app is no longer needed.
-            val settled = _state.value.reinstallRetries.filterKeys { installedNow[it] != null && !repo.isInstalling(it) }
-            if (settled.isNotEmpty()) withContext(Dispatchers.IO) { settled.values.forEach { repo.discardStaged(it.staged) } }
+            // The kept builds, as their records on disk say (they outlive the screen and the process).
+            val (retries, removedAfterAll) = withContext(Dispatchers.IO) { keptRetries(installedNow) }
             _state.update { s ->
                 s.copy(
-                    reinstallRetries = s.reinstallRetries - settled.keys,
-                    retrySheet = s.retrySheet?.takeIf { it.request.app.id !in settled.keys },
+                    reinstallRetries = retries,
+                    retrySheet = removedAfterAll ?: s.retrySheet?.let { open -> retries[open.request.app.id] },
                     previousVersions = previous,
                     statuses = s.statuses.map {
                         if (it.app.id !in installedNow) return@map it
@@ -849,6 +886,45 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
             if (recorded) reloadHistory()
             updateShortcuts()
         }
+    }
+
+    /**
+     * The retries the kept builds' records stand for, given what's installed now. A build for an app installed again
+     * some other way is no longer needed (deleted); a removal Android never answered that has happened after all turns
+     * into an ordinary retry (returned second, so its sheet shows). Runs off the main thread.
+     */
+    private fun keptRetries(installedNow: Map<String, String?>): Pair<Map<String, ReinstallRetry>, ReinstallRetry?> {
+        val retries = LinkedHashMap<String, ReinstallRetry>()
+        var removedAfterAll: ReinstallRetry? = null
+        for (record in repo.keptBuilds()) {
+            if (repo.isInstalling(record.appId)) {
+                // Its own install is running: keep whatever the screen already shows for it.
+                _state.value.reinstallRetries[record.appId]?.let { retries[record.appId] = it }
+                continue
+            }
+            val installed = installedNow[record.appId] != null
+            when {
+                installed && !record.awaitingRemoval -> repo.discardKept(record)
+                !installed && record.awaitingRemoval -> {
+                    val now = repo.keptNowRemoved(record)
+                    ReinstallRetry.of(now, repo.catalog.apps.firstOrNull { it.id == now.appId })?.let {
+                        retries[now.appId] = it
+                        removedAfterAll = it
+                    }
+                }
+                else -> ReinstallRetry.of(record, repo.catalog.apps.firstOrNull { it.id == record.appId })
+                    ?.let { retries[record.appId] = it }
+            }
+        }
+        return retries to removedAfterAll
+    }
+
+    /** "Delete the kept build": a kept build for a removal Android never answered, not wanted any more. */
+    fun forgetRetry(appId: String) {
+        val retry = _state.value.reinstallRetries[appId] ?: return
+        if (repo.isInstalling(appId)) return
+        _state.update { it.copy(reinstallRetries = it.reinstallRetries - appId, retrySheet = it.retrySheet?.takeIf { r -> r.request.app.id != appId }) }
+        viewModelScope.launch(Dispatchers.IO) { repo.discardKept(retry.record) }
     }
 
     /** Re-reads the activity history off the main thread. */
@@ -1177,7 +1253,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     fun releaseNotesUrl(app: CatalogApp): String = repo.releaseNotesUrl(app)
 
-    // ── Dev channel (hidden; the maintainer's devices) ──────────────────────────────
+    // ── Dev channel (hidden until switched on) ──────────────────────────────
 
     private val versionTaps = ArrayDeque<Long>()
 
@@ -1300,7 +1376,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         val placeholder = InstallProgress(app.id, InstallProgress.Phase.DOWNLOADING, 0.0)
         onProgress(placeholder)
         viewModelScope.launch {
-            val outcome = repo.reinstallOlder(app, plan, { p -> onProgress(p) }) {
+            val outcome = repo.reinstallOlder(app, plan, request.kind.name, { p -> onProgress(p) }) {
                 synchronized(pendingRemovals) { pendingRemovals[app.id] = from }
             }
             finishReinstall(request, plan, outcome, placeholder, afterInstalled)
@@ -1312,6 +1388,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         val retry = _state.value.reinstallRetries[appId] ?: return
         _state.update { it.copy(retrySheet = null, sheetFor = null) }
         if (blockedByLock()) return
+        if (retry.awaitingRemoval) return   // still installed: offered once Android has removed it
         val app = retry.request.app
         if (!repo.canRequestInstalls()) {
             _state.update { it.copy(snackbar = "Allow JB Theatre Tools to install apps, then try again.") }
@@ -1323,7 +1400,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         onProgress(placeholder)
         val after: (() -> Unit)? = if (retry.request.kind != ReinstallRequest.Kind.ROLL_BACK) null else { { holdAfterRollBack(retry.request) } }
         viewModelScope.launch {
-            val outcome = repo.retryReinstall(app, retry.plan, retry.staged) { p -> onProgress(p) }
+            val outcome = repo.retryReinstall(app, retry.record) { p -> onProgress(p) }
             finishReinstall(retry.request, retry.plan, outcome, placeholder, after)
         }
     }
@@ -1346,6 +1423,10 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { s -> if (s.progress[app.id] === placeholder) s.copy(progress = s.progress - app.id) else s }
             return
         }
+        // Whatever happened, the removal (if any) is accounted for by this outcome, not by a later re-read.
+        if (outcome !is SafeReinstall.Outcome.NotInstalled && outcome !is SafeReinstall.Outcome.Unanswered) {
+            synchronized(pendingRemovals) { pendingRemovals.remove(app.id) }
+        }
         refreshInstalledOnly()
         reloadHistory()
         when (outcome) {
@@ -1359,8 +1440,9 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
             }
             is SafeReinstall.Outcome.Kept -> _state.update {
                 // Nothing was removed (or a kept build is no longer needed): the installed app is as it was.
+                val settled = outcome.why == SafeReinstall.Why.CHANGED || outcome.why == SafeReinstall.Why.REINSTALLED
                 it.copy(
-                    reinstallRetries = if (outcome.why == SafeReinstall.Why.CHANGED) it.reinstallRetries - app.id else it.reinstallRetries,
+                    reinstallRetries = if (settled) it.reinstallRetries - app.id else it.reinstallRetries,
                     snackbar = when (outcome.why) {
                         SafeReinstall.Why.CANCELLED ->
                             if (repo.settings.showLock) "Show lock is on — ${app.name} is still at $from"
@@ -1368,16 +1450,33 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
                         SafeReinstall.Why.REFUSED -> "${app.name} $to couldn't be made ready, so nothing was removed: ${outcome.reason}"
                         SafeReinstall.Why.CHANGED -> "Nothing was removed — ${outcome.reason}"
                         SafeReinstall.Why.NOT_REMOVED -> outcome.reason
+                        SafeReinstall.Why.REINSTALLED -> "${outcome.reason}, so the kept $to was deleted"
                     },
                 )
             }
             is SafeReinstall.Outcome.NotInstalled -> {
-                val retry = ReinstallRetry(request, plan, outcome.staged, outcome.reason)
+                val retry = ReinstallRetry(request, plan, KeptBuild.of(
+                    plan, outcome.staged, request.kind.name, outcome.reason, awaitingRemoval = false, now = System.currentTimeMillis(),
+                ))
                 _state.update { it.copy(
                     reinstallRetries = it.reinstallRetries + (app.id to retry),
                     retrySheet = retry,
                 ) }
             }
+            is SafeReinstall.Outcome.Unanswered -> {
+                val retry = ReinstallRetry(request, plan, KeptBuild.of(
+                    plan, outcome.staged, request.kind.name, outcome.reason, awaitingRemoval = true, now = System.currentTimeMillis(),
+                ))
+                _state.update { it.copy(
+                    reinstallRetries = it.reinstallRetries + (app.id to retry),
+                    snackbar = "${outcome.reason}. The checked $to is kept: if ${app.name} is removed, it's offered in its details.",
+                ) }
+            }
+            is SafeReinstall.Outcome.Lost -> _state.update { it.copy(
+                reinstallRetries = it.reinstallRetries - app.id,
+                retrySheet = it.retrySheet?.takeIf { r -> r.request.app.id != app.id },
+                snackbar = "${app.name} isn't installed: ${outcome.reason} (Install version… in its details).",
+            ) }
         }
     }
 

@@ -1,9 +1,16 @@
 package com.jamesbreedon.jbtheatretools.core
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import kotlin.coroutines.cancellation.CancellationException
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -68,22 +75,35 @@ class SafeReinstallTest {
         var showLock: Boolean = false,
         var devChannel: Boolean = false,
         var cancelRequested: Boolean = false,
-        /** False = the person cancels Android's uninstall dialog. */
-        var uninstallConfirmed: Boolean = true,
+        /** Android's answer to the removal: REMOVED, NOT_REMOVED (the dialog was cancelled) or NO_ANSWER. */
+        var answer: SafeReinstall.Removal = SafeReinstall.Removal.REMOVED,
         var installResults: ArrayDeque<InstallResult> = ArrayDeque(listOf(InstallResult.INSTALLED)),
+        /** False = the launcher never comes back to the front. */
+        var inFront: Boolean = true,
     ) : SafeReinstall.Device {
         val discarded = mutableListOf<File>()
         var removals = 0
         var installs = 0
+        var onSnapshot: () -> Unit = {}
+        var onRemovalRequested: () -> Unit = {}
+        /** Suspends inside awaitRemoval (a slow answer), so a caller can be cancelled meanwhile. */
+        var removalTakesMs = 0L
 
-        override fun snapshot(appId: String) =
-            SafeReinstall.Snapshot(installed, canInstall, showLock, devChannel, cancelRequested)
+        override fun snapshot(appId: String): SafeReinstall.Snapshot {
+            onSnapshot()
+            return SafeReinstall.Snapshot(installed, canInstall, showLock, devChannel, cancelRequested)
+        }
 
-        override fun requestRemoval(plan: SafeReinstall.Plan) { removals++; calls += "remove ${plan.appId}" }
+        override suspend fun awaitForeground(appId: String): Boolean = inFront
 
-        override suspend fun awaitRemoval(appId: String): Boolean {
-            if (uninstallConfirmed) installed = null
-            return installed == null
+        override fun requestRemoval(plan: SafeReinstall.Plan) {
+            removals++; calls += "remove ${plan.appId}"; onRemovalRequested()
+        }
+
+        override suspend fun awaitRemoval(appId: String): SafeReinstall.Removal {
+            if (removalTakesMs > 0) delay(removalTakesMs)
+            if (answer == SafeReinstall.Removal.REMOVED) installed = null
+            return answer
         }
 
         override suspend fun install(plan: SafeReinstall.Plan, staged: StagedBuild): InstallResult {
@@ -152,7 +172,11 @@ class SafeReinstallTest {
     @Test fun theRemovalComesOnlyAfterTheVerification() = runBlocking {
         val device = FakeDevice()
         flow(device = device).run(plan)
-        assertTrue(calls.indexOf("verify DMXTools-1.2.0-android-arm64.apk") < calls.indexOf("remove dmx"))
+        val verified = calls.indexOf("verify DMXTools-1.2.0-android-arm64.apk")
+        val removed = calls.indexOf("remove dmx")
+        assertNotEquals("the verification ran", -1, verified)
+        assertNotEquals("the removal was asked", -1, removed)
+        assertTrue("verified before the removal", verified < removed)
     }
 
     @Test fun theExactTagShownIsTheOneResolvedEvenWhenANewerReleaseExists() = runBlocking {
@@ -259,14 +283,92 @@ class SafeReinstallTest {
     // ── after the removal ────────────────────────────────────────────────────
 
     @Test fun cancelledUninstallStartsNoInstall() = runBlocking {
-        val device = FakeDevice(uninstallConfirmed = false)
+        val device = FakeDevice(answer = SafeReinstall.Removal.NOT_REMOVED)
         val outcome = flow(device = device).run(plan)
         assertTrue(outcome is SafeReinstall.Outcome.Kept)
         assertEquals(SafeReinstall.Why.NOT_REMOVED, (outcome as SafeReinstall.Outcome.Kept).why)
         assertEquals(1, device.removals)
         assertEquals(0, device.installs)
+        assertFalse(calls.any { it.startsWith("install") })
         assertEquals("1.3.0-dev.2", device.installed)
+        assertEquals("the checked build is discarded", 1, device.discarded.size)
         assertEquals(emptyList<File>(), stagedFiles())
+    }
+
+    @Test fun aRemovalAnswerThatNeverArrivesKeepsTheBuildAndInstallsNothing() = runBlocking {
+        val device = FakeDevice(answer = SafeReinstall.Removal.NO_ANSWER)
+        val outcome = flow(device = device).run(plan)
+        assertTrue("expected Unanswered, got $outcome", outcome is SafeReinstall.Outcome.Unanswered)
+        outcome as SafeReinstall.Outcome.Unanswered
+        assertEquals(1, device.removals)
+        assertEquals(0, device.installs)
+        assertEquals("nothing discarded on silence", emptyList<File>(), device.discarded)
+        assertTrue("the checked build is kept", outcome.staged.file.isFile)
+        assertEquals("v1.2.0", outcome.staged.tag)
+        assertTrue(outcome.reason, outcome.reason.contains("still at") && outcome.reason.contains("1.3.0-dev.2"))
+
+        // The app turns out to be gone later (an OK on a dialog still on screen): the kept build is the retry.
+        device.installed = null
+        calls.clear()
+        val again = flow(device = device).retry(plan, outcome.staged)
+        assertEquals(SafeReinstall.Outcome.Installed("v1.2.0"), again)
+        assertEquals(listOf("install v1.2.0"), calls)
+    }
+
+    @Test fun noAnswerButTheAppIsGoneAnywayInstallsTheBuild() = runBlocking {
+        val device = FakeDevice(answer = SafeReinstall.Removal.NO_ANSWER)
+        device.onRemovalRequested = { device.installed = null }
+        assertEquals(SafeReinstall.Outcome.Installed("v1.2.0"), flow(device = device).run(plan))
+        assertEquals(1, device.installs)
+    }
+
+    @Test fun cancelledRightBeforeTheRemovalAsksForNoRemoval() = runBlocking {
+        val device = FakeDevice()
+        lateinit var job: Deferred<SafeReinstall.Outcome>
+        // Cancelled during the last check (no suspension point after it): only the ensureActive() can catch it.
+        device.onSnapshot = { job.cancel() }
+        job = async { flow(device = device).run(plan) }
+        try {
+            job.await()
+            fail("expected the cancellation")
+        } catch (_: CancellationException) {
+        }
+        assertEquals("no removal requested", 0, device.removals)
+        assertEquals(0, device.installs)
+        assertEquals("1.3.0-dev.2", device.installed)
+        assertEquals("the checked build is discarded", 1, device.discarded.size)
+        assertEquals(emptyList<File>(), stagedFiles())
+    }
+
+    @Test fun aCallerCancelledOnceTheRemovalWasAskedDoesNotStrandTheApp() = runBlocking {
+        val device = FakeDevice()
+        device.removalTakesMs = 50
+        lateinit var job: Deferred<SafeReinstall.Outcome>
+        val asked = CompletableDeferred<Unit>()
+        device.onRemovalRequested = { asked.complete(Unit) }
+        job = async { flow(device = device).run(plan) }
+        asked.await()
+        job.cancel()   // the screen goes away while Android's dialog is up
+        try { job.await() } catch (_: CancellationException) { }
+        assertEquals(1, device.removals)
+        assertEquals("the install still ran", 1, device.installs)
+        assertEquals("1.2.0", device.installed)
+    }
+
+    @Test fun aLauncherThatNeverComesBackToTheFrontRemovesNothing() = runBlocking {
+        val device = FakeDevice(inFront = false)
+        val outcome = flow(device = device).run(plan)
+        assertKept(outcome, device, SafeReinstall.Why.NOT_REMOVED)
+        assertTrue((outcome as SafeReinstall.Outcome.Kept).reason.contains("nothing was removed"))
+    }
+
+    @Test fun aRemovalThatCantEvenBeAskedRemovesNothing() = runBlocking {
+        val device = FakeDevice()
+        val wrapped = object : SafeReinstall.Device by device {
+            override fun requestRemoval(plan: SafeReinstall.Plan) = throw Cancelled()
+        }
+        val outcome = flow(device = wrapped).run(plan)
+        assertKept(outcome, device, SafeReinstall.Why.CANCELLED)
     }
 
     @Test fun failedInstallAfterRemovalKeepsTheVerifiedBuildForALabelledRetry() = runBlocking {
@@ -300,7 +402,7 @@ class SafeReinstallTest {
     @Test fun showLockOnAfterTheRemovalHoldsTheInstallButKeepsTheBuild() = runBlocking {
         val device = FakeDevice()
         val wrapped = object : SafeReinstall.Device by device {
-            override suspend fun awaitRemoval(appId: String): Boolean = device.awaitRemoval(appId).also { device.showLock = true }
+            override suspend fun awaitRemoval(appId: String) = device.awaitRemoval(appId).also { device.showLock = true }
         }
         val outcome = flow(device = wrapped).run(plan)
         assertTrue(outcome is SafeReinstall.Outcome.NotInstalled)
@@ -315,6 +417,30 @@ class SafeReinstallTest {
         device.installed = "1.4.0"
         val again = flow(device = device).retry(plan, outcome.staged)
         assertTrue(again is SafeReinstall.Outcome.Kept)
+        // Not "nothing was removed": it was, and the app came back another way.
+        assertEquals(SafeReinstall.Why.REINSTALLED, (again as SafeReinstall.Outcome.Kept).why)
+        assertTrue(again.reason.contains("installed again"))
+        assertEquals(1, device.installs)
+        assertFalse(outcome.staged.file.exists())
+    }
+
+    @Test fun aKeptBuildThatIsMissingIsDeletedAndAsksForANewDownload() = runBlocking {
+        val device = FakeDevice(installResults = ArrayDeque(listOf(InstallResult.NOT_INSTALLED)))
+        val outcome = flow(device = device).run(plan) as SafeReinstall.Outcome.NotInstalled
+        outcome.staged.file.delete()
+        val again = flow(device = device).retry(plan, outcome.staged)
+        assertTrue("expected Lost, got $again", again is SafeReinstall.Outcome.Lost)
+        assertTrue((again as SafeReinstall.Outcome.Lost).reason.contains("download it again"))
+        assertEquals("no install of a missing build", 1, device.installs)
+        assertTrue(outcome.staged.file in device.discarded)
+    }
+
+    @Test fun aKeptBuildThatChangedIsDeletedNotOfferedForEver() = runBlocking {
+        val device = FakeDevice(installResults = ArrayDeque(listOf(InstallResult.NOT_INSTALLED)))
+        val outcome = flow(device = device).run(plan) as SafeReinstall.Outcome.NotInstalled
+        outcome.staged.file.writeBytes(ByteArray(10) { 1 })   // not the bytes that were checked
+        val again = flow(device = device).retry(plan, outcome.staged)
+        assertTrue(again is SafeReinstall.Outcome.Lost)
         assertEquals(1, device.installs)
         assertFalse(outcome.staged.file.exists())
     }

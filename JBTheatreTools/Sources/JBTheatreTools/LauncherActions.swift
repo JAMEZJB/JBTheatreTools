@@ -18,6 +18,12 @@ struct LauncherActionHost {
     var launch: (_ slotKey: String) throws -> Void
     var facts: () -> LauncherActions.Facts
     var log: (_ line: String) -> Void
+    /// Set when the apps don't see the launcher's show lock (claude.json couldn't be written): `SharedShowLock.warning`.
+    /// Nil when they agree.
+    var showLockWarning: () -> String? = { nil }
+    /// What claude.json says the apps have (the suite-wide show lock), read from the file; nil = not known, and the reply
+    /// then works it out from `showLock` and `showLockWarning`.
+    var appsShowLock: () -> Bool? = { nil }
 }
 
 /// The launcher's three web-trigger actions — the same as Windows (Core/LauncherActions.cs); none takes a value from the
@@ -72,8 +78,10 @@ enum LauncherActions {
         func secs() -> Double { Date().timeIntervalSince(t0) }
         if id == statusId {
             let f = host.facts()
+            let warning = host.showLockWarning()
             var details: [String: Any] = [
-                "show_lock": f.showLock, "apps_installed": f.installed, "launcher_version": norm(f.version),
+                "show_lock": f.showLock, "apps_show_lock": host.appsShowLock() ?? (warning == nil ? f.showLock : !f.showLock),
+                "apps_installed": f.installed, "launcher_version": norm(f.version),
                 "updates_waiting": f.lastCheck == nil ? NSNull() as Any : f.updates as Any,
                 "last_check": NSNull(),
             ]
@@ -82,15 +90,30 @@ enum LauncherActions {
                 iso.formatOptions = [.withInternetDateTime]
                 details["last_check"] = iso.string(from: last)
             }
-            return (200, WebTriggerContract.reply(ok: true, action: id, name: "Launcher status", summary: statusLine(f, now: now),
+            let summary = statusLine(f, now: now) + (warning.map { " · " + trimDot($0) } ?? "")
+            return (200, WebTriggerContract.reply(ok: true, action: id, name: "Launcher status", summary: summary,
                                                   seconds: secs(), details))
         }
         if id == showLockOnId {
-            if host.showLock() {
+            if host.showLock() && host.showLockWarning() == nil {
                 return (200, WebTriggerContract.reply(ok: true, action: id, name: "Show lock on", summary: "Show lock is already on",
                                                       seconds: secs(), ["show_lock": true, "changed": false]))
             }
+            let changed = !host.showLock()
             let stopped = host.turnShowLockOn(source)
+            // Never a plain "done" when only the launcher has it: the apps still allow what the lock should stop.
+            if let warning = host.showLockWarning() {
+                var partial = WebTriggerContract.reply(ok: false, action: id, name: "Show lock on", summary: trimDot(warning),
+                                                       seconds: secs(), ["show_lock": host.showLock(),
+                                                                         "apps_show_lock": host.appsShowLock() ?? false,
+                                                                         "changed": changed, "downloads_stopped": stopped])
+                partial["error"] = warning
+                return (502, partial)
+            }
+            if !changed {
+                return (200, WebTriggerContract.reply(ok: true, action: id, name: "Show lock on", summary: "Show lock is on, now for the apps too",
+                                                      seconds: secs(), ["show_lock": true, "changed": true, "downloads_stopped": stopped]))
+            }
             let summary = "Show lock on" + (stopped > 0 ? " (\(stopped) download\(stopped == 1 ? "" : "s") stopped)" : "")
             return (200, WebTriggerContract.reply(ok: true, action: id, name: "Show lock on", summary: summary, seconds: secs(),
                                                   ["show_lock": true, "changed": true, "downloads_stopped": stopped]))
@@ -125,6 +148,8 @@ enum LauncherActions {
         }
         return WebTriggerContract.notFound(id)
     }
+
+    private static func trimDot(_ s: String) -> String { s.hasSuffix(".") ? String(s.dropLast()) : s }
 
     private static func fail(_ status: Int, _ id: String, _ name: String, _ summary: String, _ seconds: Double) -> (Int, [String: Any]) {
         var r = WebTriggerContract.reply(ok: false, action: id, name: name, summary: summary, seconds: seconds)

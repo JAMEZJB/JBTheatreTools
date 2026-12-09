@@ -47,6 +47,29 @@ public static class DownloadLimits
         };
     }
 
+    /// <summary>Copies a download as it arrives from <paramref name="source"/> to <paramref name="destination"/>, refusing
+    /// it (a <see cref="DownloadTooLargeException"/>) as soon as it would pass <paramref name="max"/> (0 = no limit): the
+    /// bytes past the limit are never written. <paramref name="beforeRead"/> runs before every read (the stall watchdog
+    /// re-arms there); <paramref name="received"/> gets the running total after every write. Reads are cancelled by
+    /// <paramref name="readToken"/>, writes by <paramref name="writeToken"/>. Returns the number of bytes copied.</summary>
+    public static async Task<long> CopyAsync(Stream source, Stream destination, string name, long max,
+                                             CancellationToken readToken, CancellationToken writeToken,
+                                             Action? beforeRead = null, Action<long>? received = null)
+    {
+        var buffer = new byte[81920];
+        long total = 0;
+        while (true)
+        {
+            beforeRead?.Invoke();
+            int n = await source.ReadAsync(buffer, readToken).ConfigureAwait(false);
+            if (n == 0) return total;
+            if (max > 0) Check(name, total + n, max);   // a server that lied about the length
+            await destination.WriteAsync(buffer.AsMemory(0, n), writeToken).ConfigureAwait(false);
+            total += n;
+            received?.Invoke(total);
+        }
+    }
+
     /// <summary>Reads a whole small file (SHA256SUMS, its signature) with its ceiling checked first and then held while
     /// reading — a file that grows meanwhile is still refused.</summary>
     public static byte[] ReadAllBytes(string path, string name, long max)

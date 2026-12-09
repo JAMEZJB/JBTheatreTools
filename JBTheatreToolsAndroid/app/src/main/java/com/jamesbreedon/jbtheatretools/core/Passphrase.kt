@@ -17,4 +17,10 @@ object Passphrase {
             if (c.code <= 0x7F && (c.isLetter() || c.isDigit())) append(c)
         }
     }
+
+    /**
+     * True when [raw] still holds something after [normalize]: an empty, blank or punctuation-only entry is NO
+     * passphrase (never sent as Basic "suite:", never saved as one).
+     */
+    fun isUsable(raw: String?): Boolean = raw != null && normalize(raw).isNotEmpty()
 }

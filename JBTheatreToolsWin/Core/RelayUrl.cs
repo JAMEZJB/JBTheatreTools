@@ -1,6 +1,6 @@
 namespace JBTheatreTools;
 
-/// <summary>Guards the download-relay URL (audit F2). The built-in relay URL lives in the catalog and is
+/// <summary>Guards the download-relay URL. The built-in relay URL lives in the catalog and is
 /// trusted; a user-invisible emergency override (<c>settings.json</c> ServerUrl) is honoured ONLY when it
 /// is https on a jamesbreedon.com host — otherwise anything that can write settings could redirect every
 /// API call and steal the suite passphrase over the wire. A rejected/absent override falls back to the

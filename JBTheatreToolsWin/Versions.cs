@@ -1,7 +1,7 @@
 namespace JBTheatreTools;
 
 /// <summary>Release-list "latest" selection. The version-STRING comparison lives in the platform-neutral,
-/// unit-tested <see cref="VersionCompare"/> (audit F13 — one comparator, overflow-safe); this facade keeps
+/// unit-tested <see cref="VersionCompare"/> (one comparator, overflow-safe); this facade keeps
 /// the existing call sites and adds the ReleaseInfo-aware <see cref="Latest"/>.</summary>
 public static class Versions
 {

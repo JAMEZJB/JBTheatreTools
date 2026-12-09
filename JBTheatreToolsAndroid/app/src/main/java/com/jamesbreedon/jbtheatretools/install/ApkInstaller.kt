@@ -6,6 +6,8 @@ import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.coroutineScope
@@ -22,7 +24,9 @@ import java.io.File
  * update of an app this launcher installed. On Android 10–13 the system installer dialog appears once
  * per install, which is the documented behaviour, not a failure.
  *
- * Removal is `ACTION_UNINSTALL_PACKAGE`, behind the rule-8 confirm sheet the UI shows first.
+ * Removal is `ACTION_UNINSTALL_PACKAGE`, behind the rule-8 confirm sheet the UI shows first. The removal that comes
+ * before an older version's install goes through `PackageInstaller.uninstall` instead, so Android's answer (removed,
+ * cancelled, failed) comes back to [InstallResultReceiver] rather than being guessed from a poll.
  */
 class ApkInstaller(private val context: Context) {
 
@@ -121,6 +125,36 @@ class ApkInstaller(private val context: Context) {
         context.startActivity(intent)
     }
 
+    /** Android's answer to [uninstall]. */
+    enum class RemovalAnswer { REMOVED, CANCELLED, FAILED }
+
+    /**
+     * Asks Android to remove [packageName] and returns its answer as it arrives (in [scope], so it can be waited for
+     * past the caller). Android asks the person first (REQUEST_DELETE_PACKAGES): that dialog is started by
+     * [InstallResultReceiver] from the status it sends back. [key] tells this answer apart from any install's.
+     * Throws when Android can't be asked at all.
+     */
+    fun uninstall(packageName: String, key: String, scope: CoroutineScope): Deferred<RemovalAnswer> {
+        val answer = scope.async(start = CoroutineStart.UNDISPATCHED) {
+            // Subscribed BEFORE asking, so a quick answer can't be missed.
+            val event = InstallResultReceiver.events.first {
+                it.sessionKey == key && it.state != InstallResultReceiver.State.NEEDS_CONFIRMATION
+            }
+            when (event.state) {
+                InstallResultReceiver.State.SUCCEEDED -> RemovalAnswer.REMOVED
+                InstallResultReceiver.State.CANCELLED -> RemovalAnswer.CANCELLED
+                else -> RemovalAnswer.FAILED
+            }
+        }
+        try {
+            context.packageManager.packageInstaller.uninstall(packageName, uninstallStatusIntent(key).intentSender)
+        } catch (e: Exception) {
+            answer.cancel()
+            throw e
+        }
+        return answer
+    }
+
     /** True when the user has granted "Install unknown apps" to this launcher. */
     fun canRequestInstalls(): Boolean =
         context.packageManager.canRequestPackageInstalls()
@@ -132,6 +166,16 @@ class ApkInstaller(private val context: Context) {
             Uri.parse("package:${context.packageName}"),
         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(intent)
+    }
+
+    /** Its own action (part of a PendingIntent's identity), so it never shares or rewrites an install's. */
+    private fun uninstallStatusIntent(key: String): PendingIntent {
+        val intent = Intent(context, InstallResultReceiver::class.java).apply {
+            action = InstallResultReceiver.ACTION_UNINSTALL_STATUS
+            putExtra(InstallResultReceiver.EXTRA_SESSION_KEY, key)
+        }
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        return PendingIntent.getBroadcast(context, key.hashCode(), intent, flags)
     }
 
     private fun statusIntent(sessionKey: String, sessionId: Int, unattended: Boolean): PendingIntent {

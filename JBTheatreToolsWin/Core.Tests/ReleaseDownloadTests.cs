@@ -129,16 +129,130 @@ public sealed class ReleaseDownloadTests : IDisposable
     {
         var files = Release();
         files["SHA256SUMS"] = new byte[DownloadLimits.SumsMax + 1];
-        await AssertRejected(files);
+        // Refused for its size, before its signature is looked at (an all-zero list would fail that too).
+        var error = await AssertRejected(files);
+        Assert.Equal(DownloadLimits.Message("SHA256SUMS", DownloadLimits.SumsMax + 1, DownloadLimits.SumsMax), error.Message);
+    }
+
+    [Fact]
+    public async Task AnOversizedSignatureIsRefusedForItsSize()
+    {
+        var files = Release();
+        files["SHA256SUMS.minisig"] = new byte[DownloadLimits.SignatureMax + 1];
+        var error = await AssertRejected(files);
+        Assert.Equal(DownloadLimits.Message("SHA256SUMS.minisig", DownloadLimits.SignatureMax + 1, DownloadLimits.SignatureMax), error.Message);
+    }
+
+    /// <summary>A staging folder as a run killed part-way leaves it: <paramref name="setAside"/> in .previous (the earlier
+    /// copy), <paramref name="unplaced"/> still in the staging folder, and the journal of what it was placing.</summary>
+    private string LeftoverStage(string[] setAside, string[] unplaced, bool journal = true, bool marker = true)
+    {
+        var stage = Path.Combine(dir, ".download-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(stage, ".previous"));
+        foreach (var name in setAside) File.WriteAllText(Path.Combine(stage, ".previous", name), "earlier " + name);
+        foreach (var name in unplaced) File.WriteAllText(Path.Combine(stage, name), "new " + name);
+        if (journal) File.WriteAllLines(Path.Combine(stage, ".placing"), new[] { Asset, "SHA256SUMS", "SHA256SUMS.minisig" });
+        if (marker) File.WriteAllText(Path.Combine(stage, ".in-use"), "");   // left behind, held by nobody
+        return stage;
+    }
+
+    private string Read(string name) => File.ReadAllText(Path.Combine(dir, name));
+
+    [Fact]
+    public void AKilledRunsEarlierCopyGoesBackWhenItsNewFilesWereNotAllPlaced()
+    {
+        Directory.CreateDirectory(dir);
+        // Killed after placing the new asset only: the folder holds the new asset and nothing else.
+        LeftoverStage(new[] { Asset, "SHA256SUMS", "SHA256SUMS.minisig" }, new[] { "SHA256SUMS", "SHA256SUMS.minisig" });
+        File.WriteAllText(Path.Combine(dir, Asset), "new " + Asset);
+        Assert.Single(ReleaseDownload.Recover(dir));
+        Assert.Equal(new[] { "Demo-Windows-x64.exe", "SHA256SUMS", "SHA256SUMS.minisig" }, FolderNames());
+        Assert.Equal("earlier " + Asset, Read(Asset));                   // one release's files, never a mix
+        Assert.Equal("earlier SHA256SUMS", Read("SHA256SUMS"));
+        Assert.Equal("earlier SHA256SUMS.minisig", Read("SHA256SUMS.minisig"));
+    }
+
+    [Fact]
+    public void AKilledRunWhoseNewFilesWereAllPlacedKeepsTheNewCopy()
+    {
+        Directory.CreateDirectory(dir);
+        LeftoverStage(new[] { Asset, "SHA256SUMS", "SHA256SUMS.minisig" }, Array.Empty<string>());
+        foreach (var name in new[] { Asset, "SHA256SUMS", "SHA256SUMS.minisig" }) File.WriteAllText(Path.Combine(dir, name), "new " + name);
+        ReleaseDownload.Recover(dir);
+        Assert.Equal(new[] { "Demo-Windows-x64.exe", "SHA256SUMS", "SHA256SUMS.minisig" }, FolderNames());
+        Assert.Equal("new SHA256SUMS", Read("SHA256SUMS"));
+    }
+
+    [Fact]
+    public void AKilledRunThatHadOnlySetTheEarlierCopyAsidePutsItBack()
+    {
+        Directory.CreateDirectory(dir);
+        // Killed while setting aside: SHA256SUMS already moved, the other two still in the folder, nothing new placed.
+        LeftoverStage(new[] { Asset }, new[] { Asset, "SHA256SUMS", "SHA256SUMS.minisig" });
+        File.WriteAllText(Path.Combine(dir, "SHA256SUMS"), "earlier SHA256SUMS");
+        File.WriteAllText(Path.Combine(dir, "SHA256SUMS.minisig"), "earlier SHA256SUMS.minisig");
+        ReleaseDownload.Recover(dir);
+        Assert.Equal(new[] { "Demo-Windows-x64.exe", "SHA256SUMS", "SHA256SUMS.minisig" }, FolderNames());
+        Assert.Equal("earlier " + Asset, Read(Asset));
+    }
+
+    [Fact]
+    public void AKilledRunIntoAnEmptyFolderLeavesItEmpty()
+    {
+        Directory.CreateDirectory(dir);
+        LeftoverStage(Array.Empty<string>(), new[] { "SHA256SUMS.minisig" });
+        File.WriteAllText(Path.Combine(dir, Asset), "new " + Asset);          // placed before the kill
+        File.WriteAllText(Path.Combine(dir, "SHA256SUMS"), "new SHA256SUMS");
+        ReleaseDownload.Recover(dir);
+        Assert.Empty(FolderNames());
+    }
+
+    [Fact]
+    public async Task AKilledDownloadIsSweptAndTheNextRunWorks()
+    {
+        Directory.CreateDirectory(dir);
+        var stage = Path.Combine(dir, ".download-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stage);
+        File.WriteAllText(Path.Combine(stage, Asset + ".part"), "half a download");
+        File.WriteAllText(Path.Combine(stage, ".in-use"), "");
+        var r = await Run(Release());
+        Assert.Equal(new[] { "Demo-Windows-x64.exe", "SHA256SUMS", "SHA256SUMS.minisig" }, FolderNames());
+        Assert.Equal(payload, File.ReadAllBytes(r.Path));
+    }
+
+    [Fact]
+    public void AStagingFolderInUseIsLeftAlone()
+    {
+        Directory.CreateDirectory(dir);
+        var stage = LeftoverStage(new[] { "SHA256SUMS" }, new[] { Asset }, marker: false);
+        using (new FileStream(Path.Combine(stage, ".in-use"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            Assert.Empty(ReleaseDownload.Recover(dir));                     // a run going on now holds it
+        Assert.True(Directory.Exists(stage));
+        var unmarked = LeftoverStage(new[] { "SHA256SUMS" }, new[] { Asset }, marker: false);
+        File.Delete(Path.Combine(stage, ".in-use"));
+        Assert.Empty(ReleaseDownload.Recover(dir));                         // no marker and only just made: left for now
+        Assert.True(Directory.Exists(unmarked));
+        Directory.SetCreationTimeUtc(unmarked, DateTime.UtcNow.AddHours(-1));
+        Assert.Contains(unmarked, ReleaseDownload.Recover(dir));            // no marker and old: a killed run's
+        Assert.Equal("earlier SHA256SUMS", Read("SHA256SUMS"));
+    }
+
+    [Fact]
+    public void FoldersThatOnlyLookLikeStagingAreNotTouched()
+    {
+        Directory.CreateDirectory(Path.Combine(dir, ".download-mine"));
+        Assert.Empty(ReleaseDownload.Recover(dir));
+        Assert.True(Directory.Exists(Path.Combine(dir, ".download-mine")));
     }
 
     private string[] FolderNames() =>
         Directory.Exists(dir) ? Directory.GetFileSystemEntries(dir).Select(p => Path.GetFileName(p)).Order(StringComparer.Ordinal).ToArray() : Array.Empty<string>();
 
-    private async Task AssertRejected(Dictionary<string, byte[]> files, long? size = null, string? publicKey = "")
+    private async Task<InstallVerificationException> AssertRejected(Dictionary<string, byte[]> files, long? size = null, string? publicKey = "")
     {
-        await Assert.ThrowsAsync<InstallVerificationException>(() => Run(files, size, publicKey));
+        var error = await Assert.ThrowsAsync<InstallVerificationException>(() => Run(files, size, publicKey));
         Assert.Empty(FolderNames());   // no partial file, no staging folder
+        return error;
     }
 
     [Fact]

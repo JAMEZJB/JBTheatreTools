@@ -11,4 +11,12 @@ enum Passphrase {
     static func normalize(_ raw: String) -> String {
         String(raw.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) })
     }
+
+    /// The normalised passphrase, or nil when there is none: nothing given, or nothing left after normalising (spaces or
+    /// punctuation only). Nil means "no passphrase": the download server is asked without one, never with an empty one.
+    static func usable(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let pass = normalize(raw)
+        return pass.isEmpty ? nil : pass
+    }
 }

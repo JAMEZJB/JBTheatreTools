@@ -105,6 +105,17 @@ final class ReleaseDownloadTests: XCTestCase {
         XCTAssertEqual(folderNames(), ["Demo-Windows-x64.exe", "SHA256SUMS", "SHA256SUMS.minisig"])
     }
 
+    func testAnOversizeChecksumListOrSignatureIsRefusedAndNothingStays() async throws {
+        // A fetch that ignores the ceiling (a server that lies): the files are still read back bounded.
+        for (name, max) in [("SHA256SUMS", DownloadLimits.sumsMax), ("SHA256SUMS.minisig", DownloadLimits.signatureMax)] {
+            var files = try release()
+            files[name] = Data(count: Int(max) + 1)
+            do { _ = try await run(files); XCTFail("an oversize \(name) was read") }
+            catch { XCTAssertTrue(error is DownloadLimits.TooLarge, "\(name): \(error)") }
+            XCTAssertEqual(folderNames(), [], "partial files stayed")
+        }
+    }
+
     func testAssetNameMustBeAPlainFileName() {
         for bad in ["", "../x.exe", "a/b.exe", ".hidden", "SHA256SUMS", "SHA256SUMS.minisig", "two words.exe", "..\\x.exe"] {
             XCTAssertFalse(ReleaseDownload.isPlainAssetName(bad), bad)

@@ -134,8 +134,8 @@ The same features on every launcher (the few that don't apply to Android are mar
   PC with no internet, checked against the release's own signed `SHA256SUMS` + `SHA256SUMS.minisig` (copied with it).
   The computer that does the copying fetches those three files with
   `--download <id> --tag vX.Y.Z --asset <file name> --to <folder> [--json]`: any platform's build (a Windows exe from a
-  Mac), using this launcher's saved token or suite passphrase (never printed), verified with the same rules before it
-  reports success (a failure leaves nothing in the folder); `--json` answers `{"path","sums","sig","size","sha256"}`.
+  Mac): a full release needs no passphrase, and a development build uses this launcher's saved token or suite passphrase (never printed); each is verified with the same rules before it
+  reports success (a failure leaves the folder as it was); `--json` answers `{"path","sums","sig","size","sha256"}`.
   `--edition light|full` picks a Light/Full app's edition for `--install`, `--install-file`, `--uninstall` and
   `--download` (default: its first). Every command exits with a fixed code (listed in `--help`: 0 ok, 2 usage, 3 no access, 4 not found, 5 download,
   6 rejected, 9 the app is open, …) and a one-line `error:` message.

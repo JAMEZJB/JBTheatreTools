@@ -140,8 +140,12 @@ public static class InstallTransaction
         long declared = 0;
         foreach (var entry in archive.Entries)
             declared = entry.Length > long.MaxValue - declared ? long.MaxValue : declared + entry.Length;
-        if (ExpandedSizeProblem(archive.Entries.Count, declared, FreeSpace(staging), expandedMax) is { } problem)
+        // The archive itself (too many files, too big for any suite build) is a bad file; a drive without room for it
+        // is not, and must never read as one (the command line reports a bad file as "rejected").
+        if (ExpandedSizeProblem(archive.Entries.Count, declared, -1, expandedMax) is { } problem)
             throw new InvalidDataException(problem);
+        if (ExpandedSizeProblem(archive.Entries.Count, declared, FreeSpace(staging), expandedMax) is { } room)
+            throw new NotEnoughDiskSpaceException(room);
         var entries = new List<(ZipArchiveEntry Entry, string Destination, bool IsDirectory)>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in archive.Entries)

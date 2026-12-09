@@ -208,8 +208,7 @@ struct SettingsView: View {
                             Task { await state.refreshAll() }
                         }
                         .keyboardShortcut(.return, modifiers: [])
-                        .disabled(serverPassField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                  || state.serverBase == nil)
+                        .disabled(Passphrase.usable(serverPassField) == nil || state.serverBase == nil)
 
                         if state.hasServerAuth {
                             Button("Remove", role: .destructive) { confirmingServerRemove = true }
@@ -217,7 +216,7 @@ struct SettingsView: View {
                         Spacer()
                     }
 
-                    // Surface the effective relay host read-only (audit F2), so a non-default override
+                    // Surface the effective relay host read-only, so a non-default override
                     // is visible rather than silent.
                     if let base = state.serverBase, let host = URL(string: base)?.host {
                         Text("Relay: \(host)")
@@ -278,7 +277,8 @@ struct SettingsView: View {
                     Text("Also offer pre-release development builds (marked “dev”). They're verified exactly like releases, and a proper release always replaces them.")
                         .font(JBFont.small).foregroundStyle(Color.jbText2)
                         .fixedSize(horizontal: false, vertical: true)
-                    if devChannel && !state.canGetDevBuilds {
+                    // The passphrase hint is for the download server only: in token mode the token decides.
+                    if authMode == .server && devChannel && !state.canGetDevBuilds {
                         Text("Development builds need the suite passphrase. Enter it under Download access.")
                             .font(JBFont.small).foregroundStyle(Color.jbWarn)
                             .fixedSize(horizontal: false, vertical: true)

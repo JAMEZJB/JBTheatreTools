@@ -62,7 +62,7 @@ class Settings(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_VERBOSE, value).apply()
 
     /**
-     * Development builds (`vX.Y.Z-dev.N` pre-releases built on the maintainer's Mac): off unless switched on
+     * Development builds (`vX.Y.Z-dev.N` pre-releases): off unless switched on
      * on THIS device. The switch is shown only while this is on, or right after seven quick taps on the version
      * line (Android's developer-options gesture) — nothing about the reveal is stored.
      */

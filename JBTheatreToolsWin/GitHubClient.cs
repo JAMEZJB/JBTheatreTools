@@ -1,5 +1,4 @@
 using System.Net;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -36,7 +35,7 @@ public static class AuthClient
     /// <summary>The relay base URL: the user-invisible settings.json override wins, else the
     /// catalog's built-in `downloadServer`. Null only in a build whose catalog carries no server.</summary>
     public static string? ResolveServerUrl(AppSettings settings, string? catalogServer)
-        // The invisible ServerUrl override is clamped to https on a jamesbreedon.com host (audit F2).
+        // The invisible ServerUrl override is clamped to https on a jamesbreedon.com host.
         => RelayUrl.Resolve(settings.ServerUrl, catalogServer);
 
     /// <summary>How downloads go right now (reads whether a secret is saved; never returns one).</summary>
@@ -45,7 +44,7 @@ public static class AuthClient
         bool server = DownloadAccess.IsServer(settings.AuthMode);
         return DownloadAccess.Resolve(settings.AuthMode,
             hasServerUrl: server && ResolveServerUrl(settings, catalogServer) != null,
-            hasPassphrase: server && TokenStore.LoadServerPass() != null,
+            hasPassphrase: server && DownloadAccess.IsUsablePassphrase(TokenStore.LoadServerPass()),
             hasToken: !server && TokenStore.Load() != null);
     }
 
@@ -55,7 +54,7 @@ public static class AuthClient
         DownloadAccess.CanDownload(Access(settings, catalogServer));
 
     /// <summary>A passphrase is saved for the download server (never returns it).</summary>
-    public static bool HasServerPassphrase() => TokenStore.LoadServerPass() != null;
+    public static bool HasServerPassphrase() => DownloadAccess.IsUsablePassphrase(TokenStore.LoadServerPass());
 
     /// <summary>Client for the active mode, or null when it can't download (token mode without a token). In download-server
     /// mode with no passphrase saved this is a client that sends no credential: full releases only.</summary>
@@ -78,7 +77,7 @@ public static class AuthClient
         {
             var url = ResolveServerUrl(settings, catalogServer);
             var pass = TokenStore.LoadServerPass();
-            if (url != null && pass != null) return new GitHubClient(url, pass);
+            if (url != null && DownloadAccess.IsUsablePassphrase(pass)) return new GitHubClient(url, pass);
             return new GitHubClient((string?)null);
         }
         return new GitHubClient(TokenStore.Load());
@@ -142,20 +141,16 @@ public sealed class GitHubClient : IDisposable
     {
         _apiBase = serverBase.Trim().TrimEnd('/');
         _viaServer = true;
-        if (string.IsNullOrEmpty(passphrase))
-        {
-            _authValue = null;
+        // Normalised first, so entry is case- and spacing-insensitive (the download server recognises the same normalised
+        // phrases); one that is empty once normalised (spaces or punctuation only) is no passphrase at all.
+        _authValue = DownloadAccess.ServerAuthorization(passphrase);
+        if (_authValue == null)
             _mode = "through the download server (no passphrase: full releases only)";
-        }
         else
         {
-            // Normalise before auth so entry is case- and spacing-insensitive; the relay recognises the same
-            // normalised phrases. (An empty result — e.g. all-punctuation — just won't match.)
-            var pass = Passphrase.Normalize(passphrase);
-            _authValue = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes($"suite:{pass}"));
             _mode = "through the download server (passphrase)";
             Log.RegisterSecret(passphrase);
-            Log.RegisterSecret(pass);
+            Log.RegisterSecret(Passphrase.Normalize(passphrase!));
         }
         _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         {
@@ -189,16 +184,7 @@ public sealed class GitHubClient : IDisposable
         }
     }
 
-    private HttpRequestMessage NewRequest(string url, string accept)
-    {
-        var req = new HttpRequestMessage(HttpMethod.Get, url);
-        if (_authValue != null)
-            req.Headers.TryAddWithoutValidation("Authorization", _authValue);
-        req.Headers.TryAddWithoutValidation("Accept", accept);
-        req.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
-        req.Headers.TryAddWithoutValidation("User-Agent", "JBTheatreTools");
-        return req;
-    }
+    private HttpRequestMessage NewRequest(string url, string accept) => DownloadAccess.NewRequest(url, accept, _authValue);
 
     /// <summary>The relay's editable "New in" lines (see <see cref="WhatsNewNotes"/>). Server mode only —
     /// returns null in direct GitHub mode, when the relay has no document (404), or on any error; callers keep
@@ -267,7 +253,8 @@ public sealed class GitHubClient : IDisposable
                 ? $"{owner}/{repo}: 401, the download server wants the passphrase for this ({_mode})"
                 : $"{owner}/{repo}: 401, the credential was refused ({_mode})");
             throw new GitHubException(GitHubErrorKind.Unauthorized,
-                DownloadAccess.UnauthorizedMessage(_viaServer, SendsCredential, "GitHub token is invalid or expired."));
+                DownloadAccess.UnauthorizedMessage(_viaServer, SendsCredential,
+                    _viaServer ? DownloadAccess.PassphraseRefused : "GitHub token is invalid or expired."));
         }
         if (resp.StatusCode == HttpStatusCode.NotFound)
         {
@@ -388,29 +375,26 @@ public sealed class GitHubClient : IDisposable
             await using (var src = await resp.Content.ReadAsStreamAsync(stall.Token).ConfigureAwait(false))
             await using (var dst = File.Create(part))
             {
-                var buffer = new byte[81920];
-                while (true)
+                try
                 {
-                    stall.CancelAfter(StallTimeout);
-                    int n;
-                    try { n = await src.ReadAsync(buffer, stall.Token).ConfigureAwait(false); }
-                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-                    {
-                        throw new IOException($"The download stalled — nothing received for {StallTimeout.TotalSeconds:0} seconds.");
-                    }
-                    if (n == 0) break;
-                    if (maxBytes > 0) DownloadLimits.Check(name, received + n, maxBytes);   // a server that lied about the length
-                    await dst.WriteAsync(buffer.AsMemory(0, n), cancellationToken).ConfigureAwait(false);
-                    received += n;
-                    if (total > 0)
-                    {
-                        var p = (double)received / total;
-                        var now = Environment.TickCount64;
-                        if (p - lastReported >= 0.01 && now - lastTicks >= 80)
+                    received = await DownloadLimits.CopyAsync(src, dst, name, maxBytes, stall.Token, cancellationToken,
+                        beforeRead: () => stall.CancelAfter(StallTimeout),
+                        received: r =>
                         {
-                            lastReported = p; lastTicks = now; progress?.Report(p);
-                        }
-                    }
+                            received = r;
+                            if (total <= 0) return;
+                            var p = (double)r / total;
+                            var now = Environment.TickCount64;
+                            if (p - lastReported >= 0.01 && now - lastTicks >= 80)
+                            {
+                                lastReported = p; lastTicks = now; progress?.Report(p);
+                            }
+                        }).ConfigureAwait(false);
+                }
+                // Writes are cancelled only by the caller, so an OperationCanceledException without the caller's cancel is the watchdog.
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new IOException($"The download stalled — nothing received for {StallTimeout.TotalSeconds:0} seconds.");
                 }
             }
             if (total > 0 && received != total)

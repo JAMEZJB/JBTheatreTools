@@ -387,8 +387,8 @@ enum HeadlessTriggerHost {
             showLock: lockOn,
             turnShowLockOn: { source in
                 d.set(true, forKey: AppState.showLockKey)
-                ClaudeSettingsFile.setSuiteShowLock(true, at: claude)
-                log("show lock on (\(source))")
+                if ClaudeSettingsFile.setSuiteShowLock(true, at: claude) { log("show lock on (\(source))") }
+                else { log("show lock on for the launcher only (\(source)): claude.json couldn't be written") }
                 return 0   // the hidden copy runs no downloads
             },
             apps: { apps },
@@ -401,7 +401,14 @@ enum HeadlessTriggerHost {
                 let installed = apps.filter { $0.slots.contains { installs.installedVersion($0.key) != nil } }.count
                 return LauncherActions.Facts(showLock: lockOn(), installed: installed, updates: 0, lastCheck: nil, version: deps.version)
             },
-            log: log)
+            log: log,
+            // From the two files as they are now, whoever wrote them: the launcher's settings have show lock on but
+            // claude.json doesn't (this copy's write failed, or the window's did earlier).
+            showLockWarning: {
+                SharedShowLock.warningFor(launcherLock: d.bool(forKey: AppState.showLockKey),
+                                          shared: ClaudeSettingsFile.suiteShowLock(at: claude))
+            },
+            appsShowLock: { ClaudeSettingsFile.suiteShowLock(at: claude) == true })
     }
 
     /// The trigger was switched off in the window: refused from the very next press (the loop lets go within 3 s).

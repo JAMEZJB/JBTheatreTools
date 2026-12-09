@@ -42,4 +42,13 @@ class PassphraseTest {
         assertEquals("caf", Passphrase.normalize("Café"))
         assertEquals("", Passphrase.normalize("こんにちは"))
     }
+
+    @Test fun emptyOrPunctuationOnlyIsNoPassphrase() {
+        for (raw in listOf("", "   ", "!!!", " - _ . , ", "éè")) {
+            assertEquals("", Passphrase.normalize(raw))
+            org.junit.Assert.assertFalse("\"$raw\" is no passphrase", Passphrase.isUsable(raw))
+        }
+        org.junit.Assert.assertFalse(Passphrase.isUsable(null))
+        org.junit.Assert.assertTrue(Passphrase.isUsable("synthetic placeholder"))
+    }
 }

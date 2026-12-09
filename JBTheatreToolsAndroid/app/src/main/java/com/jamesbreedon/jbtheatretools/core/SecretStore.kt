@@ -30,12 +30,12 @@ class SecretStore(context: Context) {
         )
     }
 
-    /** Whether a passphrase is stored — does NOT return the secret. */
-    fun hasPassphrase(): Boolean = !prefs.getString(KEY_PASSPHRASE, null).isNullOrEmpty()
+    /** Whether a usable passphrase is stored — does NOT return the secret. Punctuation alone is no passphrase. */
+    fun hasPassphrase(): Boolean = Passphrase.isUsable(prefs.getString(KEY_PASSPHRASE, null))
 
     fun hasToken(): Boolean = !prefs.getString(KEY_TOKEN, null).isNullOrEmpty()
 
-    fun passphrase(): String? = prefs.getString(KEY_PASSPHRASE, null)?.ifEmpty { null }
+    fun passphrase(): String? = prefs.getString(KEY_PASSPHRASE, null)?.takeIf { Passphrase.isUsable(it) }
 
     fun token(): String? = prefs.getString(KEY_TOKEN, null)?.ifEmpty { null }
 

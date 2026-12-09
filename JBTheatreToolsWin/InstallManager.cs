@@ -16,7 +16,7 @@ public enum VerifyResult
     /// <summary>SHA256SUMS exists but doesn't list this asset.</summary>
     AssetNotListed,
     /// <summary>Asset listed and hash matches, but the manifest carries no suite signature — so it only proves
-    /// transport integrity, not authenticity. Accepted for explicit older-tag installs only (audit F1).</summary>
+    /// transport integrity, not authenticity. Accepted for explicit older-tag installs only.</summary>
     Unsigned,
 }
 
@@ -750,8 +750,8 @@ public sealed class InstallManager
         }
         finally { TryDelete(sumsPath); }
 
-        // Authenticity (audit F1): the manifest is trusted only if the controller's OFFLINE minisign
-        // signature over it verifies with the embedded suite key, and its signed trusted comment names
+        // Authenticity: the manifest is trusted only if its minisign signature (made offline, away from the
+        // release builds) verifies with the embedded suite key, and its signed trusted comment names
         // THIS release ("<repo> <tag>") so a manifest from another release can't be replayed. A present
         // but invalid signature is always fatal; an absent one downgrades the outcome to Unsigned.
         bool signed = false;

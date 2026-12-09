@@ -27,6 +27,27 @@ enum FetchOutcome: Sendable {
     case needsPassphrase
     case noRelease
     case error(String)
+
+    /// A failed check's outcome. Only a refused credential (`unauthorized`) and the server's "needs the passphrase"
+    /// raise the window's one global message; anything else (a 404 hides the row, a 429 or 503 is that row's error)
+    /// stays with its row.
+    static func from(_ error: Error) -> FetchOutcome {
+        switch error {
+        case GitHubError.notAccessible: return .noAccess
+        case GitHubError.unauthorized: return .unauthorized
+        case GitHubError.needsPassphrase: return .needsPassphrase
+        case GitHubError.noRelease: return .noRelease
+        default: return .error(error.localizedDescription)
+        }
+    }
+
+    /// Whether this outcome raises the window's global message (`AppState.globalError`) instead of a row's.
+    var raisesGlobalMessage: Bool {
+        switch self {
+        case .unauthorized, .needsPassphrase: return true
+        default: return false
+        }
+    }
 }
 
 /// The one secondary sheet the launcher shows at a time (release notes, an app's details, the activity history,
@@ -72,7 +93,7 @@ struct ImportPreviewModel {
 final class ProgressHub: ObservableObject {
     @Published private(set) var progress: [String: Double] = [:]
     private var lastPublish: [String: CFAbsoluteTime] = [:]
-    /// Publishes on ≥1% steps (audit F12) AND at most ~12× a second per app: every publish is a SwiftUI
+    /// Publishes on ≥1% steps AND at most ~12× a second per app: every publish is a SwiftUI
     /// render plus a CoreAnimation commit, and AppKit's per-commit work (a WindowServer display-timing
     /// round-trip, a walk of the window's whole view tree) costs a few milliseconds regardless of how
     /// little changed. On a fast connection a 1%-only throttle still meant ~100 commits a second per
@@ -417,7 +438,7 @@ final class AppState: ObservableObject {
     /// built-in catalog URL ever has to move for machines on an old build.
     /// User-invisible relay-URL override (defaults key only, no UI) — an escape hatch if the built-in
     /// catalog URL ever has to move for machines on an old build. Validated (https + a jamesbreedon.com
-    /// host) so a stray defaults write can't redirect the passphrase to an attacker (audit F2).
+    /// host) so a stray defaults write can't redirect the passphrase to an attacker.
     nonisolated static var serverOverride: String? {
         RelayPolicy.validatedOverride(UserDefaults.standard.string(forKey: "theatre.serverURL"))
     }
@@ -433,15 +454,17 @@ final class AppState: ObservableObject {
         Self.authMode == .token ? hasToken : hasServerAuth
     }
 
-    /// The no-credentials call to action, worded for the active mode.
+    /// Why nothing can be downloaded, worded for the active mode: token mode has no token; the download server needs no
+    /// passphrase for full releases, so there it means no download server is set up (a passphrase wouldn't help).
     var credentialsPrompt: String {
         Self.authMode == .token
             ? "Add a GitHub token to enable downloads"
-            : "Enter the suite passphrase to enable downloads"
+            : "No download server is set up, so downloads are off"
     }
 
-    /// A client for the active mode, reading credentials from the Keychain (so it may trigger the
-    /// macOS prompt — call `ensureKeychainExplained()` first). Nil when credentials are missing.
+    /// A client for the active mode, reading a saved credential from the Keychain (so it may trigger the
+    /// macOS prompt — call `ensureKeychainExplained()` first). Nil when token mode has no token, or no download
+    /// server is set up.
     private func activeClient() -> GitHubClient? {
         switch Self.authMode {
         case .token:
@@ -456,17 +479,38 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// A client that must never force a Keychain read (used by the self-update paths). Falls back to
-    /// direct unauthenticated GitHub — fine there, because the launcher's own repo is public.
-    private func cachedOnlyClient() -> GitHubClient {
-        switch Self.authMode {
+    /// Where a client that must never force a Keychain read goes.
+    enum CachedClientChoice: Equatable {
+        /// Straight to GitHub with the token already in memory (nil = none, unauthenticated).
+        case github(token: String?)
+        /// The download server, with the passphrase already in memory, or without one (full releases only).
+        case server(String, passphrase: String?)
+    }
+
+    /// Token mode: the token in memory (or none). Download server: the passphrase in memory; with no passphrase saved,
+    /// the server without one, like every other download since 1.40.0. A passphrase that is saved but not read yet
+    /// would need a Keychain read (a possible prompt from a background check), so that case goes straight to GitHub
+    /// unauthenticated — fine for the launcher's own repo, which is public.
+    nonisolated static func cachedClientChoice(mode: AuthMode, cachedToken: String?, serverBase: String?,
+                                               passphraseSaved: Bool, cachedPassphrase: String?) -> CachedClientChoice {
+        switch mode {
         case .token:
-            return GitHubClient(token: TokenStore.cachedToken)
+            return .github(token: cachedToken)
         case .server:
-            if let base = serverBase, let pass = ServerAuthStore.cachedPassphrase {
-                return GitHubClient(serverBase: base, passphrase: pass)
-            }
-            return GitHubClient(token: nil)
+            guard let base = serverBase else { return .github(token: nil) }
+            if let pass = cachedPassphrase { return .server(base, passphrase: pass) }
+            if !passphraseSaved { return .server(base, passphrase: nil) }
+            return .github(token: nil)
+        }
+    }
+
+    /// A client that must never force a Keychain read (used by the self-update paths); see `cachedClientChoice`.
+    private func cachedOnlyClient() -> GitHubClient {
+        switch Self.cachedClientChoice(mode: Self.authMode, cachedToken: TokenStore.cachedToken, serverBase: serverBase,
+                                       passphraseSaved: hasServerAuth, cachedPassphrase: ServerAuthStore.cachedPassphrase) {
+        case .github(let token): return GitHubClient(token: token)
+        case .server(let base, let pass?): return GitHubClient(serverBase: base, passphrase: pass)
+        case .server(let base, nil): return GitHubClient(serverBase: base)
         }
     }
 
@@ -492,7 +536,8 @@ final class AppState: ObservableObject {
 
     func setServerPassphrase(_ passphrase: String) {
         let trimmed = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        // Nothing left after normalising (spaces or punctuation only) is no passphrase: never saved, never sent.
+        guard Passphrase.usable(trimmed) != nil else { return }
         ServerAuthStore.save(trimmed)
         hasServerAuth = serverBase != nil
         stampCodeIdentity()   // this build just wrote the item — no prompt until the next update
@@ -623,7 +668,7 @@ final class AppState: ObservableObject {
         // Check all apps CONCURRENTLY instead of one-at-a-time (URLSession caps ~6 connections per host, so
         // this self-throttles). The sequential version took ~one network round-trip × 20 and re-rendered the
         // list on each result — seconds of churn on boot. Results now land close together and SwiftUI
-        // coalesces them into far fewer renders. Each result addresses its row BY ID (audit F3, reorder-safe).
+        // coalesces them into far fewer renders. Each result addresses its row BY ID (reorder-safe).
         let apps = rows.map { (id: $0.id, owner: $0.app.owner, repo: $0.app.repo) }
         // The relay's editable "New in" lines ride along with the update check (server mode only; nil = keep
         // what we have). Applied after the release results so the rows re-render once for both.
@@ -632,11 +677,7 @@ final class AppState: ObservableObject {
             for a in apps {
                 group.addTask {
                     do { return (a.id, .releases(try await client.releases(owner: a.owner, repo: a.repo))) }
-                    catch GitHubError.notAccessible { return (a.id, .noAccess) }
-                    catch GitHubError.unauthorized { return (a.id, .unauthorized) }
-                    catch GitHubError.needsPassphrase { return (a.id, .needsPassphrase) }
-                    catch GitHubError.noRelease { return (a.id, .noRelease) }
-                    catch { return (a.id, .error(error.localizedDescription)) }
+                    catch { return (a.id, FetchOutcome.from(error)) }
                 }
             }
             for await (id, outcome) in group { applyRefreshOutcome(id: id, outcome: outcome, quiet: quiet) }
@@ -725,7 +766,7 @@ final class AppState: ObservableObject {
     }
 
     /// Writes to the row with `id` in `rows` (no-op if absent). Pure + nonisolated so a regression test
-    /// can prove it hits the right row even after `rows` is reordered (audit F3).
+    /// can prove it hits the right row even after `rows` is reordered.
     nonisolated static func write(into rows: inout [Row], id: String, _ body: (inout Row) -> Void) {
         if let j = rows.firstIndex(where: { $0.id == id }) { body(&rows[j]) }
     }
@@ -1518,7 +1559,7 @@ final class AppState: ObservableObject {
     /// be mis-selected as "latest" (and then offered as a downgrade) — we sort by version instead. This
     /// also matches GitHub's own semver-aware `releases/latest`, which the self-update check uses.
     ///
-    /// Development pre-releases (`vX.Y.Z-dev.N`, built on the maintainer's Mac) are candidates ONLY when this Mac has the
+    /// Development pre-releases (`vX.Y.Z-dev.N`, published as pre-releases) are candidates ONLY when this Mac has the
     /// Dev channel on — then the highest semver among stable + dev wins (a stable X.Y.Z supersedes its own dev
     /// builds). Off, they're invisible, even for an app whose only releases are dev builds.
     nonisolated static func latest(from releases: [ReleaseInfo], devChannel: Bool = AppState.devChannel) -> ReleaseInfo? {
@@ -1654,8 +1695,8 @@ final class AppState: ObservableObject {
         try Task.checkCancellation()
         let sumsData = try DownloadLimits.read(sumsURL, name: sumsAsset.name, max: DownloadLimits.sumsMax)
 
-        // Authenticity (audit F1): the manifest is trusted only if the controller's OFFLINE minisign
-        // signature over it verifies with the embedded suite key, and its signed trusted comment names
+        // Authenticity: the manifest is trusted only if the release's signature over it, checked offline against the
+        // pinned suite key embedded in this app, verifies, and its signed trusted comment names
         // THIS release ("<repo> <tag>") so a manifest from another release can't be replayed. A present
         // but invalid signature is always fatal; an absent one downgrades the outcome to `.unsigned`.
         var signed = false
@@ -1758,7 +1799,7 @@ final class AppState: ObservableObject {
         await ensureKeychainExplained()
         guard let client = activeClient() else { return nil }
         // Address the row BY ID after every `await` — a concurrent drag/Move can permute `rows` while
-        // this runs, so a captured index would write to the wrong app (audit F3).
+        // this runs, so a captured index would write to the wrong app.
         beginBusy(id)
         progressHub.set(id, 0)
         var releases = rows.first(where: { $0.id == id })?.releases ?? []
@@ -1834,7 +1875,9 @@ final class AppState: ObservableObject {
         }
         // The transfer runs in its own Task so the row's Cancel (or a batch Stop) can cancel exactly it.
         let download = Task {
-            try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: asset.id, to: zipDest) { p in
+            try await client.downloadAsset(owner: app.owner, repo: app.repo, assetId: asset.id, to: zipDest,
+                                           maxBytes: DownloadLimits.maxFor(asset.name, listedSize: Int64(asset.size)),
+                                           name: asset.name) { p in
                 // Progress goes to the hub, NOT `rows`: only the row's progress bar re-renders (≥1% steps).
                 Task { @MainActor [weak self] in self?.progressHub.set(appId, p) }
             }
@@ -1857,6 +1900,8 @@ final class AppState: ObservableObject {
                 endBusy(id)
                 return nil
             }
+            // Refused as bigger than the release lists: nothing of it may stay in the cache.
+            if error is DownloadLimits.TooLarge { try? FileManager.default.removeItem(at: zipDest) }
             update(id) { $0.status = .error(error.localizedDescription) }
             AppLog.shared.log("install \(app.id) FAILED: \(error.localizedDescription)")
             HistoryStore.add(app: slotKey, name: slotName, action: "failed", to: rel.tagName, note: error.localizedDescription)
@@ -2008,6 +2053,9 @@ final class AppState: ObservableObject {
             let kept = InstallManager.shared.installedVersion(app.installKey(variantId: variantId))
             AppLog.shared.log("install \(app.id) \(rel.tagName): cancelled before installing — \(kept.map { "\($0) stays installed" } ?? "nothing was installed")")
         } catch {
+            // A failed check or install leaves nothing in the cache: a SHA256SUMS or signature refused as too big (or one
+            // that couldn't be fetched) would otherwise leave the whole build behind. The next attempt downloads again.
+            Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
             update(id) { $0.status = .error(error.localizedDescription) }
             AppLog.shared.log("install \(app.id) FAILED: \(error.localizedDescription)")
             HistoryStore.add(app: app.installKey(variantId: variantId), name: app.name + app.variantSuffix(variantId),
@@ -2298,6 +2346,8 @@ final class AppState: ObservableObject {
     /// From the UI (⌘L, the banner, the More menu, Settings): turning the lock ON is one step; turning it OFF asks,
     /// so a stray keystroke or click mid-show can't re-enable installs and automatic updates.
     func requestShowLock(_ on: Bool) {
+        // Asked for again while the apps haven't got it yet: one more try at writing it for them.
+        if on, showLock, sharedLock.pending == true { retrySharedShowLock(); return }
         guard on != showLock else { return }
         if on { setShowLock(true); return }
         let alert = NSAlert()
@@ -2317,7 +2367,12 @@ final class AppState: ObservableObject {
         showLock = on
         syncChrome()
         UserDefaults.standard.set(on, forKey: Self.showLockKey)
-        if !fromClaudeFile { ClaudeSettingsFile.setSuiteShowLock(on) }
+        // The launcher's own lock holds whatever happens to the shared one; a write that fails is said, with Retry.
+        if fromClaudeFile { sharedLock.adopted() }
+        else if !sharedLock.publish(on) {
+            AppLog.shared.warn("show-lock", "claude.json couldn't be written: the apps don't see show lock \(on ? "on" : "off")")
+        }
+        syncShowLockWarning()
         let byWhom = by.map { " (" + $0 + ")" } ?? ""
         AppLog.shared.log("show lock \(on ? "on" : "off")\(fromClaudeFile ? " (set in Stagehand or an app)" : "")\(byWhom)")
         guard on else { return }
@@ -2341,18 +2396,47 @@ final class AppState: ObservableObject {
         AppLog.shared.log("show lock for \(id) \(on ? "on" : "off")")
     }
 
+    /// The suite-wide show lock in claude.json, kept in step with the launcher's (see `SharedShowLock`).
+    private let sharedLock = SharedShowLock(write: { ClaudeSettingsFile.setSuiteShowLock($0) },
+                                            read: { ClaudeSettingsFile.suiteShowLock() })
+
+    /// "Launcher locked. Couldn't turn on show lock for apps." (or the unlock twin) while claude.json couldn't be written;
+    /// nil when the apps see what the launcher does. The lock banner shows it with Retry.
+    @Published private(set) var showLockWarning: String?
+
+    private func syncShowLockWarning() {
+        let w = sharedLock.warning
+        if showLockWarning != w { showLockWarning = w }
+    }
+
+    /// The banner's Retry: writes the waiting show lock to claude.json again (the rest of the file is kept).
+    func retrySharedShowLock() {
+        let waiting = sharedLock.pending
+        if let waiting {
+            if sharedLock.retry() { AppLog.shared.log("show lock \(waiting ? "on" : "off") now written for the apps (retry)") }
+            else { AppLog.shared.warn("show-lock", "retry: claude.json still couldn't be written") }
+        }
+        syncShowLockWarning()
+    }
+
     /// Reads the suite show lock from claude.json. At start: either side locked → both locked (never unlock silently).
-    /// Later: a change made in Stagehand or an app's own switch is taken as it is (it was the user's choice there).
+    /// Later: a change made in Stagehand or an app's own switch is taken as it is (it was the user's choice there), but
+    /// never while a lock-on the launcher couldn't write is still waiting (the file's "off" is stale then).
     func adoptClaudeShowLock(initial: Bool) {
         let apps = ClaudeSettingsFile.appShowLocks()
         if apps != lockedApps { lockedApps = apps; bumpRows() }
-        let shared = ClaudeSettingsFile.suiteShowLock()
         if initial {
-            if shared == true { setShowLock(true, fromClaudeFile: true) }
-            else if showLock { ClaudeSettingsFile.setSuiteShowLock(true) }
+            if sharedLock.start(local: showLock) { setShowLock(true, fromClaudeFile: true) }
+            if sharedLock.pending != nil {
+                AppLog.shared.warn("show-lock", "at start: claude.json couldn't be written, so the apps don't see the launcher's show lock")
+            }
+            syncShowLockWarning()
             return
         }
-        if let shared, shared != showLock { setShowLock(shared, fromClaudeFile: true) }
+        let waiting = sharedLock.pending
+        if let s = sharedLock.activated(local: showLock) { setShowLock(s, fromClaudeFile: true) }
+        if waiting != nil, sharedLock.pending == nil { AppLog.shared.log("show lock: the apps see the launcher's show lock again") }
+        syncShowLockWarning()
     }
 
     // MARK: - Stagehand (the suite app that sets what Claude may do in each app)
@@ -2441,13 +2525,23 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Runs a check when one is due — only in "Every launch" mode, and never on top of other work.
-    /// The active credential has already been read this session (so a check can't trigger a Keychain prompt).
-    private var credentialsInMemory: Bool {
-        switch Self.authMode {
-        case .token:  return TokenStore.cachedToken != nil
-        case .server: return ServerAuthStore.cachedPassphrase != nil
+    /// A scheduled check can't raise a Keychain prompt: token mode needs the token already read this session; the
+    /// download server needs nothing read when no passphrase is saved (it serves full releases without one), and
+    /// otherwise the passphrase already read.
+    nonisolated static func scheduledCheckReady(mode: AuthMode, tokenInMemory: Bool, passphraseSaved: Bool,
+                                                passphraseInMemory: Bool) -> Bool {
+        switch mode {
+        case .token:  return tokenInMemory
+        case .server: return !passphraseSaved || passphraseInMemory
         }
+    }
+
+    /// Runs a check when one is due — only in "Every launch" mode, and never on top of other work.
+    /// The active credential has already been read this session, or none is saved (so a check can't trigger a Keychain
+    /// prompt).
+    private var credentialsInMemory: Bool {
+        Self.scheduledCheckReady(mode: Self.authMode, tokenInMemory: TokenStore.cachedToken != nil,
+                                 passphraseSaved: hasServerAuth, passphraseInMemory: ServerAuthStore.cachedPassphrase != nil)
     }
 
     private func scheduledTick() async {
@@ -3277,6 +3371,11 @@ extension AppState {
             showLock: { self.showLock },
             turnShowLockOn: { source in
                 let downloads = self.downloadTasks.count
+                if self.showLock {
+                    // Only the launcher has it (claude.json couldn't be written): one more try for the apps.
+                    self.retrySharedShowLock()
+                    return 0
+                }
                 self.setShowLock(true, by: source)   // exactly ⌘L: the launcher's lock, claude.json, downloads stopped
                 return downloads
             },
@@ -3293,7 +3392,9 @@ extension AppState {
                 LauncherActions.Facts(showLock: self.showLock, installed: self.rows.filter { $0.installed != nil }.count,
                                       updates: self.updatesAvailable, lastCheck: self.lastCheck, version: self.currentVersion)
             },
-            log: { AppLog.shared.log($0) })
+            log: { AppLog.shared.log($0) },
+            showLockWarning: { self.showLockWarning },
+            appsShowLock: { ClaudeSettingsFile.suiteShowLock() == true })
     }
 
     func runTriggerAction(_ id: String, _ source: String) -> WebTriggerReply {
