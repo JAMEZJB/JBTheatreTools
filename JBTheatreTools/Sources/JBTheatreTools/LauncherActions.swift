@@ -24,6 +24,9 @@ struct LauncherActionHost {
     /// What claude.json says the apps have (the suite-wide show lock), read from the file; nil = not known, and the reply
     /// then works it out from `showLock` and `showLockWarning`.
     var appsShowLock: () -> Bool? = { nil }
+    /// claude.json exists but can't be read: the apps take that as show lock on (fail closed), so the reply says
+    /// `apps_show_lock: true` and `claude_settings_damaged: true` whatever else it knows.
+    var claudeSettingsDamaged: () -> Bool = { false }
 }
 
 /// The launcher's three web-trigger actions — the same as Windows (Core/LauncherActions.cs); none takes a value from the
@@ -79,8 +82,11 @@ enum LauncherActions {
         if id == statusId {
             let f = host.facts()
             let warning = host.showLockWarning()
+            let damaged = host.claudeSettingsDamaged()
             var details: [String: Any] = [
-                "show_lock": f.showLock, "apps_show_lock": host.appsShowLock() ?? (warning == nil ? f.showLock : !f.showLock),
+                "show_lock": f.showLock,
+                "apps_show_lock": damaged || (host.appsShowLock() ?? (warning == nil ? f.showLock : !f.showLock)),
+                "claude_settings_damaged": damaged,
                 "apps_installed": f.installed, "launcher_version": norm(f.version),
                 "updates_waiting": f.lastCheck == nil ? NSNull() as Any : f.updates as Any,
                 "last_check": NSNull(),
@@ -90,7 +96,8 @@ enum LauncherActions {
                 iso.formatOptions = [.withInternetDateTime]
                 details["last_check"] = iso.string(from: last)
             }
-            let summary = statusLine(f, now: now) + (warning.map { " · " + trimDot($0) } ?? "")
+            let note = warning ?? (damaged ? ClaudeSettingsFile.damagedAppLock : nil)
+            let summary = statusLine(f, now: now) + (note.map { " · " + trimDot($0) } ?? "")
             return (200, WebTriggerContract.reply(ok: true, action: id, name: "Launcher status", summary: summary,
                                                   seconds: secs(), details))
         }
@@ -102,10 +109,14 @@ enum LauncherActions {
             let changed = !host.showLock()
             let stopped = host.turnShowLockOn(source)
             // Never a plain "done" when only the launcher has it: the apps still allow what the lock should stop.
+            // apps_show_lock_pending: the write is still on its way ("Still writing"), as opposed to one that failed.
             if let warning = host.showLockWarning() {
                 var partial = WebTriggerContract.reply(ok: false, action: id, name: "Show lock on", summary: trimDot(warning),
                                                        seconds: secs(), ["show_lock": host.showLock(),
-                                                                         "apps_show_lock": host.appsShowLock() ?? false,
+                                                                         "apps_show_lock": host.claudeSettingsDamaged()
+                                                                             || (host.appsShowLock() ?? false),
+                                                                         "claude_settings_damaged": host.claudeSettingsDamaged(),
+                                                                         "apps_show_lock_pending": warning == SharedShowLock.onWriting,
                                                                          "changed": changed, "downloads_stopped": stopped])
                 partial["error"] = warning
                 return (502, partial)

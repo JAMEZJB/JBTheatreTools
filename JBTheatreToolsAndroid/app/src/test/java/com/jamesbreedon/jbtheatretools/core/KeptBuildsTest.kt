@@ -154,9 +154,26 @@ class KeptBuildsTest {
     @Test fun aRecordReplacesTheOldOneInOneStep() {
         val dir = tmp.newFolder("staged")
         val staged = build(dir)
-        val store = KeptBuildStore(dir)
+        // What the record file holds at the moment each write is moved into place: the old record must still be there
+        // (never deleted first to make room), and the one rename puts the new one in its place.
+        val seen = mutableListOf<String?>()
+        val store = KeptBuildStore(dir) { from, to ->
+            seen += to.takeIf { it.isFile }?.readText()?.let { if ("first (placeholder)" in it) "first" else "other" }
+            KeptBuildStore.atomicReplace(from, to)
+        }
         store.save(KeptBuild.of(plan, staged, "PICKED", "first (placeholder)", awaitingRemoval = true, now = 1_000))
         store.save(KeptBuild.of(plan, staged, "PICKED", "second (placeholder)", awaitingRemoval = false, now = 2_000))
+        assertEquals("one move per write, the second over the first record still in place", listOf(null, "first"), seen)
         assertEquals("second (placeholder)", store.load().single().reason)
+        assertEquals(listOf(staged.file.name, "${staged.file.name}${KeptBuildStore.SUFFIX}"), dir.list()!!.sorted())
+    }
+
+    @Test fun theFileSystemsReplaceSwapsTheRecordWhole() {
+        val dir = tmp.newFolder("swap")
+        val to = File(dir, "a-placeholder.apk.json").apply { writeText("old (placeholder)") }
+        val from = File(dir, "a-placeholder.apk.json.tmp").apply { writeText("new (placeholder)") }
+        assertTrue(KeptBuildStore.atomicReplace(from, to))
+        assertEquals("new (placeholder)", to.readText())
+        assertFalse(from.exists())
     }
 }

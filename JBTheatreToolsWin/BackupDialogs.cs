@@ -459,18 +459,15 @@ internal sealed class BackupAllDialog : Form
 /// (asked once), then one combined result. House rules as Back up all apps.</summary>
 internal sealed class RestoreAllDialog : Form
 {
+    /// <summary>One app's row: its part of the run (<see cref="RestoreAllRun.Part"/>, which the choices write to) and
+    /// its controls.</summary>
     private sealed class Row
     {
-        public required BundleApp App;
-        public required string File;
-        public required SuiteBundle.AppFileInfo Info;
+        public required RestoreAllRun.Part Part;
         public CatalogApp? Catalog;
-        public BackupTarget? Target;
         public required HouseCheckBox Box;
         public required Label Detail;
         public HouseSegmented? InstallChoice;   // 0 = Install first, 1 = Skip
-        public bool Open;
-        public bool InstallFirst => InstallChoice?.SelectedIndex != 1;
     }
 
     private readonly SuiteBundle.Opened _opened;
@@ -495,9 +492,9 @@ internal sealed class RestoreAllDialog : Form
     };
     private readonly AppSettings _settings;
     private readonly Func<string, string?, Task> _install;
-    private readonly Func<bool> _locked;
-    private readonly List<BackupLine> _lines = new();
-    private readonly HashSet<string> _finished = new();
+    /// <summary>Why restoring waits now (show lock, or a damaged claude.json read afresh), or null.</summary>
+    private readonly Func<string?> _locked;
+    private readonly RestoreAllRun _run;
     private bool _busy, _done;
 
     /// <summary>The launcher's own settings were restored: the main window re-reads them when this closes.</summary>
@@ -507,7 +504,7 @@ internal sealed class RestoreAllDialog : Form
     /// (<see cref="OpenBackupDialog"/>); a file missing from it is read here.</param>
     public RestoreAllDialog(SuiteBundle.Opened opened, IReadOnlyDictionary<string, SuiteBundle.AppFileInfo>? infos,
                             IReadOnlyList<CatalogApp> apps, IReadOnlyList<BackupTarget> targets,
-                            AppSettings settings, Func<string, string?, Task> install, Func<bool> locked, bool dark)
+                            AppSettings settings, Func<string, string?, Task> install, Func<string?> locked, bool dark)
     {
         _opened = opened;
         _settings = settings;
@@ -529,17 +526,21 @@ internal sealed class RestoreAllDialog : Form
             var cat = apps.FirstOrDefault(x => x.Id == a.Id);
             var (box, detail) = _list.Add(cat?.Name ?? a.Name, "", dark);
             box.Checked = true;
-            var row = new Row { App = a, File = file, Info = infos != null && infos.TryGetValue(a.File, out var known) ? known : SuiteBundle.Info(file),
-                                Catalog = cat,
-                                Target = targets.FirstOrDefault(t => t.Id == a.Id), Box = box, Detail = detail };
-            if (row.Target == null && cat != null)
+            var part = new RestoreAllRun.Part
             {
-                row.InstallChoice = new HouseSegmented(new[] { "Install first", "Skip" }, compact: true)
+                App = a, File = file, Info = infos != null && infos.TryGetValue(a.File, out var known) ? known : SuiteBundle.Info(file),
+                InList = cat != null, ListName = cat?.Name, Target = targets.FirstOrDefault(t => t.Id == a.Id),
+            };
+            var row = new Row { Part = part, Catalog = cat, Box = box, Detail = detail };
+            if (part.Target == null && cat != null)
+            {
+                var choice = new HouseSegmented(new[] { "Install first", "Skip" }, compact: true)
                     { SelectedIndex = 0, AccessibleName = $"{cat.Name}: install first or skip" };
-                row.InstallChoice.SelectedIndexChanged += (_, _) => UpdateState();
-                _list.AddUnder(row.InstallChoice);
+                choice.SelectedIndexChanged += (_, _) => { part.InstallFirst = choice.SelectedIndex != 1; UpdateState(); };
+                row.InstallChoice = choice;
+                _list.AddUnder(choice);
             }
-            box.CheckedChanged += (_, _) => UpdateState();
+            box.CheckedChanged += (_, _) => { part.Chosen = box.Checked; UpdateState(); };
             _rows.Add(row);
         }
         if (m.LauncherFile != null && System.IO.File.Exists(opened.PathOf(m.LauncherFile)))
@@ -551,17 +552,18 @@ internal sealed class RestoreAllDialog : Form
                 _launcherData = data;
                 _launcher = _list.Add("JB Theatre Tools (this launcher)", "Its own settings — restored last", dark).Box;
                 _launcher.Checked = true;
-                _launcher.CheckedChanged += (_, _) => UpdateState();
             }
             catch (SuiteBackup.Failure ex) { Log.Write($"restore: launcher settings skipped: {ex.Message}"); }
         }
+        _run = new RestoreAllRun(_rows.Select(r => r.Part), _launcher != null ? _launcherInfo : null);
+        if (_launcher != null) _launcher.CheckedChanged += (_, _) => { _run.LauncherChosen = _launcher.Checked; UpdateState(); };
         _reader = DialogKit.Reader(dark);
         _reader.Visible = false;
         var host = new Panel { Dock = DockStyle.Fill };
         host.Controls.Add(_list);
         host.Controls.Add(_reader);
 
-        _restoreSecrets.CheckedChanged += (_, _) => UpdateState();
+        _restoreSecrets.CheckedChanged += (_, _) => { _run.RestoreSecrets = _restoreSecrets.Checked; UpdateState(); };
         _pass.Placeholder = "Backup passphrase";
         _pass.Box.UseSystemPasswordChar = true;
         _pass.Box.AccessibleName = "Backup passphrase";
@@ -606,22 +608,19 @@ internal sealed class RestoreAllDialog : Form
         UpdateState();
     }
 
+    private static bool IsOpen(BackupTarget t) => t.Slots.Any(s => InstallManager.Shared.RunningInstances(s.InstallKey).Length > 0);
+
     private void RefreshOpen()
     {
-        foreach (var r in _rows)
-            r.Open = r.Target?.Slots.Any(s => InstallManager.Shared.RunningInstances(s.InstallKey).Length > 0) ?? false;
+        foreach (var r in _rows) r.Part.Open = r.Part.Target != null && IsOpen(r.Part.Target);
     }
 
-    private bool NeedsPassphrase => _restoreSecrets.Checked &&
-        (_rows.Any(r => r.Box.Checked && r.Info.Protected) || (_launcher?.Checked == true && _launcherInfo?.Protected == true));
-    private bool HasSecrets => _rows.Any(r => r.Box.Checked && r.Info.HasSecrets) || (_launcher?.Checked == true && _launcherInfo?.HasSecrets == true);
-
-    private static string Status(Row r)
+    private static string Status(RestoreAllRun.Part p)
     {
-        if (!r.Info.Readable) return "This part of the backup can't be read";
-        if (r.Catalog == null) return "Not in this launcher's list — it will be skipped";
-        if (r.Target == null) return "Not installed";
-        if (r.Open) return "Open — quit it first";
+        if (!p.Info.Readable) return "This part of the backup can't be read";
+        if (!p.InList) return "Not in this launcher's list — it will be skipped";
+        if (p.Target == null) return "Not installed";
+        if (p.Open) return "Open — quit it first";
         return "Will restore";
     }
 
@@ -631,29 +630,23 @@ internal sealed class RestoreAllDialog : Form
         bool dark = Theme.CurrentDark;
         foreach (var r in _rows)
         {
-            r.Detail.Text = Status(r);
-            r.Detail.ForeColor = r.Open ? Theme.Warn : Theme.Sub(dark);
-            if (r.InstallChoice != null) r.InstallChoice.Visible = r.Box.Checked && r.Target == null && !_done;
+            r.Detail.Text = Status(r.Part);
+            r.Detail.ForeColor = r.Part.Open ? Theme.Warn : Theme.Sub(dark);
+            if (r.InstallChoice != null) r.InstallChoice.Visible = r.Box.Checked && r.Part.Target == null && !_done;
         }
         _list.Fit();
-        _restoreSecrets.Visible = HasSecrets && !_done;
-        bool canRun = !_done || _lines.Any(l => l.State == LineState.Retry) || _error.Text.Length > 0;
-        _pass.Visible = NeedsPassphrase && canRun;
-        bool locked = _locked();
-        if (locked && !_done) _error.Text = "Restoring waits until show lock is off.";
+        _restoreSecrets.Visible = _run.HasSecrets && !_done;
+        // On the review: whenever the run will need it. On the results: whenever Try Again will (an open protected app
+        // included), not only after a refused passphrase.
+        _pass.Visible = _done ? _run.AsksPassphraseAgain : _run.NeedsPassphrase;
+        var lockedWhy = _locked();
+        bool locked = lockedWhy != null;
+        if (locked && !_done) _error.Text = lockedWhy!;
         _error.Visible = _error.Text.Length > 0;
         _note.Visible = !_done;
-        _checkAgain.Visible = !_done && _rows.Any(r => r.Open);
-        _restore.Enabled = !locked && (_launcher?.Checked == true || _rows.Any(r => r.Box.Checked))
-                           && (!NeedsPassphrase || _pass.Box.Text.Length > 0);
+        _checkAgain.Visible = !_done && _rows.Any(r => r.Part.Open);
+        _restore.Enabled = !locked && _run.Ready(_pass.Box.Text);
         _options.PerformLayout();
-    }
-
-    private void SetLine(BackupLine line)
-    {
-        int i = _lines.FindIndex(l => l.Id == line.Id);
-        if (i >= 0) _lines[i] = line; else _lines.Add(line);
-        if (line.State != LineState.Retry) _finished.Add(line.Id);
     }
 
     private void ShowResults()
@@ -661,10 +654,9 @@ internal sealed class RestoreAllDialog : Form
         _done = true;
         _list.Visible = false;
         _reader.Visible = true;
-        BackupResults.Show(_reader, _lines, BackupResults.RestoreWords, null);
-        bool retry = _lines.Any(l => l.State == LineState.Retry);
+        BackupResults.Show(_reader, _run.Lines, BackupResults.RestoreWords, null);
         _restore.Text = "Try Again";
-        _restore.Visible = retry || _error.Text.Length > 0;
+        _restore.Visible = _run.CanTryAgain;
         _cancel.Text = "Done";
         _busy = false;
         _cancel.Enabled = true;
@@ -674,89 +666,63 @@ internal sealed class RestoreAllDialog : Form
 
     private async Task RunAsync()
     {
+        // Show lock, or a damaged claude.json read afresh: nothing is restored, and the review says why.
+        if (_locked() is { } why)
+        {
+            _error.Text = why;
+            _error.Visible = true;
+            _restore.Enabled = false;
+            return;
+        }
         _error.Text = "";
         string? pass = _pass.Box.Text.Length > 0 ? _pass.Box.Text : null;
-        bool secrets = _restoreSecrets.Checked;
-        // A wrong passphrase stops before anything changes (checked on the launcher's own sealed passwords).
-        if (_launcher?.Checked == true && _launcherData != null && !_finished.Contains(SuiteBackup.LauncherId))
-        {
-            try { LauncherSettings.VerifyPassphrase(_launcherData, pass, secrets); }
-            catch (SuiteBackup.Failure ex) { _error.Text = ex.Message; UpdateState(); return; }
-        }
+        // Cleared at every attempt, whatever it comes to: the typed passphrase is never kept to make a button work.
+        _pass.Box.Text = "";
         _busy = true;
         _restore.Enabled = _cancel.Enabled = _checkAgain.Enabled = false;
-        _note.Visible = true;
-        void Say(string s) { _note.Text = s; _note.ForeColor = Theme.Sub(Theme.CurrentDark); }
-        RefreshOpen();
-        foreach (var r in _rows)
-        {
-            if (!r.Box.Checked || _finished.Contains(r.App.Id)) continue;
-            var name = r.Catalog?.Name ?? r.App.Name;
-            if (!r.Info.Readable || r.Info.AppId != r.App.Id)
-            { SetLine(new BackupLine(r.App.Id, name, LineState.Failed, new() { "this part of the backup can't be read" })); continue; }
-            if (r.Catalog == null)
-            { SetLine(new BackupLine(r.App.Id, name, LineState.Skipped, new() { "it isn't in this launcher's list" })); continue; }
-            if (r.Target == null)
+        void Say(string s) { _note.Visible = true; _note.Text = s; _note.ForeColor = Theme.Sub(Theme.CurrentDark); }
+        var fx = new RestoreAllRun.Effects(
+            Install: async p =>
             {
-                if (!r.InstallFirst)
-                { SetLine(new BackupLine(r.App.Id, name, LineState.Skipped, new() { "not installed here" })); continue; }
-                Say($"Installing {name}…");
-                var edition = r.App.Edition != null && r.Catalog.Variants?.Any(v => v.Id == r.App.Edition) == true ? r.App.Edition : null;
-                try { await _install(r.Catalog.Id, edition); } catch (Exception ex) { Log.Write($"restore install {r.App.Id}: {ex.Message}"); }
-                r.Target = SuiteBackup.Targets(new[] { r.Catalog.ToBackupApp() }, InstallManager.Shared.InstalledVersion,
-                                               InstallManager.Shared.InstalledPath).FirstOrDefault();
-                if (r.Target == null)
+                var cat = _rows.First(r => r.Part == p).Catalog!;
+                var edition = p.App.Edition != null && cat.Variants?.Any(v => v.Id == p.App.Edition) == true ? p.App.Edition : null;
+                try { await _install(cat.Id, edition); } catch (Exception ex) { Log.Write($"restore install {p.Id}: {ex.Message}"); }
+                return SuiteBackup.Targets(new[] { cat.ToBackupApp() }, InstallManager.Shared.InstalledVersion,
+                                           InstallManager.Shared.InstalledPath).FirstOrDefault();
+            },
+            IsOpen: IsOpen,
+            RestoreApp: (p, target, pw, secrets) => Task.Run(() => SuiteBackup.RestoreAppAsync(p.File, target.Slots, pw, secrets)),
+            VerifyLauncher: (pw, secrets) => LauncherSettings.VerifyPassphrase(_launcherData!, pw, secrets),
+            RestoreLauncher: (pw, secrets) =>
+            {
+                try
                 {
-                    SetLine(new BackupLine(r.App.Id, name, LineState.Failed,
-                        new() { "it couldn't be installed. Install it from the list, then restore again." }));
-                    continue;
+                    var o = LauncherSettings.Restore(_launcherData!, new WinLauncherPrefs(_settings), new CredentialLauncherSecrets(), pw, secrets);
+                    _settings.Save();
+                    LauncherRestored = true;
+                    Log.Write("launcher settings restored from a backup");
+                    return new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName,
+                        o.Attention.Count == 0 ? LineState.Ok : LineState.Attention,
+                        SettingsCli.Lines(new JsonArray(o.Attention.Select(a => (JsonNode?)a.DeepClone()).ToArray())).Concat(o.Warnings).ToList());
                 }
-            }
-            var target = r.Target;
-            if (target.Slots.Any(s => InstallManager.Shared.RunningInstances(s.InstallKey).Length > 0))
-            {
-                r.Open = true;
-                SetLine(new BackupLine(r.App.Id, name, LineState.Retry, new() { "it's open. Quit it, then press Try Again." }));
-                continue;
-            }
-            Say($"Restoring {name}…");
-            var outcome = await Task.Run(() => SuiteBackup.RestoreAppAsync(r.File, target.Slots, pass, secrets));
-            if (outcome.State == ImportState.Passphrase)
-            {
-                // Nothing changed for this app: stay on the sheet with the error under the field.
-                _error.Text = outcome.Message ?? "That passphrase doesn't open this backup.";
-                _busy = false;
-                _cancel.Enabled = _checkAgain.Enabled = true;
-                if (_lines.Count > 0) ShowResults(); else { _note.Text = UndoNote; UpdateState(); }
-                return;
-            }
-            Log.Write($"restore {r.App.Id}: {outcome.State}");
-            if (outcome.State == ImportState.AppOpen)
-            {
-                SetLine(new BackupLine(r.App.Id, name, LineState.Retry, new() { "it's open. Quit it, then press Try Again." }));
-                continue;
-            }
-            SetLine(SuiteBackup.Line(r.App.Id, name, outcome));
-        }
-        if (_launcher?.Checked == true && _launcherData != null && !_finished.Contains(SuiteBackup.LauncherId))
+                catch (Exception ex)
+                {
+                    return new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName, LineState.Failed, new() { ex.Message });
+                }
+            },
+            Say: Say,
+            Log: Log.Write);
+        var result = await _run.RunAsync(pass, fx);
+        _busy = false;
+        _cancel.Enabled = _checkAgain.Enabled = true;
+        _error.Text = _run.PassError ?? "";
+        if (result == RestoreAllRun.Result.Refused && !_done)
         {
-            Say("Restoring JB Theatre Tools…");
-            try
-            {
-                var o = LauncherSettings.Restore(_launcherData, new WinLauncherPrefs(_settings), new CredentialLauncherSecrets(), pass, secrets);
-                _settings.Save();
-                LauncherRestored = true;
-                SetLine(new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName,
-                    o.Attention.Count == 0 ? LineState.Ok : LineState.Attention,
-                    SettingsCli.Lines(new JsonArray(o.Attention.Select(a => (JsonNode?)a.DeepClone()).ToArray())).Concat(o.Warnings).ToList()));
-                Log.Write("launcher settings restored from a backup");
-            }
-            catch (Exception ex)
-            {
-                SetLine(new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName, LineState.Failed, new() { ex.Message }));
-            }
+            // Nothing ran this time: the review stays, with the error under the field.
+            _note.Text = UndoNote;
+            UpdateState();
+            return;
         }
-        _pass.Box.Text = "";
         ShowResults();
     }
 }

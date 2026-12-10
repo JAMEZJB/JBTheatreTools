@@ -175,6 +175,7 @@ final class WebTriggerTests: XCTestCase {
         XCTAssertEqual(reply["summary"] as? String, "Launcher locked. Couldn't turn on show lock for apps")
         XCTAssertEqual(reply["show_lock"] as? Bool, true)
         XCTAssertEqual(reply["apps_show_lock"] as? Bool, false)
+        XCTAssertEqual(reply["apps_show_lock_pending"] as? Bool, false, "it failed: nothing is still on its way")
         XCTAssertEqual(reply["changed"] as? Bool, true)
         XCTAssertTrue(fake.lock, "the launcher's own lock holds")
         // Status says what the shared file says, not the local lock.

@@ -476,6 +476,7 @@ final class HeadlessTriggerHostTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(h.clock.now, SettingsFileLock.quickWait - 1e-9)
         XCTAssertEqual(status, 502)
         XCTAssertEqual(reply["error"] as? String, SharedShowLock.onWriting, "on; sharing with apps is pending")
+        XCTAssertEqual(reply["apps_show_lock_pending"] as? Bool, true, "and says so for a machine")
         XCTAssertEqual(reply["show_lock"] as? Bool, true)
         XCTAssertEqual(reply["apps_show_lock"] as? Bool, false)
         XCTAssertTrue(defaults.bool(forKey: AppState.showLockKey), "the launcher's own lock is on at once")

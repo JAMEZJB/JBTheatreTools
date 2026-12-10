@@ -120,6 +120,7 @@ public sealed class HeadlessHostTests : IDisposable
             var press = Post(port, "/actions/show-lock-on");
             Assert.Equal(502, press.Status);                              // tried again, still not for the apps
             Assert.False(JsonNode.Parse(press.Body)!["apps_show_lock"]!.GetValue<bool>());
+            Assert.False(JsonNode.Parse(press.Body)!["apps_show_lock_pending"]!.GetValue<bool>());   // failed, not still writing
             refuse = false;
             Assert.Equal(200, Post(port, "/actions/show-lock-on").Status);
             Assert.True(JsonNode.Parse(Post(port, "/actions/status").Body)!["apps_show_lock"]!.GetValue<bool>());
@@ -208,6 +209,7 @@ public sealed class HeadlessHostTests : IDisposable
         Assert.Equal(502, press.Status);
         var reply = JsonNode.Parse(press.Body)!;
         Assert.Equal(SharedShowLock.OnWriting, reply["error"]!.GetValue<string>());   // on; sharing with apps is pending
+        Assert.True(reply["apps_show_lock_pending"]!.GetValue<bool>());                // and says so for a machine
         Assert.True(reply["show_lock"]!.GetValue<bool>());
         Assert.False(reply["apps_show_lock"]!.GetValue<bool>());
         Assert.True(h.SettingsLock);                                      // the launcher's own lock is on at once

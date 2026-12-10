@@ -45,10 +45,12 @@ public static partial class Cli
             prefs = new WinLauncherPrefs(settings);
             secrets = new CredentialLauncherSecrets();
         }
-        if (cmd == "--restore-all" && (settings?.ShowLock == true || ClaudeSettingsFile.SuiteShowLock() == true))
+        // Show lock pauses restores; a damaged claude.json counts as show lock on (fail closed).
+        if (ShowLockRefusal(cmd, settings?.ShowLock == true) is { } refused)
         {
-            Console.Error.WriteLine("error: show lock is on — restores are paused. Turn it off in JB Theatre Tools first.");
-            return 1;
+            Log.Write($"cli: {cmd} refused: {refused.Message}");
+            Console.Error.WriteLine($"error: {refused.Message}");
+            return refused.Code;
         }
         var im = InstallManager.Shared;
         var targets = SuiteBackup.Targets(catalog.Apps.Select(a => a.ToBackupApp()), im.InstalledVersion, im.InstalledPath)
@@ -93,6 +95,8 @@ public static partial class Cli
         async Task<int> RestoreFromAsync()
         {
             SuiteBundle.Opened opened;
+            // A second Ctrl+C while opening waits for the opening to stop before it removes the folder.
+            interrupt.BeginOpening();
             try { opened = SuiteBundle.Open(file, scratchRoot: scratch, token: interrupt.Token); }
             catch (OperationCanceledException) { Console.Error.WriteLine(RestoreInterrupt.NothingChanged); return RestoreInterrupt.ExitCode; }
             catch (Exception ex)
@@ -101,6 +105,7 @@ public static partial class Cli
                 Console.Error.WriteLine($"error: {ex.Message}");
                 return 4;
             }
+            finally { interrupt.EndOpening(); }
             var m = opened.Manifest;
             Console.WriteLine($"Backup from {SuiteBackup.Str(m.Source["machine"]) ?? "another computer"} ({SuiteBackup.Str(m.Source["os"]) ?? "?"}), {m.Created}");
             byte[]? launcher = !noLauncher && m.LauncherFile != null && File.Exists(opened.PathOf(m.LauncherFile))

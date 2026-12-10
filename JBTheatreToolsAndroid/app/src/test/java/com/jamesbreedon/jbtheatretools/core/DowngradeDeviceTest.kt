@@ -89,7 +89,7 @@ class DowngradeDeviceTest {
     }
 
     /** The whole downgrade, with this device and inert release fakes (the build is a synthetic file). */
-    private fun downgrade(env: FakeEnv, removalRequested: () -> Unit = {}) = SafeReinstall(
+    private fun downgrade(env: FakeEnv, recheck: SafeReinstall.Recheck? = null, removalRequested: () -> Unit = {}) = SafeReinstall(
         resolver = { p -> SafeReinstall.Target(p.tag, "DMXTools-1.2.0-android-arm64.apk", 64) },
         downloader = { p, t ->
             val file = File(env.dir, "dmx-${t.tag}-${System.nanoTime()}-placeholder.apk").apply { writeBytes(ByteArray(64) { 4 }) }
@@ -99,6 +99,7 @@ class DowngradeDeviceTest {
         device = DowngradeDevice("PICKED", env, onProgress = {}, onRemovalRequested = removalRequested),
         isCancellation = { it is com.jamesbreedon.jbtheatretools.net.DownloadCancelledException },
         describe = { it.message ?: "failed" },
+        recheck = recheck,
     )
 
     @Test fun theHealthyPathAsksOnceRecordsFirstAndInstalls() = runBlocking {
@@ -205,5 +206,84 @@ class DowngradeDeviceTest {
         val device = DowngradeDevice("PICKED", env, {}, {})
         try { device.requestRemoval(plan) } catch (_: IllegalStateException) { }
         assertFalse(env.listening.isListening("dmx"))
+    }
+
+    // ── the repository's own steps around each attempt ([DowngradeRuns]) ────
+
+    private val dmx = CatalogApp(id = "dmx", name = "DMX Tools", owner = "example", repo = "DMXTools")
+
+    /** [DowngradeRuns] over [env], each attempt made as the repository makes it (with [downgrade]'s release fakes). */
+    private fun runs(
+        env: FakeEnv,
+        made: MutableList<DowngradeRuns.Attempt> = mutableListOf(),
+        recheck: SafeReinstall.Recheck = SafeReinstall.Recheck { _, _ -> SafeReinstall.Verdict.Passed },
+    ) = DowngradeRuns(
+        ledger = env.ledger,
+        running = java.util.concurrent.ConcurrentHashMap.newKeySet(),
+        reinstall = { a -> made += a; downgrade(env, a.recheck, a.onRemovalRequested) },
+        recheckFor = { recheck },
+        onSlotFreed = { env.gate.finish(it) },
+    )
+
+    @Test fun aSecondDowngradeIsRefusedWhileTheFirstRemovalStillAwaitsItsAnswer() = runBlocking {
+        val env = FakeEnv().apply { answerWith = {}; waits = waits.copy(answerMs = 30) }   // the dialog stays up
+        val made = mutableListOf<DowngradeRuns.Attempt>()
+        val r = runs(env, made)
+        val first = r.older(dmx, plan, "PICKED", {}, {})
+        assertTrue("expected Unanswered, got $first", first is SafeReinstall.Outcome.Unanswered)
+        assertEquals("the record the outcome leaves awaits the answer, with its reason",
+            (first as SafeReinstall.Outcome.Unanswered).reason, env.ledger.awaitingFor("dmx")?.reason)
+        val second = r.older(dmx, plan.copy(tag = "v1.1.0"), "PICKED", {}, {})
+        val kept = second as SafeReinstall.Outcome.Kept
+        assertEquals(SafeReinstall.Why.AWAITING, kept.why)
+        assertTrue(kept.reason, kept.reason.contains("If its remove dialog is still open, answer it there first"))
+        assertEquals("Android was asked once: the old dialog's OK can't be taken for the new attempt", 1, env.keys.size)
+        assertEquals("the second attempt was never even made", 1, made.size)
+        // The dialog is cancelled late: the wait is over, and a new downgrade may start.
+        env.answers.single().complete(RemovalAnswer.CANCELLED)
+        withTimeout(5_000) { env.settle() }
+        assertNull(env.ledger.awaitingFor("dmx"))
+    }
+
+    /**
+     * Android's late "not removed" comes in just as the unanswered outcome's record is written: the record must not be
+     * put back after the late answer dropped it (it would wait for an answer that has come, for a build that's gone).
+     */
+    @Test fun aLateNotRemovedAsTheUnansweredRecordIsWrittenLeavesNothingWaiting() = runBlocking {
+        val env = FakeEnv().apply { answerWith = {}; waits = waits.copy(answerMs = 30) }
+        env.store.onSave = { record ->
+            if (record.awaitingRemoval && record.reason != KeptLedger.AWAITING_REASON) {
+                env.answers.single().complete(RemovalAnswer.CANCELLED)
+                // Give the late answer every chance to drop the record first (it can't while this write holds it).
+                val until = System.currentTimeMillis() + 500
+                while (System.currentTimeMillis() < until && env.store.real.load().isNotEmpty()) Thread.sleep(5)
+            }
+        }
+        val outcome = runs(env).older(dmx, plan, "PICKED", {}, {})
+        assertTrue("expected Unanswered, got $outcome", outcome is SafeReinstall.Outcome.Unanswered)
+        withTimeout(5_000) { env.settle() }
+        assertNull("nothing waits for an answer that has come", env.ledger.awaitingFor("dmx"))
+        assertTrue(env.ledger.all().isEmpty())
+        assertEquals("the app is untouched", "1.3.0-dev.2", env.installed)
+    }
+
+    @Test fun aRetryChecksItsKeptBuildAgainBeforeItInstalls() = runBlocking {
+        val env = FakeEnv().apply { installed = null }   // removed; the install didn't finish
+        fun kept(name: String): KeptBuild {
+            val file = File(env.dir, name).apply { writeBytes(ByteArray(64) { 7 }) }
+            val staged = StagedBuild("dmx", "v1.2.0", "DMXTools-1.2.0-android-arm64.apk", file, Sha256Sums.sha256Hex(file), "com.example.placeholder.dmx")
+            env.ledger.keep(plan, "PICKED", staged, "the install was cancelled", awaitingRemoval = false)
+            return env.ledger.all().single { it.fileName == name }
+        }
+        val refused = SafeReinstall.Recheck { _, _ -> SafeReinstall.Verdict.Refused("the list vouches for other bytes (placeholder)") }
+        val record = kept("dmx-refused-placeholder.apk")
+        val lost = runs(env, recheck = refused).retry(dmx, record, record.staged(env.dir), {})
+        assertTrue("expected Lost, got $lost", lost is SafeReinstall.Outcome.Lost)
+        assertEquals("nothing reached Android", 0, env.commits)
+        assertFalse(File(env.dir, record.fileName).exists())
+        val good = kept("dmx-good-placeholder.apk")
+        assertEquals(SafeReinstall.Outcome.Installed("v1.2.0"), runs(env).retry(dmx, good, good.staged(env.dir), {}))
+        assertEquals(1, env.commits)
+        assertTrue("the installed build's record is gone", env.ledger.all().isEmpty())
     }
 }

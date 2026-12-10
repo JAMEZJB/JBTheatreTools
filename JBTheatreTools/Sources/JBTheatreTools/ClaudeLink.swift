@@ -29,9 +29,21 @@ enum ClaudeSettingsFile {
             if lstat(url.path, &st) != 0 && errno == ENOENT { return .missing }
             return .unreadable(error.localizedDescription)
         }
+        if let why = notPlainUTF8(data) { return .unreadable(why) }
         guard let d = SuiteBackup.jsonObject(data) else { return .unreadable("it isn't a JSON object") }
         guard isSchemaOne(d["schema"]) else { return .unreadable("its schema isn't 1") }
         return .document(d)
+    }
+
+    /// Every reader takes only plain UTF-8 without a byte order mark (docs/settings-file-lock.md): the text is decoded
+    /// strictly before it is parsed, so the launcher, Stagehand and the apps read one file the same way. Why not, or nil.
+    /// JSONSerialization alone would take a BOM and UTF-16/32; a NUL byte is never in a JSON text (UTF-16 and UTF-32
+    /// always have one), so it is refused too.
+    static func notPlainUTF8(_ data: Data) -> String? {
+        if data.starts(with: [0xEF, 0xBB, 0xBF]) { return "it starts with a byte order mark" }
+        if data.contains(0) { return "it isn't UTF-8 text" }
+        guard Data(String(decoding: data, as: UTF8.self).utf8) == data else { return "it isn't valid UTF-8" }
+        return nil
     }
 
     /// `schema` is exactly the integer 1, as every reader checks it (docs/settings-file-lock.md): not 1.0, 1.5, true or
@@ -50,17 +62,56 @@ enum ClaudeSettingsFile {
         return false
     }
 
+    /// A `showLock` value as every reader takes it (docs/settings-file-lock.md): JSON `true` is on, `false` or no
+    /// `showLock` at all is off, and anything else (1, 1.0, "true", null…) counts as on (fail closed). JSONSerialization
+    /// gives true and false a CFBoolean; `as? Bool` alone would also take the numbers 1 and 0.
+    static func showLockOn(_ value: Any?) -> Bool {
+        guard let value else { return false }
+        guard let flag = jsonBool(value) else { return true }
+        return flag
+    }
+
+    /// True or false when the value is a JSON boolean (a CFBoolean), nil for anything else.
+    static func jsonBool(_ value: Any?) -> Bool? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+        return n.boolValue
+    }
+
     /// The suite-wide show lock in claude.json, or nil when there's no file or it can't be read.
     static func suiteShowLock(at url: URL = url) -> Bool? {
         guard case .document(let d) = load(at: url) else { return nil }
-        return d["showLock"] as? Bool ?? false
+        return showLockOn(d["showLock"])
     }
 
-    /// Apps whose own Show lock is on (their in-window switch, Stagehand, or the launcher's app details).
-    static func appShowLocks(at url: URL = url) -> Set<String> {
-        guard case .document(let d) = load(at: url), let apps = d["apps"] as? [String: Any] else { return [] }
-        return Set(apps.compactMap { ($0.value as? [String: Any])?["showLock"] as? Bool == true ? $0.key : nil })
+    /// The suite-wide show lock as the apps take it (docs/settings-file-lock.md, "Reading claude.json"): on when the file
+    /// says so, and on when it is damaged (fail closed); off when there's no file. The command line and the headless
+    /// status go by this, never by `suiteShowLock` alone (whose nil is both "no file" and "damaged").
+    static func appsShowLockOn(at url: URL = url) -> Bool {
+        switch load(at: url) {
+        case .missing: return false
+        case .unreadable: return true
+        case .document(let d): return showLockOn(d["showLock"])
+        }
     }
+
+    /// Apps whose own Show lock is on (their in-window switch, Stagehand, or the launcher's app details); nil when
+    /// claude.json exists but can't be read: every app then counts as show-locked (fail closed), and a caller says so
+    /// (`damagedAppLock`). No file: none.
+    static func appShowLocks(at url: URL = url) -> Set<String>? {
+        switch load(at: url) {
+        case .missing: return []
+        case .unreadable: return nil
+        case .document(let d):
+            guard let apps = d["apps"] as? [String: Any] else { return [] }
+            return Set(apps.compactMap { entry in
+                guard let app = entry.value as? [String: Any] else { return nil }
+                return showLockOn(app["showLock"]) ? entry.key : nil
+            })
+        }
+    }
+
+    /// Why an app counts as show-locked while claude.json is damaged (its row says so).
+    static let damagedAppLock = "Claude's settings file is damaged: treated as show lock on"
 
     /// Which copy of claude.json is on disk: every writer replaces the file, so any write by anyone changes this.
     /// "none" when there's no file.
@@ -81,7 +132,7 @@ enum ClaudeSettingsFile {
                                  warn: (String) -> Void = { AppLog.shared.warn("claude", $0) }) -> Bool {
         let saved = edit(url, lockWait: lockWait, onlyIfStamp: onlyIfStamp, clock: clock,
                          what: "show lock \(on ? "on" : "off")", warn: warn) { d in
-            guard d["showLock"] as? Bool != on else { return false }
+            guard jsonBool(d["showLock"]) != on else { return false }
             d["showLock"] = on
             return true
         }
@@ -98,7 +149,7 @@ enum ClaudeSettingsFile {
         edit(url, lockWait: lockWait, clock: clock, what: "\(appId)'s show lock", warn: warn) { d in
             var apps = d["apps"] as? [String: Any] ?? [:]
             var app = apps[appId] as? [String: Any] ?? [:]
-            guard app["showLock"] as? Bool != on else { return false }
+            guard jsonBool(app["showLock"]) != on else { return false }
             app["showLock"] = on
             apps[appId] = app
             d["apps"] = apps
@@ -144,17 +195,29 @@ enum ClaudeSettingsFile {
         return done ?? false
     }
 
-    /// Atomic, readable by this user only: a new temporary file in the same folder (0600), written and fsynced, then
-    /// renamed over the file, so a power cut leaves the old copy or the whole new one, never an empty file.
+    /// Atomic, readable by this user only: a new temporary file in the same folder (0600), written and flushed to disk,
+    /// then renamed over the file, so a power cut leaves the old copy or the whole new one, never an empty file.
     static func writePrivate(_ data: Data, to url: URL) throws {
+        let tmp = try writeTemporary(data, beside: url)
+        guard rename(tmp.path, url.path) == 0 else {
+            let err = posixError("couldn't move into place", tmp)
+            unlink(tmp.path)
+            throw err
+        }
+    }
+
+    private static func posixError(_ step: String, _ url: URL, _ code: Int32 = errno) -> Error {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(code),
+                userInfo: [NSLocalizedDescriptionKey: "\(step) \(url.path): \(String(cString: strerror(code)))"])
+    }
+
+    /// A new temporary file beside `url` (0600, never through a link), written and flushed to disk (`flushToDisk`).
+    /// Removed again if anything fails.
+    static func writeTemporary(_ data: Data, beside url: URL) throws -> URL {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-        func failure(_ step: String) -> Error {
-            NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
-                    userInfo: [NSLocalizedDescriptionKey: "\(step) \(tmp.path): \(String(cString: strerror(errno)))"])
-        }
         let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
-        guard fd >= 0 else { throw failure("couldn't create") }
+        guard fd >= 0 else { throw posixError("couldn't create", tmp) }
         var written = 0
         let ok: Bool = data.withUnsafeBytes { raw in
             while written < raw.count {
@@ -162,28 +225,73 @@ enum ClaudeSettingsFile {
                 if n < 0 { if errno == EINTR { continue }; return false }
                 written += n
             }
-            return fsync(fd) == 0
+            return flushToDisk(fd)
         }
-        let err = ok ? nil : failure("couldn't write")
+        let err = ok ? nil : posixError("couldn't write", tmp)
         close(fd)
         if let err {
             unlink(tmp.path)
             throw err
         }
-        guard rename(tmp.path, url.path) == 0 else {
-            let err = failure("couldn't move into place")
-            unlink(tmp.path)
-            throw err
+        return tmp
+    }
+
+    /// Onto the disk itself: on macOS `fsync` leaves the data in the drive's cache, so F_FULLFSYNC first, and `fsync`
+    /// where the file system refuses that.
+    static func flushToDisk(_ fd: Int32) -> Bool {
+        fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0
+    }
+
+    /// What keeping a copy of the damaged file under one name came to.
+    enum Keep: Equatable {
+        case kept
+        /// The name is taken: try the next one.
+        case taken
+        case failed(String)
+    }
+
+    /// Makes `dst` a copy of `src`, never over an existing file: a hard link where the volume has them (nothing is
+    /// copied), otherwise (FAT and exFAT refuse `link` with ENOTSUP) a copy made with O_EXCL. Flushed to disk.
+    /// `link` is a test's stand-in.
+    static func keepCopy(of src: URL, as dst: URL, link: (String, String) -> Int32 = { Darwin.link($0, $1) }) -> Keep {
+        if link(src.path, dst.path) == 0 {
+            let fd = open(dst.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+            defer { if fd >= 0 { close(fd) } }
+            guard fd >= 0, flushToDisk(fd) else { return .failed("couldn't flush \(dst.lastPathComponent) to disk") }
+            return .kept
         }
+        if errno == EEXIST { return .taken }
+        // No hard links here: copy it.
+        let data: Data
+        do { data = try Data(contentsOf: src) } catch { return .failed(error.localizedDescription) }
+        let fd = open(dst.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
+        if fd < 0 { return errno == EEXIST ? .taken : .failed(String(cString: strerror(errno))) }
+        var written = 0
+        let ok: Bool = data.withUnsafeBytes { raw in
+            while written < raw.count {
+                let n = write(fd, raw.baseAddress! + written, raw.count - written)
+                if n < 0 { if errno == EINTR { continue }; return false }
+                written += n
+            }
+            return flushToDisk(fd)
+        }
+        let why = ok ? nil : String(cString: strerror(errno))
+        close(fd)
+        if let why {
+            unlink(dst.path)   // the half-made copy, never the damaged file itself
+            return .failed(why)
+        }
+        return .kept
     }
 
     /// What replacing a damaged claude.json came to.
     enum DamagedReplace: Equatable {
-        /// The damaged file was kept beside it under this name, and a fresh one written in its place.
+        /// A copy of the damaged file was kept beside it under this name, and a fresh one put in its place.
         case replaced(keptAs: String)
         /// The file can be read now (or is missing): nothing was replaced; a normal write does the rest.
         case notDamaged
-        /// The lock wasn't had, or the damaged file couldn't be moved aside or the fresh one written: nothing changed.
+        /// The lock wasn't had, or the fresh file couldn't be written, the damaged one couldn't be kept or the fresh one
+        /// couldn't be put in place: claude.json is as it was.
         case failed
     }
 
@@ -197,39 +305,59 @@ enum ClaudeSettingsFile {
     }
 
     /// A person asked to replace a damaged claude.json (docs/settings-file-lock.md, "Replacing a damaged file"). Under
-    /// claude.json.lock: if the file still can't be read, it is renamed to claude.json.damaged-<UTC time> (never deleted;
-    /// -2, -3… when that name is taken) and a fresh schema 1 file is written: Claude off (`enabled: false`), the suite
-    /// show lock `showLock`, no app entries (every app's permissions and own show lock back to their defaults). If the
-    /// fresh file can't be written the damaged one is moved back.
+    /// claude.json.lock, if the file still can't be read: (1) a fresh schema 1 file is written to a temporary file and
+    /// flushed to disk: Claude off (`enabled: false`), the suite show lock `showLock`, no app entries (every app's
+    /// permissions and own show lock back to their defaults); (2) a copy of the damaged file is kept as
+    /// claude.json.damaged-<UTC time> (-2, -3… when that name is taken; never over a file, never deleted); (3) the
+    /// temporary file is renamed over claude.json. claude.json is never missing on the way, and if any step fails it is
+    /// left as it was. `link` and `moveIntoPlace` are tests' stand-ins.
     static func replaceDamaged(showLock: Bool, at url: URL = url, now: Date = Date(), clock: SettingsFileLock.Clock = .real,
+                               link: @escaping (String, String) -> Int32 = { Darwin.link($0, $1) },
+                               moveIntoPlace: @escaping (String, String) -> Int32 = { rename($0, $1) },
                                warn: (String) -> Void = { AppLog.shared.warn("claude", $0) }) -> DamagedReplace {
         let result = SettingsFileLock.withLock(url, clock: clock, warn: warn) { () -> DamagedReplace in
             guard case .unreadable(let why) = load(at: url) else { return .notDamaged }
+            var isFolder: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isFolder), isFolder.boolValue {
+                warn("\(url.path) is a folder, so no copy of it can be kept: it is left as it is")
+                return .failed
+            }
+            // 1. The fresh file, on disk before anything else changes.
+            let fresh: [String: Any] = ["schema": 1, "enabled": false, "showLock": showLock, "apps": [String: Any]()]
+            let tmp: URL
+            do { tmp = try writeTemporary(try SuiteBackup.jsonData(fresh), beside: url) }
+            catch {
+                warn("a fresh claude.json couldn't be written beside \(url.path) (\(error.localizedDescription)): it is left as it is")
+                return .failed
+            }
+            // 2. A copy of the damaged file under its kept name.
             let base = damagedName(for: url, at: now)
             var kept: URL?
             for n in 1...100 {
                 let candidate = url.deletingLastPathComponent().appendingPathComponent(n == 1 ? base : "\(base)-\(n)")
-                if renamex_np(url.path, candidate.path, UInt32(RENAME_EXCL)) == 0 { kept = candidate; break }
-                if errno != EEXIST {
-                    warn("couldn't move the damaged \(url.path) aside (\(String(cString: strerror(errno)))): it is left as it is")
+                switch keepCopy(of: url, as: candidate, link: link) {
+                case .kept: kept = candidate
+                case .taken: continue
+                case .failed(let reason):
+                    unlink(tmp.path)
+                    warn("couldn't keep a copy of the damaged \(url.path) (\(reason)): it is left as it is")
                     return .failed
                 }
+                break
             }
             guard let kept else {
+                unlink(tmp.path)
                 warn("couldn't find a free name to keep the damaged \(url.path) under: it is left as it is")
                 return .failed
             }
-            let fresh: [String: Any] = ["schema": 1, "enabled": false, "showLock": showLock, "apps": [String: Any]()]
-            do {
-                try writePrivate(try SuiteBackup.jsonData(fresh), to: url)
-            } catch {
-                AppLog.shared.error("claude", "a fresh claude.json could not be written at \(url.path)", error)
-                if renamex_np(kept.path, url.path, UInt32(RENAME_EXCL)) != 0 {
-                    warn("couldn't move \(kept.path) back (\(String(cString: strerror(errno))))")
-                }
+            // 3. The fresh file over claude.json, in one step.
+            guard moveIntoPlace(tmp.path, url.path) == 0 else {
+                let reason = String(cString: strerror(errno))
+                unlink(tmp.path)
+                warn("couldn't put the fresh claude.json in place (\(reason)): \(url.path) is left as it is (a copy is also kept as \(kept.lastPathComponent))")
                 return .failed
             }
-            AppLog.shared.log("claude.json couldn't be read (\(why)): kept as \(kept.lastPathComponent) and replaced with a fresh file (Claude off, show lock \(showLock ? "on" : "off"), every app's settings at their defaults)")
+            AppLog.shared.log("claude.json couldn't be read (\(why)): a copy is kept as \(kept.lastPathComponent) and it is replaced with a fresh file (Claude off, show lock \(showLock ? "on" : "off"), every app's settings at their defaults)")
             return .replaced(keptAs: kept.lastPathComponent)
         }
         return result ?? .failed
@@ -337,6 +465,38 @@ final class SharedShowLock: @unchecked Sendable {
     /// The one-line warning for the window, or nil when the apps see what the launcher does.
     var warning: String? {
         pending.map { on in damaged ? (on ? Self.onDamaged : Self.offDamaged) : (on ? Self.onFailed : Self.offFailed) }
+    }
+
+    /// The lock banner's line when claude.json is damaged and no show lock write waits on it: every app takes the file as
+    /// locked, so installs and updates are refused (the command line too) until it's replaced.
+    static let damagedNotice = "Claude's settings file is damaged, so show lock is treated as on for apps."
+
+    /// What the window's lock banner says and offers.
+    struct Banner: Equatable {
+        /// The warning line, or nil when the apps see what the launcher does and the file can be read.
+        var warning: String?
+        /// "Replace Damaged File".
+        var offerReplace = false
+        /// "Retry": only when a write waits (the launcher's, or an app's own switch).
+        var offerRetry = false
+    }
+
+    /// The lock banner from the waiting suite write (`pending`; `writeDamaged` = it was seen failing on a damaged file),
+    /// a waiting app switch's line (`apps`) and whether claude.json is damaged as last read (`fileDamaged`). A waiting write
+    /// keeps its own "Launcher locked/unlocked…" words, said as damaged when the file is; with nothing waiting a damaged
+    /// file still gets its line and the Replace button, so the window always says why installs and updates are refused.
+    static func banner(pending: Bool?, writeDamaged: Bool, apps: String?, fileDamaged: Bool) -> Banner {
+        let damaged = writeDamaged || fileDamaged
+        let write = pending.map { on in damaged ? (on ? onDamaged : offDamaged) : (on ? onFailed : offFailed) }
+        let parts = [write ?? (fileDamaged ? damagedNotice : nil), apps].compactMap { $0 }
+        return Banner(warning: parts.isEmpty ? nil : parts.joined(separator: " "),
+                      offerReplace: fileDamaged || (pending != nil && writeDamaged),
+                      offerRetry: pending != nil || apps != nil)
+    }
+
+    /// The banner as things stand here, with `apps` and `fileDamaged` from the caller.
+    func banner(apps: String?, fileDamaged: Bool) -> Banner {
+        Self.banner(pending: pending, writeDamaged: damaged, apps: apps, fileDamaged: fileDamaged)
     }
 
     /// For an answer that can't wait for a write on its way (the web trigger): the warning, or that a lock-on is still
@@ -682,12 +842,53 @@ final class AppShowLockWrites: @unchecked Sendable {
         for (id, e) in entries where e.failed && file.contains(id) == e.on { entries[id] = nil }
     }
 
+    /// Which apps count as show-locked.
+    struct Locks: Equatable {
+        /// Apps whose own lock is on (or waits to be written on).
+        var apps: Set<String> = []
+        /// claude.json can't be read: every app counts as show-locked (fail closed, as every app takes it).
+        var everyApp = false
+
+        func contains(_ id: String) -> Bool { everyApp || apps.contains(id) }
+        /// Why every app counts as locked, for its row; nil when each app's own switch decides.
+        var note: String? { everyApp ? ClaudeSettingsFile.damagedAppLock : nil }
+    }
+
+    /// From claude.json as read (`ClaudeSettingsFile.appShowLocks`; nil = damaged) and the writes here: reconciled,
+    /// then `effective`. A damaged file reconciles nothing and counts every app as locked.
+    func locks(_ file: Set<String>?) -> Locks {
+        guard let file else { return Locks(apps: effective([]), everyApp: true) }
+        reconcile(file)
+        return Locks(apps: effective(file), everyApp: false)
+    }
+
     /// The banner's line while an app write waits, or nil.
     func warning(name: (String) -> String) -> String? {
         let waiting = failed
         guard let first = waiting.first else { return nil }
         if waiting.count > 1 { return "Couldn't change show lock for \(waiting.count) apps." }
         return "Couldn't turn \(first.value ? "on" : "off") show lock for \(name(first.key))."
+    }
+}
+
+/// The window's installs, updates, uninstalls, roll backs, setup imports, restores and its own update, refused as show
+/// lock refuses them while claude.json is damaged: the same set the command line refuses (`CLI.showLockRefusal`), so a
+/// damaged file stops them however they are asked for. The file is read again at each action, so a file mended or
+/// replaced elsewhere (Stagehand) lets them go ahead at once.
+enum InstallLock {
+    static let damagedReason = "Claude's settings file is damaged, so show lock is treated as on. Use Replace Damaged File."
+
+    enum Reason: Equatable { case showLock, damaged }
+
+    /// Why such an action is refused now, or nil: the launcher's own show lock, else a damaged claude.json, read afresh.
+    static func reason(launcherLock: Bool, claude: URL = ClaudeSettingsFile.url) -> Reason? {
+        if launcherLock { return .showLock }
+        return ClaudeSettingsFile.isDamaged(at: claude) ? .damaged : nil
+    }
+
+    /// The refusal's words: the caller's own show lock words, or the damaged-file reason.
+    static func message(_ reason: Reason, showLock words: String) -> String {
+        reason == .showLock ? words : damagedReason
     }
 }
 

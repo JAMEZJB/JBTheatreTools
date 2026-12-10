@@ -16,6 +16,9 @@ public interface ILauncherActionHost
     /// <summary>What claude.json says the apps have (the suite-wide show lock), read from the file; null = not known, and
     /// the reply then works it out from <see cref="ShowLock"/> and <see cref="ShowLockWarning"/>.</summary>
     bool? AppsShowLock => null;
+    /// <summary>claude.json exists but can't be read: the apps take that as show lock on (fail closed), so the reply says
+    /// <c>apps_show_lock: true</c> and <c>claude_settings_damaged: true</c> whatever else it knows.</summary>
+    bool ClaudeSettingsDamaged => false;
     /// <summary>The catalog's apps, in catalog order, each with its install slots (the Full edition first).</summary>
     IReadOnlyList<LauncherActions.App> Apps();
     /// <summary>The app ids ticked in Settings → Dashboard web trigger (only these can be opened).</summary>
@@ -69,9 +72,12 @@ public static class LauncherActions
         {
             var f = host.Status();
             var warning = host.ShowLockWarning;
+            bool damaged = host.ClaudeSettingsDamaged;
+            var note = warning ?? (damaged ? ClaudeSettingsFile.DamagedAppLock : null);
             return (200, WebTriggerContract.Reply(true, id, "Launcher status",
-                StatusLine(f, now) + (warning != null ? " · " + warning.TrimEnd('.') : ""), Secs(),
-                ("show_lock", f.ShowLock), ("apps_show_lock", host.AppsShowLock ?? (warning == null ? f.ShowLock : !f.ShowLock)), ("apps_installed", f.Installed), ("updates_waiting", f.LastCheck == null ? null : f.Updates),
+                StatusLine(f, now) + (note != null ? " · " + note.TrimEnd('.') : ""), Secs(),
+                ("show_lock", f.ShowLock), ("apps_show_lock", damaged || (host.AppsShowLock ?? (warning == null ? f.ShowLock : !f.ShowLock))),
+                ("claude_settings_damaged", damaged), ("apps_installed", f.Installed), ("updates_waiting", f.LastCheck == null ? null : f.Updates),
                 ("last_check", f.LastCheck?.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture)),
                 ("launcher_version", VersionCompare.Norm(f.Version))));
         }
@@ -82,10 +88,13 @@ public static class LauncherActions
             bool changed = !host.ShowLock;
             int stopped = host.TurnShowLockOn(source);
             // Never a plain "done" when only the launcher has it: the apps still allow what the lock should stop.
+            // apps_show_lock_pending: the write is still on its way ("Still writing"), as opposed to one that failed.
             if (host.ShowLockWarning is { } warning)
             {
                 var partial = WebTriggerContract.Reply(false, id, "Show lock on", warning.TrimEnd('.'), Secs(),
-                    ("show_lock", host.ShowLock), ("apps_show_lock", host.AppsShowLock ?? false), ("changed", changed), ("downloads_stopped", stopped));
+                    ("show_lock", host.ShowLock), ("apps_show_lock", host.ClaudeSettingsDamaged || (host.AppsShowLock ?? false)),
+                    ("claude_settings_damaged", host.ClaudeSettingsDamaged),
+                    ("apps_show_lock_pending", warning == SharedShowLock.OnWriting), ("changed", changed), ("downloads_stopped", stopped));
                 partial["error"] = warning;
                 return (502, partial);
             }

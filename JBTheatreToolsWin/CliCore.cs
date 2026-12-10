@@ -23,12 +23,56 @@ public static partial class Cli
         public const int AppOpen = 9;       // the app is open: close it, then retry (the command line never closes it)
     }
 
+    /// <summary>The refusal while claude.json is damaged (docs/settings-file-lock.md, "Reading claude.json"): every app's
+    /// show lock counts as on, so every show-locked verb is refused for every app until the file is replaced.</summary>
+    public const string DamagedSettingsRefusal =
+        "Claude's settings file is damaged, so show lock is treated as on. Open the launcher and use Replace Damaged File.";
+
+    /// <summary>Why <paramref name="cmd"/> is refused under show lock, with its exit code (the one show lock has always
+    /// had for that verb: 7, or 1 for --restore-all), or null when it may go ahead: the launcher's own lock
+    /// (<paramref name="launcherLock"/>), the suite-wide one in claude.json, or a damaged claude.json (fail closed). An
+    /// app's own show lock doesn't stop the command line, as it doesn't stop that app's row in the window: it only leaves
+    /// the app out of Update All and automatic updates, which the command line doesn't have. Other verbs are never
+    /// refused here.</summary>
+    internal static (int Code, string Message)? ShowLockRefusal(string cmd, bool launcherLock, string? claudePath = null)
+    {
+        int code;
+        string message;
+        switch (cmd)
+        {
+            case "--install" or "--install-file" or "--uninstall":
+                code = ExitCode.ShowLock;
+                message = "show lock is on — installs, updates and uninstalls are paused. Turn it off in JB Theatre Tools (More ▾ → Show lock) first.";
+                break;
+            case "--self-update":
+                code = ExitCode.ShowLock;   // CONTRACT: Stagehand reads exit 7 as show lock (see SelfUpdateAsync)
+                message = "show lock is on — turn it off in JB Theatre Tools first.";
+                break;
+            case "--restore-all":
+                code = ExitCode.Failed;
+                message = "show lock is on — restores are paused. Turn it off in JB Theatre Tools first.";
+                break;
+            default:
+                return null;
+        }
+        bool suite;
+        try
+        {
+            var (state, d, _) = ClaudeSettingsFile.Load(claudePath);
+            if (state == ClaudeSettingsFile.State.Unreadable) return (code, DamagedSettingsRefusal);
+            suite = state == ClaudeSettingsFile.State.Document && ClaudeSettingsFile.ShowLockOn(d!);
+        }
+        catch (Exception) { return (code, DamagedSettingsRefusal); }
+        return launcherLock || suite ? (code, message) : null;
+    }
+
     /// <summary>The exit code for a failure; <paramref name="downloading"/> files an I/O error under Download.</summary>
     internal static int CodeFor(Exception ex, bool downloading = false) => ex switch
     {
         SupportLock.BusyException => ExitCode.Busy,
         ReleaseDownload.FolderBusyException => ExitCode.Busy,                    // another --download into that folder
         ReleaseDownload.EarlierRunNotTidiedException => ExitCode.Failed,         // a person has to look at the folder first
+        ReleaseDownload.FolderLockUnusableException => ExitCode.Failed,          // its lock file can't be opened: not busy, a retry won't help
         NotEnoughDiskSpaceException => ExitCode.Failed,   // this PC's drive is full: not a bad file, not worth a retry
         InstallVerificationException or InvalidDataException or DownloadTooLargeException => ExitCode.Rejected,
         GitHubException { Kind: GitHubErrorKind.Unauthorized or GitHubErrorKind.NotAccessible } => ExitCode.NoAccess,

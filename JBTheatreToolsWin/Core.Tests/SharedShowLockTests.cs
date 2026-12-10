@@ -26,12 +26,13 @@ public sealed class SharedShowLockTests : IDisposable
     }, () => ClaudeSettingsFile.SuiteShowLock(File_), () => ClaudeSettingsFile.Stamp(File_),
        isDamaged: () => ClaudeSettingsFile.IsDamaged(File_), replace: on => ClaudeSettingsFile.ReplaceDamaged(on, File_));
 
-    private void Damage() { Thread.Sleep(5); File.WriteAllText(File_, "{ damaged (placeholder)"); }
+    /// <summary>A damaged copy, written as every writer writes (a replace: a new file, so a new stamp).</summary>
+    private void Damage() => SuiteBackup.AtomicWrite(File_, "{ damaged (placeholder)"u8.ToArray());
 
-    /// <summary>A whole new copy of claude.json, as Stagehand writes it (a replace).</summary>
+    /// <summary>A whole new copy of claude.json, as Stagehand writes it (a replace). A new file every time, so its stamp
+    /// is new even inside one tick of the file system's clock (the stamp names the file).</summary>
     private void Seed(bool showLock)
     {
-        Thread.Sleep(5);   // a new write time, whatever the file system's resolution
         SuiteBackup.AtomicWrite(File_, SuiteBackup.Json(new JsonObject
         {
             ["schema"] = 1, ["enabled"] = true, ["showLock"] = showLock,
@@ -79,7 +80,7 @@ public sealed class SharedShowLockTests : IDisposable
         Assert.True(ClaudeSettingsFile.SuiteShowLock(File_));
         var d = JsonNode.Parse(File.ReadAllText(File_))!;
         Assert.True((bool)d["enabled"]!);                                  // unrelated settings kept
-        Assert.Contains("dmxtools", ClaudeSettingsFile.AppShowLocks(File_));
+        Assert.Contains("dmxtools", ClaudeSettingsFile.AppShowLocks(File_)!);
         Assert.Equal(SharedShowLock.RetryOutcome.InStep, await l.RetryAsync());   // nothing waiting: nothing written
         Assert.Equal(2, writes);
     }
@@ -472,7 +473,6 @@ public sealed class SharedShowLockTests : IDisposable
         var first = l.PublishAsync(true);
         Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
         var second = l.PublishAsync(false);
-        Thread.Sleep(5);   // the held write's copy gets a new write time
         release.Set();
         Assert.Null(await first);                                         // overtaken: says nothing
         Assert.Equal(SharedShowLock.RetryOutcome.InStep, await second);
@@ -571,7 +571,7 @@ public sealed class SharedShowLockTests : IDisposable
         Assert.Equal(SharedShowLock.OnFailed, l.Warning);
         Assert.Equal(SharedShowLock.RetryOutcome.InStep, await l.RetryAsync());
         Assert.True(ClaudeSettingsFile.SuiteShowLock(File_));
-        Assert.Contains("dmxtools", ClaudeSettingsFile.AppShowLocks(File_));   // the rest of the file is kept
+        Assert.Contains("dmxtools", ClaudeSettingsFile.AppShowLocks(File_)!);   // the rest of the file is kept
     }
 
     // ── an app's own switch
@@ -596,11 +596,11 @@ public sealed class SharedShowLockTests : IDisposable
         Assert.False(await set);
         Assert.True(setReturnedFirst);   // written off the caller's thread
         Assert.Equal(new Dictionary<string, bool> { ["placeholder-new"] = true }, w.Failed);
-        Assert.Contains("placeholder-new", w.Effective(ClaudeSettingsFile.AppShowLocks(File_)));   // a failed lock-on counts as on
+        Assert.Contains("placeholder-new", w.Effective(ClaudeSettingsFile.AppShowLocks(File_)!));   // a failed lock-on counts as on
         Assert.Equal("Couldn't turn on show lock for Placeholder App.", w.Warning(id => id == "placeholder-new" ? "Placeholder App" : id));
         Assert.Equal(new[] { "dmxtools" }, ClaudeSettingsFile.AppShowLocks(File_));   // nothing written
         Assert.False(await w.SetAsync("dmxtools", false));
-        Assert.Contains("dmxtools", w.Effective(ClaudeSettingsFile.AppShowLocks(File_)));   // a failed unlock shows the file's on
+        Assert.Contains("dmxtools", w.Effective(ClaudeSettingsFile.AppShowLocks(File_)!));   // a failed unlock shows the file's on
         Assert.Equal("Couldn't change show lock for 2 apps.", w.Warning(id => id));
         held.Dispose();
         Assert.True(await w.RetryAsync());
@@ -635,8 +635,8 @@ public sealed class SharedShowLockTests : IDisposable
         Assert.True(await second);
         lock (written) Assert.DoesNotContain(("placeholder-app", true), written);   // …and never wrote
         lock (written) Assert.Equal(new[] { ("placeholder-other", true), ("placeholder-app", false) }, written.ToArray());
-        Assert.Contains("placeholder-other", ClaudeSettingsFile.AppShowLocks(File_));
-        Assert.DoesNotContain("placeholder-app", ClaudeSettingsFile.AppShowLocks(File_));
+        Assert.Contains("placeholder-other", ClaudeSettingsFile.AppShowLocks(File_)!);
+        Assert.DoesNotContain("placeholder-app", ClaudeSettingsFile.AppShowLocks(File_)!);
     }
 
     [Fact]
@@ -648,5 +648,22 @@ public sealed class SharedShowLockTests : IDisposable
         Assert.Single(w.Failed);
         w.Reconcile(new HashSet<string> { "placeholder-app" });   // turned on elsewhere: nothing left to write
         Assert.Empty(w.Failed);
+    }
+
+    private static string ThisFile([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;
+
+    /// <summary>The window's "Replace Damaged File" reads the launcher's show lock only after the person has answered
+    /// (a web trigger press can turn it on while the dialog is open), and that value is what is written. Read with
+    /// comments taken out (<see cref="CSharpSource"/>), so a read that is only commented out fails.</summary>
+    [Fact]
+    public void ReplaceDamagedReadsTheLaunchersLockAfterTheDialog()
+    {
+        var win = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
+        var body = CSharpSource.Read(Path.Combine(win, "MainForm.cs")).Member("private async void ReplaceDamagedClaudeFile()")!;
+        int ask = body.IndexOf("HouseMessage.Ask(this,");
+        int read = body.IndexOf("bool on = _settings.ShowLock;");
+        int write = body.IndexOf("await _sharedLock.ReplaceDamagedAsync(on)");
+        Assert.True(ask >= 0 && read > ask && write > read, $"{ask} {read} {write}");
+        Assert.Single(body.All("_settings.ShowLock"));   // never read before the dialog as well
     }
 }

@@ -270,7 +270,7 @@ public sealed class SettingsFileLockTests : IDisposable
         Assert.Equal(ClaudeSettingsFile.ReplaceEvery * (ClaudeSettingsFile.ReplaceTries - 1), time.Now);   // the holder's longest hold
         Assert.True(time.Now < SettingsFileLock.DefaultWait);
         Assert.True(ClaudeSettingsFile.SuiteShowLock(File_));
-        Assert.Contains("placeholder-waiter", ClaudeSettingsFile.AppShowLocks(File_));
+        Assert.Contains("placeholder-waiter", ClaudeSettingsFile.AppShowLocks(File_)!);
         Assert.Empty(warnings);
     }
 
@@ -383,6 +383,159 @@ public sealed class SettingsFileLockTests : IDisposable
     public void ASchemaMadeInCodeIsSchemaOneToo() =>
         Assert.True(ClaudeSettingsFile.IsSchemaOne(System.Text.Json.Nodes.JsonValue.Create(1)));
 
+    // ── plain UTF-8 only, and the showLock rule
+
+    /// <summary>The same settings in every encoding a reader might be handed: only plain UTF-8 without a byte order mark
+    /// is read; the rest is damaged (and so show lock on).</summary>
+    public static IEnumerable<object[]> Encodings()
+    {
+        const string json = "{\"schema\": 1, \"showLock\": false, \"apps\": {\"placeholder-app\": {\"showLock\": false}}, \"note\": \"caf\u00e9\"}";
+        byte[] Bom(byte[] bom, byte[] body) => bom.Concat(body).ToArray();
+        yield return new object[] { "utf-8", System.Text.Encoding.UTF8.GetBytes(json), true };
+        yield return new object[] { "utf-8 with a BOM", Bom(new byte[] { 0xEF, 0xBB, 0xBF }, System.Text.Encoding.UTF8.GetBytes(json)), false };
+        yield return new object[] { "utf-16le with a BOM", Bom(new byte[] { 0xFF, 0xFE }, System.Text.Encoding.Unicode.GetBytes(json)), false };
+        yield return new object[] { "utf-16be with a BOM", Bom(new byte[] { 0xFE, 0xFF }, System.Text.Encoding.BigEndianUnicode.GetBytes(json)), false };
+        yield return new object[] { "utf-16le", System.Text.Encoding.Unicode.GetBytes(json), false };
+        yield return new object[] { "utf-32le", System.Text.Encoding.UTF32.GetBytes(json), false };
+        // Plain ASCII in UTF-16 or UTF-32 is valid UTF-8 byte by byte (its zero bytes are NUL characters): still refused.
+        const string ascii = "{\"schema\": 1, \"showLock\": false, \"apps\": {\"placeholder-app\": {\"showLock\": false}}}";
+        yield return new object[] { "ascii in utf-16le", System.Text.Encoding.Unicode.GetBytes(ascii), false };
+        yield return new object[] { "ascii in utf-16be", System.Text.Encoding.BigEndianUnicode.GetBytes(ascii), false };
+        yield return new object[] { "ascii in utf-32le", System.Text.Encoding.UTF32.GetBytes(ascii), false };
+        yield return new object[] { "latin-1", System.Text.Encoding.Latin1.GetBytes(json), false };
+        yield return new object[] { "an encoded surrogate", System.Text.Encoding.UTF8.GetBytes(json).Concat(new byte[] { 0x20, 0xED, 0xA0, 0x80 }).ToArray(), false };
+        yield return new object[] { "an overlong slash", System.Text.Encoding.UTF8.GetBytes(json).Concat(new byte[] { 0x20, 0xC0, 0xAF }).ToArray(), false };
+    }
+
+    [Theory]
+    [MemberData(nameof(Encodings))]
+    public void OnlyPlainUtf8WithoutAByteOrderMarkIsRead(string what, byte[] bytes, bool readable)
+    {
+        File.WriteAllBytes(File_, bytes);
+        Assert.True(readable == (ClaudeSettingsFile.Load(File_).State == ClaudeSettingsFile.State.Document), what);
+        Assert.Equal(!readable, ClaudeSettingsFile.IsDamaged(File_));
+        Assert.Equal(readable ? false : null, ClaudeSettingsFile.SuiteShowLock(File_));
+        Assert.Equal(readable, ClaudeSettingsFile.AppShowLocks(File_) != null);   // damaged: every app counts as locked
+        Assert.Equal(readable, ClaudeSettingsFile.SetSuiteShowLock(true, File_, warn: Warn));   // a damaged one: never written over
+        if (!readable) Assert.Equal(bytes, File.ReadAllBytes(File_));
+    }
+
+    /// <summary>The doc's Python reference, run as a second process, takes the same encodings as the launcher.</summary>
+    [PythonFact]
+    public void ThePythonReferenceReadsEncodingsExactlyAsTheLauncherDoes()
+    {
+        var cases = Encodings().ToList();
+        var paths = cases.Select((c, i) =>
+        {
+            var p = Path.Combine(dir, $"encoding-{i}.json");
+            File.WriteAllBytes(p, (byte[])c[1]);
+            return p;
+        }).ToArray();
+        using var child = PythonChild.Start(dir, new[] { "schema" }.Concat(paths).ToArray());
+        Assert.True(child.WaitForExit(TimeSpan.FromSeconds(30)));
+        var said = child.Output().Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Assert.True(child.ExitCode == 0, string.Join("\n", said));
+        var launcher = paths.Select(p => ClaudeSettingsFile.Load(p).State == ClaudeSettingsFile.State.Document ? "ok" : "unreadable").ToArray();
+        Assert.Equal(launcher, said);
+        Assert.Equal(cases.Select(c => (bool)c[2] ? "ok" : "unreadable"), launcher);
+    }
+
+    /// <summary>showLock: JSON true is on, false or none is off, anything else counts as on (fail closed); the same
+    /// for the suite's and an app's own.</summary>
+    public static readonly TheoryData<string?, bool> ShowLockValues = new()
+    {
+        { "true", true }, { "false", false }, { null, false }, { "1", true }, { "0", true }, { "1.0", true },
+        { "\"true\"", true }, { "\"false\"", true }, { "null", true }, { "{}", true },
+    };
+
+    private static string ShowLockFile(string? value) => value == null
+        ? "{\"schema\": 1, \"apps\": {\"placeholder-app\": {}}}"
+        : $"{{\"schema\": 1, \"showLock\": {value}, \"apps\": {{\"placeholder-app\": {{\"showLock\": {value}}}}}}}";
+
+    [Theory]
+    [MemberData(nameof(ShowLockValues))]
+    public void ShowLockIsOnUnlessItIsFalseOrMissing(string? value, bool on)
+    {
+        Seed(ShowLockFile(value));
+        Assert.Equal(on, ClaudeSettingsFile.SuiteShowLock(File_));
+        Assert.Equal(on, ClaudeSettingsFile.AppShowLocks(File_)!.Contains("placeholder-app"));
+        // A writer writes JSON true or false over whatever was there, and only "already says it" when it does.
+        Assert.True(ClaudeSettingsFile.SetSuiteShowLock(false, File_, warn: Warn));
+        Assert.True(ClaudeSettingsFile.SetAppShowLock("placeholder-app", false, File_, warn: Warn));
+        var d = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(File_))!;
+        Assert.Equal(System.Text.Json.JsonValueKind.False, d["showLock"]!.GetValueKind());
+        Assert.Equal(System.Text.Json.JsonValueKind.False, d["apps"]!["placeholder-app"]!["showLock"]!.GetValueKind());
+        Assert.Empty(warnings);
+    }
+
+    /// <summary>The doc's Python reference reads every showLock value as the launcher does.</summary>
+    [PythonFact]
+    public void ThePythonReferenceReadsShowLockExactlyAsTheLauncherDoes()
+    {
+        var values = ShowLockValues.Select(r => ((string?)r[0], (bool)r[1])).ToList();
+        var paths = values.Select((v, i) =>
+        {
+            var p = Path.Combine(dir, $"showlock-{i}.json");
+            File.WriteAllText(p, ShowLockFile(v.Item1));
+            return p;
+        }).ToArray();
+        using var child = PythonChild.Start(dir, new[] { "showlock" }.Concat(paths).ToArray());
+        Assert.True(child.WaitForExit(TimeSpan.FromSeconds(30)));
+        var said = child.Output().Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Assert.True(child.ExitCode == 0, string.Join("\n", said));
+        var launcher = paths.Select(p =>
+        {
+            string W(bool b) => b ? "on" : "off";
+            return W(ClaudeSettingsFile.SuiteShowLock(p) == true) + " " + W(ClaudeSettingsFile.AppShowLocks(p)!.Contains("placeholder-app"));
+        }).ToArray();
+        Assert.Equal(launcher, said);
+        Assert.Equal(values.Select(v => v.Item2 ? "on on" : "off off"), launcher);
+    }
+
+    /// <summary>A damaged file counts every app as show-locked: the launcher leaves them all out of Update All and
+    /// automatic updates, says why on each row, and keeps an app switch that is waiting (nothing reconciled).</summary>
+    [Fact]
+    public async Task ADamagedFileCountsEveryAppAsShowLocked()
+    {
+        Seed("""{"schema": 1, "apps": {"placeholder-kept": {"showLock": true}}}""");
+        var w = new AppShowLockWrites((_, _) => false);
+        Assert.False(await w.SetAsync("placeholder-waiting", true));
+        Assert.False(await w.SetAsync("placeholder-kept", false));      // an unlock waiting to be written (the file says on)
+        var locks = w.LocksFrom(ClaudeSettingsFile.AppShowLocks(File_));
+        Assert.False(locks.EveryApp);
+        Assert.True(locks.Contains("placeholder-kept"));
+        Assert.False(locks.Contains("placeholder-other"));
+        Assert.Null(locks.Note);
+        Seed("{ damaged (placeholder)");
+        Assert.Null(ClaudeSettingsFile.AppShowLocks(File_));
+        locks = w.LocksFrom(ClaudeSettingsFile.AppShowLocks(File_));
+        Assert.True(locks.EveryApp);
+        Assert.True(locks.Contains("placeholder-other"));   // any app at all
+        Assert.Equal("Claude's settings file is damaged: treated as show lock on", locks.Note);
+        Assert.Equal(new Dictionary<string, bool> { ["placeholder-waiting"] = true, ["placeholder-kept"] = false }, w.Failed);   // nothing taken from a damaged file
+        Assert.False(locks.SameAs(AppShowLockWrites.Locks.None));
+        File.Delete(File_);
+        Assert.Equal(new HashSet<string>(), ClaudeSettingsFile.AppShowLocks(File_));   // missing: none
+    }
+
+    /// <summary>Two copies of the same length with the same write times are still told apart: every replace makes a new
+    /// file, and the stamp names it (a rewrite inside one clock tick is seen).</summary>
+    [Fact]
+    public void TheStampTellsTwoCopiesWithTheSameLengthAndTimesApart()
+    {
+        var when = new DateTime(2026, 12, 9, 15, 52, 21, DateTimeKind.Utc);
+        SuiteBackup.AtomicWrite(File_, "{\"schema\": 1, \"showLock\": true}"u8.ToArray());
+        File.SetLastWriteTimeUtc(File_, when);
+        File.SetCreationTimeUtc(File_, when);
+        var first = ClaudeSettingsFile.Stamp(File_);
+        Assert.Equal(first, ClaudeSettingsFile.Stamp(File_));
+        SuiteBackup.AtomicWrite(File_, "{\"schema\": 1, \"showLock\": 1234}"u8.ToArray());   // the same length
+        File.SetLastWriteTimeUtc(File_, when);
+        File.SetCreationTimeUtc(File_, when);
+        Assert.NotEqual(first, ClaudeSettingsFile.Stamp(File_));
+        Assert.DoesNotContain("?", ClaudeSettingsFile.Stamp(File_));
+    }
+
     /// <summary>The doc's Python reference, run as a second process, reads the same files the same way.</summary>
     [PythonFact]
     public void ThePythonReferenceReadsSchemaExactlyAsTheLauncherDoes()
@@ -410,7 +563,6 @@ public sealed class SettingsFileLockTests : IDisposable
     {
         Seed("""{"schema": 1, "enabled": true, "showLock": true, "apps": {}}""");
         var stamp = ClaudeSettingsFile.Stamp(File_);
-        Thread.Sleep(20);
         var newer = Seed("""{"schema": 1, "enabled": true, "showLock": false, "apps": {"placeholder-other": {}}}""");
         Assert.NotEqual(stamp, ClaudeSettingsFile.Stamp(File_));
         Assert.True(ClaudeSettingsFile.SetSuiteShowLock(false, File_, onlyIfStamp: stamp, warn: Warn));   // already off: in step
@@ -461,15 +613,132 @@ public sealed class SettingsFileLockTests : IDisposable
         Assert.Equal(new[] { "claude.json.lock" }, Leftovers());
     }
 
+    /// <summary>A folder where claude.json should be can't be copied, so it is never replaced (moving it aside would
+    /// leave claude.json missing): left as it is, and nothing else is left behind.</summary>
     [Fact]
-    public void AFolderWhereClaudeJsonShouldBeIsMovedAsideWhenReplaced()
+    public void AFolderWhereClaudeJsonShouldBeIsLeftAsItIs()
     {
         Directory.CreateDirectory(File_);
         File.WriteAllText(Path.Combine(File_, "placeholder"), "x");
-        var (result, kept) = ClaudeSettingsFile.ReplaceDamaged(true, File_, FixedNow, Warn);
+        Assert.Equal((ClaudeSettingsFile.DamagedReplace.Failed, (string?)null), ClaudeSettingsFile.ReplaceDamaged(true, File_, FixedNow, Warn));
+        Assert.True(File.Exists(Path.Combine(File_, "placeholder")));
+        Assert.Equal(new[] { "claude.json.lock" }, Leftovers());
+        Assert.Contains("is a folder", Assert.Single(warnings));
+    }
+
+    /// <summary>The new order: the fresh file is on disk before anything changes, a copy of the damaged file is kept
+    /// next, and only then does the fresh file replace claude.json, which is never missing on the way.</summary>
+    [Fact]
+    public void ReplacingWritesTheFreshFileThenKeepsACopyThenReplacesSoClaudeJsonIsNeverMissing()
+    {
+        var damaged = Seed("{ damaged (placeholder)");
+        var seen = new List<string>();
+        var (result, kept) = ClaudeSettingsFile.ReplaceDamaged(true, File_, FixedNow, Warn,
+            link: (src, dst) =>
+            {
+                Assert.Equal(damaged, File.ReadAllBytes(File_));                     // still the damaged file
+                var tmp = Assert.Single(Leftovers(), n => n.EndsWith(".tmp", StringComparison.Ordinal));
+                Assert.True(ClaudeSettingsFile.ShowLockOn(System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir, tmp)))!.AsObject()));
+                seen.Add("keep " + Path.GetFileName(dst));
+                return ClaudeSettingsFile.HardLink(src, dst);
+            },
+            moveIntoPlace: (tmp, to) =>
+            {
+                Assert.Equal(damaged, File.ReadAllBytes(File_));                     // still there, still damaged
+                Assert.Equal(damaged, File.ReadAllBytes(Path.Combine(dir, "claude.json.damaged-20261209T155221Z")));
+                seen.Add("replace");
+                File.Move(tmp, to, overwrite: true);
+            });
         Assert.Equal(ClaudeSettingsFile.DamagedReplace.Replaced, result);
-        Assert.True(File.Exists(Path.Combine(dir, kept!, "placeholder")));   // kept, with what was in it
+        Assert.Equal(new[] { "keep claude.json.damaged-20261209T155221Z", "replace" }, seen);
+        Assert.Equal(damaged, File.ReadAllBytes(Path.Combine(dir, kept!)));
         Assert.True(ClaudeSettingsFile.SuiteShowLock(File_));
+        Assert.Equal(new[] { "claude.json.damaged-20261209T155221Z", "claude.json.lock" }, Leftovers());   // no temporary file
+        Assert.Empty(warnings);
+    }
+
+    /// <summary>Where the volume has hard links the kept copy is one (the very file that was claude.json); where it
+    /// has none (FAT, exFAT) the bytes are copied into a new file.</summary>
+    [Fact]
+    public void TheKeptCopyIsAHardLinkWhereTheVolumeHasThemAndACopyWhereItDoesnt()
+    {
+        Seed("{ damaged (placeholder)");
+        var before = FileIdentity.Of(File_);
+        Assert.NotEqual("?", before);
+        var (_, kept) = ClaudeSettingsFile.ReplaceDamaged(true, File_, FixedNow, Warn);
+        Assert.Equal(before, FileIdentity.Of(Path.Combine(dir, kept!)));   // linked: the same file, nothing copied
+        Assert.NotEqual(before, FileIdentity.Of(File_));                   // claude.json is the fresh file
+
+        var damaged = Seed("{ damaged again (placeholder)");
+        var old = FileIdentity.Of(File_);
+        var (result, copied) = ClaudeSettingsFile.ReplaceDamaged(false, File_, FixedNow, Warn,
+            link: (_, _) => ClaudeSettingsFile.Link.Unsupported);
+        Assert.Equal(ClaudeSettingsFile.DamagedReplace.Replaced, result);
+        Assert.Equal("claude.json.damaged-20261209T155221Z-2", copied);
+        Assert.Equal(damaged, File.ReadAllBytes(Path.Combine(dir, copied!)));
+        Assert.NotEqual(old, FileIdentity.Of(Path.Combine(dir, copied!)));   // a copy, not a link
+        Assert.False(ClaudeSettingsFile.SuiteShowLock(File_));
+        Assert.Empty(warnings);
+    }
+
+    /// <summary>A hard link refused because the name is taken moves on to the next name; never over a file.</summary>
+    [Fact]
+    public void ATakenNameIsNeverWrittenOverAndNoFreeNameChangesNothing()
+    {
+        var damaged = Seed("{ damaged (placeholder)");
+        var (result, _) = ClaudeSettingsFile.ReplaceDamaged(true, File_, FixedNow, Warn, link: (_, _) => ClaudeSettingsFile.Link.Taken);
+        Assert.Equal(ClaudeSettingsFile.DamagedReplace.Failed, result);
+        Assert.Equal(damaged, File.ReadAllBytes(File_));
+        Assert.Equal(new[] { "claude.json.lock" }, Leftovers());   // the fresh temporary file is gone again
+        Assert.Contains("couldn't find a free name", Assert.Single(warnings));
+    }
+
+    /// <summary>The put-back of the old order is gone: nothing is moved until the fresh file and the kept copy are on
+    /// disk. A fresh file that can't be written, or a copy that can't be kept, changes nothing; a replace that fails
+    /// leaves claude.json as the damaged file (and the copy, which is the same bytes).</summary>
+    [Fact]
+    public void AFailureAtAnyStepLeavesClaudeJsonAsItWas()
+    {
+        var damaged = Seed("{ damaged (placeholder)");
+        // 3. The replace keeps being refused: tried as any replace is, then given up.
+        int tries = 0;
+        var (result, _) = ClaudeSettingsFile.ReplaceDamaged(true, File_, FixedNow, Warn,
+            moveIntoPlace: (_, _) => { tries++; throw new IOException("placeholder: in use"); });
+        Assert.Equal(ClaudeSettingsFile.DamagedReplace.Failed, result);
+        Assert.Equal(ClaudeSettingsFile.ReplaceTries, tries);
+        Assert.Equal(damaged, File.ReadAllBytes(File_));
+        Assert.Equal(new[] { "claude.json.damaged-20261209T155221Z", "claude.json.lock" }, Leftovers());   // no temporary file
+        Assert.Contains("couldn't put the fresh claude.json in place", Assert.Single(warnings));
+        Assert.True(ClaudeSettingsFile.IsDamaged(File_));
+        if (OperatingSystem.IsWindows()) return;   // the rest needs a folder and a file this account can't use
+
+        // 2. No hard link here, and the damaged file can't be read to copy it.
+        warnings.Clear();
+        File.SetUnixFileMode(File_, UnixFileMode.None);
+        try
+        {
+            Assert.Equal(ClaudeSettingsFile.DamagedReplace.Failed, ClaudeSettingsFile.ReplaceDamaged(true, File_, FixedNow, Warn,
+                link: (_, _) => ClaudeSettingsFile.Link.Unsupported).Result);
+        }
+        finally { File.SetUnixFileMode(File_, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
+        Assert.Equal(damaged, File.ReadAllBytes(File_));
+        Assert.Equal(new[] { "claude.json.damaged-20261209T155221Z", "claude.json.lock" }, Leftovers());   // nothing new
+        Assert.Contains("couldn't keep a copy", Assert.Single(warnings));
+
+        // 1. The fresh file can't be written (the folder refuses new files): nothing is linked, copied or moved.
+        warnings.Clear();
+        bool linked = false;
+        File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            Assert.Equal(ClaudeSettingsFile.DamagedReplace.Failed, ClaudeSettingsFile.ReplaceDamaged(true, File_, FixedNow, Warn,
+                link: (_, _) => { linked = true; return ClaudeSettingsFile.Link.Unsupported; }).Result);
+        }
+        finally { File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+        Assert.False(linked);
+        Assert.Equal(damaged, File.ReadAllBytes(File_));
+        Assert.Equal(new[] { "claude.json.damaged-20261209T155221Z", "claude.json.lock" }, Leftovers());
+        Assert.Contains("a fresh claude.json couldn't be written", Assert.Single(warnings));
     }
 
     /// <summary>The doc's replace step, run by the Python reference as a second process, does what the launcher does.</summary>
@@ -494,6 +763,28 @@ public sealed class SettingsFileLockTests : IDisposable
         Assert.Equal("claude.json.damaged-20261209T155221Z-2", ClaudeSettingsFile.ReplaceDamaged(true, File_, FixedNow, Warn).KeptAs);
     }
 
+    /// <summary>The doc's Python on a volume with no hard links (link() refused, as FAT and exFAT refuse it): it copies
+    /// the damaged file instead, and claude.json is still there, with the copy kept, when the fresh file replaces
+    /// it.</summary>
+    [PythonFact]
+    public void ThePythonReferenceCopiesWhereThereAreNoHardLinksAndNeverLeavesClaudeJsonMissing()
+    {
+        var damaged = Seed("{ damaged (placeholder)");
+        var before = FileIdentity.Of(File_);
+        using var child = PythonChild.Start(dir, "replace-nolink", Path.GetFullPath(File_), "20261209T155221Z");
+        Assert.True(child.WaitForExit(TimeSpan.FromSeconds(30)));
+        var said = child.Output();
+        Assert.True(child.ExitCode == 0, said);
+        Assert.Contains("before replace: claude.json there kept", said);
+        Assert.Contains("kept claude.json.damaged-20261209T155221Z", said);
+        var kept = Path.Combine(dir, "claude.json.damaged-20261209T155221Z");
+        Assert.Equal(damaged, File.ReadAllBytes(kept));
+        Assert.NotEqual(before, FileIdentity.Of(kept));   // a copy, not a link
+        Assert.True(ClaudeSettingsFile.SuiteShowLock(File_));
+        Assert.Equal(new[] { "claude.json.damaged-20261209T155221Z", "claude.json.lock" },
+                     Leftovers().Where(n => n != "placeholder-writer.py"));
+    }
+
     // ── the write itself
 
     [Fact]
@@ -515,7 +806,6 @@ public sealed class SettingsFileLockTests : IDisposable
         Seed();
         var stamp = ClaudeSettingsFile.Stamp(File_);
         Assert.Equal(stamp, ClaudeSettingsFile.Stamp(File_));
-        Thread.Sleep(20);
         Assert.True(ClaudeSettingsFile.SetAppShowLock("placeholder-other", true, File_, warn: Warn));
         Assert.NotEqual(stamp, ClaudeSettingsFile.Stamp(File_));
         Assert.False(ClaudeSettingsFile.SetSuiteShowLock(true, File_, onlyIfStamp: stamp, warn: Warn));
@@ -536,8 +826,18 @@ public sealed class SettingsFileLockTests : IDisposable
         Assert.Contains("return type(value) is int and value == 1", reference);           // schema 1 exactly
         Assert.Contains("os.O_RDWR | os.O_CREAT | _NOFOLLOW | _BINARY", reference);       // the lock file: no links, binary
         Assert.Contains("os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY", reference);     // the temporary file: binary
-        Assert.Contains("os.fsync(f.fileno())", reference);                               // flushed before the replace
+        Assert.Contains("_flush_to_disk(f.fileno())", reference);                         // flushed before the replace
+        Assert.Contains("fcntl.fcntl(fd, fcntl.F_FULLFSYNC)", reference);                 // macOS: onto the disk itself
+        Assert.Contains("text = raw.decode(\"utf-8\")", reference);                       // strict UTF-8, then parsed
+        Assert.Contains("raw.startswith(b\"\\xef\\xbb\\xbf\")", reference);                   // a BOM is damaged
         Assert.Contains("def replace_damaged(", reference);
+        // The replace order: the fresh file, then a kept copy, then the replace (claude.json is never missing).
+        var replace = reference[reference.IndexOf("def replace_damaged(", StringComparison.Ordinal)..];
+        int fresh = replace.IndexOf("tmp = _write_temp(", StringComparison.Ordinal);
+        int keep = replace.IndexOf("_keep_copy(path, kept)", StringComparison.Ordinal);
+        int move = replace.IndexOf("_replace_with(tmp, path)", StringComparison.Ordinal);
+        Assert.True(fresh > 0 && keep > fresh && move > keep, $"{fresh} {keep} {move}");
+        Assert.DoesNotContain("os.rename(", replace);   // nothing is moved aside
     }
 
     // ── Windows only: the LockFile branch, and the Python msvcrt branch against it
@@ -727,6 +1027,27 @@ public sealed class PythonChild : IDisposable
                     print("ok" if load(p) is not None else "missing", flush=True)
                 except Unreadable:
                     print("unreadable", flush=True)
+        elif mode == "showlock":
+            for p in sys.argv[2:]:
+                try:
+                    d = load(p)
+                    print("on" if show_lock_on(d) else "off", "on" if show_lock_on(d["apps"]["placeholder-app"]) else "off", flush=True)
+                except Unreadable:
+                    print("unreadable", flush=True)
+        elif mode == "replace-nolink":
+            import errno
+            def no_link(src, dst):
+                raise OSError(errno.ENOTSUP, "no hard links here (placeholder)")
+            os.link = no_link
+            real_replace = os.replace
+            def watched(src, dst):
+                kept = [n for n in os.listdir(os.path.dirname(dst)) if n.startswith(os.path.basename(dst) + ".damaged-")]
+                print("before replace:", "claude.json there" if os.path.exists(dst) else "claude.json missing",
+                      "kept" if kept else "nothing kept", flush=True)
+                real_replace(src, dst)
+            os.replace = watched
+            now = datetime.datetime.strptime(sys.argv[3], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+            print("kept", replace_damaged(path, True, now=now), flush=True)
         elif mode == "replace":
             on = sys.argv[3] == "on"
             now = datetime.datetime.strptime(sys.argv[4], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)

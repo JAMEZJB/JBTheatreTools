@@ -1,5 +1,5 @@
 {
- "about": "Shared archive-name cases for opening a .jbtt-backup. The Mac (SuiteBundleArchiveTests) and Windows (SuiteBackupTests) test suites each write every archive by hand - stored, no extras, manifest.json first with no flags, then one entry per 'entries' item (name bytes 'name_hex', UTF-8 flag 'utf8') holding 'member' - check its SHA-256, open it, and expect the same outcome: 'refuse' (refused as not a backup, nothing unpacked) or 'open' (the list's files as 'apps', those with an unpacked copy as 'unpacked'). Layout: local header = signature, version 20, flags, method 0, time 0, date 0x0021, CRC-32, size, size, name length, 0, name, data; directory entry = signature, made by 20, then the same fields, comment 0, disk 0, internal 0, external 0, local offset, name; end record with no comment.",
+ "about": "Shared archive-name cases for opening a .jbtt-backup. The Mac (SuiteBundleArchiveTests) and Windows (SuiteBackupTests) test suites each write every archive by hand - stored, no extras, manifest.json first with no flags, then one entry per 'entries' item (name bytes 'name_hex', UTF-8 flag 'utf8') holding 'member' - check its SHA-256, open it, and expect the same outcome: 'refuse' (refused as not a backup, nothing unpacked), 'newer' (refused as made by a newer launcher, nothing unpacked) or 'open' (the list's files as 'apps', those with an unpacked copy as 'unpacked'). Layout: local header = signature, version 20, flags, method 0, time 0, date 0x0021, CRC-32, size, size, name length, 0, name, data; directory entry = signature, made by 20, then the same fields, comment 0, disk 0, internal 0, external 0, local offset, name; end record with no comment.",
  "member": "{\"placeholder\": \"settings\"}",
  "cases": [
   {
@@ -1112,6 +1112,138 @@
    ],
    "expect": "refuse",
    "sha256": "ceabd1878e22fc293455247068c77cd64c36ea6aafe091daceee2bfb3a52cd9a"
+  },
+  {
+   "case": "schema 1.5 (not a whole number)",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1.5,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "7fd2030ff0ce710a94a1ead284b83fac6098e6807ad8439ef9417fcc967019b2"
+  },
+  {
+   "case": "schema 1.0 (written with a fraction)",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1.0,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "ac541b5207cb9947720c025246c4c561bd051440684d2f703c2549afe0712e64"
+  },
+  {
+   "case": "schema 1e0 (written with an exponent)",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":1e0,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "570d273eecca1fa519105a89562a9a0110243905ae113f4f486128ff0cd5c55f"
+  },
+  {
+   "case": "schema true",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":true,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "1db08a2eb438ed1eadf5886bb6055cd11bf6f47702a752e831a6e2e02ba2ec7a"
+  },
+  {
+   "case": "schema as text",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":\"1\",\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "1caf2a4481e03ba87fbdc0eb4d0e39092ca609109cbd0fc55bffa3d12b4a30c4"
+  },
+  {
+   "case": "schema null",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":null,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "6ac9306e0ca11486759e809e6ec9bef6c471941f57884fa3c777b39d566eef40"
+  },
+  {
+   "case": "no schema",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "63defbae4503ff46a2c153840c49cc9deafcf6050e0c943d9dc171ed18291513"
+  },
+  {
+   "case": "schema 0",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":0,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "4fb3d73b1575a7261ff602953839d03e9da01c01b28147563a1213c5262ce239"
+  },
+  {
+   "case": "schema -1",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":-1,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "550ce6db047ecc1db9663fd55cbd7e97fbc948a4e84ed8ebc2368562865b4566"
+  },
+  {
+   "case": "schema 4294967297 (past 32 bits)",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":4294967297,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "refuse",
+   "sha256": "2e23ecfcc98ce28270148f6c0297f8009b85d1fbca45c799a96916ac7f5b6a1a"
+  },
+  {
+   "case": "schema 2 (a newer launcher's)",
+   "manifest": "{\"format\":\"jbtt-suite-backup\",\"schema\":2,\"created\":\"2026-12-09T10:00:00Z\",\"source\":{\"machine\":\"placeholder-machine\"},\"apps\":[{\"id\":\"app0\",\"file\":\"a.jbtt-settings\"}]}",
+   "entries": [
+    {
+     "name_hex": "612e6a6274742d73657474696e6773",
+     "utf8": false
+    }
+   ],
+   "expect": "newer",
+   "sha256": "f2f76fa02bc2e3e8a5552a7ed58d0a6b81132d7542c3060491f5686a55e621d7"
   }
  ]
 }

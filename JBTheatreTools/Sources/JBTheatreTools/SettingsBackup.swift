@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// "Back up all apps" / "Restore all apps": the launcher's half of the suite's settings backup.
 ///
@@ -73,6 +74,14 @@ enum SuiteBackup {
         }
     }
 
+    /// A JSON number written as a whole number (no fraction or exponent) that fits an Int32, as Windows reads one
+    /// (`SuiteBackup.Int`); nil for anything else, true and false included.
+    static func jsonWholeNumber(_ value: Any?) -> Int? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), !CFNumberIsFloatType(n),
+              !(n is NSDecimalNumber), n.int64Value >= Int64(Int32.min), n.int64Value <= Int64(Int32.max) else { return nil }
+        return n.intValue
+    }
+
     static func jsonObject(_ data: Data) -> [String: Any]? {
         (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
@@ -125,9 +134,43 @@ protocol LauncherSecrets {
     func present() -> [(name: String, label: String)]
     func read() -> [String: String]
     func write(_ values: [String: String]) throws
+    /// The values, and a line for each saved password that couldn't be read (so a backup says so, never silently leaves
+    /// it out).
+    func readAll() -> (values: [String: String], unread: [String])
+}
+
+extension LauncherSecrets {
+    func readAll() -> (values: [String: String], unread: [String]) { (read(), []) }
 }
 
 struct KeychainLauncherSecrets: LauncherSecrets {
+    static let passphraseUnread = "The launcher's saved passphrase couldn't be read, so it isn't in this backup."
+
+    /// The download passphrase as the window's `PassphraseAccess` already read it, so a backup never raises a second
+    /// Keychain prompt (nor one after a refusal this session); nil: read here, once (the command line).
+    var download: PassphraseRead?
+
+    /// For a window backup with passwords: the download passphrase is read now, through the window's `access`.
+    static func window(_ access: PassphraseAccess, saved: () -> Bool = { ServerAuthStore.exists() }) -> KeychainLauncherSecrets {
+        KeychainLauncherSecrets(download: downloadRead(access, saved: saved()))
+    }
+
+    /// The saved download passphrase through `access`: its copy, or one read, but none after a refusal this session.
+    static func downloadRead(_ access: PassphraseAccess, saved: Bool) -> PassphraseRead {
+        guard saved else { return .none }
+        if let pass = access.passphrase() { return .passphrase(pass) }
+        return access.denied ? .denied(errSecAuthFailed) : .none
+    }
+
+    /// The download passphrase's part of a read: its value, or the line that says it couldn't be read.
+    static func downloadPart(_ r: PassphraseRead) -> (value: String?, unread: [String]) {
+        switch r {
+        case .passphrase(let v): return (v, [])
+        case .denied: return (nil, [passphraseUnread])
+        case .none: return (nil, [])
+        }
+    }
+
     func present() -> [(name: String, label: String)] {
         var out: [(String, String)] = []
         if ServerAuthStore.exists() { out.append(("downloadPassphrase", "Download passphrase")) }
@@ -135,12 +178,25 @@ struct KeychainLauncherSecrets: LauncherSecrets {
         if WebTriggerStore.exists() { out.append(("webTriggerToken", "Web trigger token")) }
         return out
     }
-    func read() -> [String: String] {
-        var out: [String: String] = [:]
-        if ServerAuthStore.exists(), let v = ServerAuthStore.load() { out["downloadPassphrase"] = v }
-        if TokenStore.exists(), let v = TokenStore.load() { out["githubToken"] = v }
-        if WebTriggerStore.exists(), let v = WebTriggerStore.load() { out["webTriggerToken"] = v }
-        return out
+    func read() -> [String: String] { readAll().values }
+
+    func readAll() -> (values: [String: String], unread: [String]) {
+        Self.readAll(download: download, keychain: { ServerAuthStore.exists() ? ServerAuthStore.read() : .none }, others: {
+            var out: [String: String] = [:]
+            if TokenStore.exists(), let v = TokenStore.load() { out["githubToken"] = v }
+            if WebTriggerStore.exists(), let v = WebTriggerStore.load() { out["webTriggerToken"] = v }
+            return out
+        })
+    }
+
+    /// The download passphrase as already read (`download`), else as `keychain` reads it now, with the other saved
+    /// passwords (`others`).
+    static func readAll(download: PassphraseRead?, keychain: () -> PassphraseRead,
+                        others: () -> [String: String]) -> (values: [String: String], unread: [String]) {
+        var out = others()
+        let part = downloadPart(download ?? keychain())
+        if let v = part.value { out["downloadPassphrase"] = v }
+        return (out, part.unread)
     }
     func write(_ values: [String: String]) throws {
         if let v = values["downloadPassphrase"], !v.isEmpty, !ServerAuthStore.save(v) {
@@ -269,7 +325,15 @@ enum LauncherSettings {
     /// are sealed (PBKDF2), without one they are plain text (the sheet warns the user first).
     static func document(prefs: LauncherPrefs, secrets: LauncherSecrets, version: String,
                          includeSecrets: Bool, passphrase: String?, rounds: Int = SettingsSeal.pbkdf2Rounds) throws -> [String: Any] {
+        try documentNoting(prefs: prefs, secrets: secrets, version: version, includeSecrets: includeSecrets,
+                           passphrase: passphrase, rounds: rounds).doc
+    }
+
+    /// `document`, and a line for each saved password that couldn't be read (left out of it).
+    static func documentNoting(prefs: LauncherPrefs, secrets: LauncherSecrets, version: String, includeSecrets: Bool,
+                               passphrase: String?, rounds: Int = SettingsSeal.pbkdf2Rounds) throws -> (doc: [String: Any], unread: [String]) {
         let present = secrets.present()
+        var unread: [String] = []
         var doc: [String: Any] = [
             "format": SuiteBackup.settingsFormat, "schema": SuiteBackup.settingsSchema,
             "app": ["id": SuiteBackup.launcherId, "name": SuiteBackup.launcherName, "version": version],
@@ -282,7 +346,9 @@ enum LauncherSettings {
         if includeSecrets, !present.isEmpty {
             let wanted = Set(present.map(\.name))
             var values: [String: String] = [:]
-            for (k, v) in secrets.read() where wanted.contains(k) && !v.isEmpty { values["store:launcher:\(k)"] = v }
+            let read = secrets.readAll()
+            unread = read.unread
+            for (k, v) in read.values where wanted.contains(k) && !v.isEmpty { values["store:launcher:\(k)"] = v }
             if !values.isEmpty {
                 if let passphrase, !passphrase.isEmpty {
                     var box = try SettingsSeal.seal(try JSONSerialization.data(withJSONObject: values, options: [.sortedKeys]),
@@ -296,7 +362,7 @@ enum LauncherSettings {
                 }
             }
         }
-        return doc
+        return (doc, unread)
     }
 
     struct Info {
@@ -438,7 +504,12 @@ struct SuiteBundleManifest {
         guard let d = SuiteBackup.jsonObject(data), d["format"] as? String == SuiteBackup.bundleFormat else {
             throw SuiteBackup.Failure.notABackup("That file isn't a JB Theatre Tools backup.")
         }
-        guard let schema = (d["schema"] as? NSNumber)?.intValue, schema <= SuiteBackup.bundleSchema else {
+        // Exactly the whole number 1 opens: a number that isn't whole, true, text or none is no backup of ours (as on
+        // Windows, which reads it as a whole number or not at all); a bigger one is a newer launcher's.
+        guard let schema = SuiteBackup.jsonWholeNumber(d["schema"]), schema >= 1 else {
+            throw SuiteBackup.Failure.notABackup("That file isn't a JB Theatre Tools backup.")
+        }
+        guard schema <= SuiteBackup.bundleSchema else {
             throw SuiteBackup.Failure.newer("This backup was made by a newer JB Theatre Tools. Update it, then restore.")
         }
         // A list this launcher's own backups never write — "apps" missing or not a list, an entry that isn't an object,
@@ -501,12 +572,15 @@ enum SuiteBundle {
             if interrupt?.flag.isCancelled == true { throw CancellationError() }
             throw SuiteBackup.Failure.other("Couldn't write the backup file (ditto exit \(p.terminationStatus)).")
         }
-        if interrupt?.flag.isCancelled == true {
+        func move() throws {
+            if FileManager.default.fileExists(atPath: dest.path) { _ = try FileManager.default.replaceItemAt(dest, withItemAt: tmp) }
+            else { try FileManager.default.moveItem(at: tmp, to: dest) }
+        }
+        guard let interrupt else { return try move() }
+        guard try interrupt.place(move) else {
             try? FileManager.default.removeItem(at: tmp)
             throw CancellationError()
         }
-        if FileManager.default.fileExists(atPath: dest.path) { _ = try FileManager.default.replaceItemAt(dest, withItemAt: tmp) }
-        else { try FileManager.default.moveItem(at: tmp, to: dest) }
     }
 
     /// An opened backup: the manifest, read from the archive, and the files it names, unpacked into a private scratch
@@ -689,7 +763,12 @@ enum SettingsCLI {
     static func runBlocking(_ executable: URL, _ arguments: [String], passphrase: String?, timeout: TimeInterval,
                             child: RunningChild? = nil) -> SettingsCLIRun {
         let resultURL = FileManager.default.temporaryDirectory.appendingPathComponent("jbtt-result-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: resultURL) }
+        // Tracked before the app can write it, so an exit at once removes it too (`exit()` never runs this defer).
+        child?.track(resultURL)
+        defer {
+            try? FileManager.default.removeItem(at: resultURL)
+            child?.untrack(resultURL)
+        }
         let p = Process()
         p.executableURL = executable
         p.arguments = arguments + (passphrase != nil ? ["--passphrase-stdin"] : []) + ["--result", resultURL.path]
@@ -961,16 +1040,18 @@ extension SuiteBackup {
         if includeLauncher {
             progress(launcherId, "Backing up\u{2026}")
             do {
-                let doc = try LauncherSettings.document(prefs: prefs, secrets: secrets, version: launcherVersion,
-                                                        includeSecrets: includeSecrets, passphrase: pass)
+                let (doc, unread) = try LauncherSettings.documentNoting(prefs: prefs, secrets: secrets, version: launcherVersion,
+                                                                        includeSecrets: includeSecrets, passphrase: pass)
                 let data = try jsonData(doc)
                 if let refusal = budget.fits(Int64(data.count), fileLimit: limits.memberBytes) { throw Failure.other(refusal) }
                 try atomicWrite(data, to: staging.appendingPathComponent(launcherFile))
                 launcherFileName = launcherFile
                 let n = ((doc["secrets"] as? [String: Any])?["count"] as? NSNumber)?.intValue ?? 0
-                lines.append(SuiteBackupLine(id: launcherId, name: launcherName, state: .ok,
-                                             detail: n == 0 ? [] : ["\(n) saved password\(n == 1 ? "" : "s")"
-                                                                    + (pass != nil ? ", locked with the passphrase" : ", not protected")]))
+                // A saved password that couldn't be read is said, never silently left out.
+                lines.append(SuiteBackupLine(id: launcherId, name: launcherName, state: unread.isEmpty ? .ok : .attention,
+                                             detail: (n == 0 ? [] : ["\(n) saved password\(n == 1 ? "" : "s")"
+                                                                     + (pass != nil ? ", locked with the passphrase" : ", not protected")])
+                                                + unread))
             } catch {
                 lines.append(SuiteBackupLine(id: launcherId, name: launcherName, state: .failed, detail: [error.localizedDescription]))
             }

@@ -3,10 +3,6 @@ package com.jamesbreedon.jbtheatretools.core
 import com.jamesbreedon.jbtheatretools.net.ReleaseAsset
 import com.jamesbreedon.jbtheatretools.net.ReleaseInfo
 import kotlinx.coroutines.runBlocking
-import net.i2p.crypto.eddsa.EdDSAEngine
-import net.i2p.crypto.eddsa.EdDSAPrivateKey
-import net.i2p.crypto.eddsa.spec.EdDSANamedCurveTable
-import net.i2p.crypto.eddsa.spec.EdDSAPrivateKeySpec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -15,8 +11,6 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
-import java.security.MessageDigest
-import java.util.Base64
 
 /**
  * A kept build's second look before a retry installs it, after the app was already removed. A signed list that arrives
@@ -28,28 +22,6 @@ import java.util.Base64
 class KeptRecheckTest {
 
     @get:Rule val tmp = TemporaryFolder()
-
-    /** A throwaway minisign key made from a synthetic seed (never the suite key). */
-    private class TestSigner(seedText: String = "kept-recheck-placeholder-seed", private val keyId: ByteArray = ByteArray(8) { (it + 1).toByte() }) {
-        private val spec = EdDSANamedCurveTable.getByName(EdDSANamedCurveTable.ED_25519)
-        private val key = EdDSAPrivateKey(EdDSAPrivateKeySpec(MessageDigest.getInstance("SHA-256").digest(seedText.toByteArray()), spec))
-        val publicKey: String = b64("Ed".toByteArray() + keyId + key.abyte)
-
-        /** A `.minisig` for [manifest] in minisign's default (prehashed) mode, with [comment] as its trusted comment. */
-        fun sign(manifest: ByteArray, comment: String): ByteArray {
-            val sig = ed(Blake2b.hash512(manifest))
-            val global = ed(sig + comment.toByteArray(Charsets.UTF_8))
-            return ("untrusted comment: placeholder\n" + b64("ED".toByteArray() + keyId + sig) +
-                "\ntrusted comment: $comment\n" + b64(global) + "\n").toByteArray()
-        }
-
-        private fun ed(message: ByteArray): ByteArray =
-            EdDSAEngine(MessageDigest.getInstance(spec.hashAlgorithm)).run { initSign(key); update(message); sign() }
-
-        companion object {
-            fun b64(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
-        }
-    }
 
     private val signer = TestSigner()
     private val app = CatalogApp(id = "dmx", name = "DMX Tools", owner = "example", repo = "DMXTools")
@@ -102,9 +74,9 @@ class KeptRecheckTest {
 
     private fun recheck(
         feed: KeptRecheck.Feed?,
-        devChannel: Boolean = false,
+        listsDevBuilds: Boolean = false,
         offline: (StagedBuild) -> Unit = {},
-    ) = KeptRecheck(app, offline, feed, { devChannel }, signer.publicKey) { log += it }
+    ) = KeptRecheck(app, offline, feed, { listsDevBuilds }, signer.publicKey) { log += it }
 
     private fun assertKept(verdict: SafeReinstall.Verdict, vararg says: String) {
         assertTrue("expected Keep, got $verdict", verdict is SafeReinstall.Verdict.Keep)
@@ -193,17 +165,64 @@ class KeptRecheckTest {
     @Test fun aDevelopmentBuildIsStillCheckedAgainstItsListWithDevelopmentBuildsOff() {
         val staged = build("v1.2.0-dev.1")
         // The feed still lists it (a passphrase is saved): found whatever the switch says, and checked.
-        assertEquals(SafeReinstall.Verdict.Passed, recheck(feedFor(staged), devChannel = false).check(plan("v1.2.0-dev.1"), staged))
-        val other = recheck(feedFor(staged, listedSha = "0".repeat(64)), devChannel = false).check(plan("v1.2.0-dev.1"), staged)
+        assertEquals(SafeReinstall.Verdict.Passed, recheck(feedFor(staged), listsDevBuilds = true).check(plan("v1.2.0-dev.1"), staged))
+        val other = recheck(feedFor(staged, listedSha = "0".repeat(64)), listsDevBuilds = true).check(plan("v1.2.0-dev.1"), staged)
         assertTrue("its list was really read: expected Refused, got $other", other is SafeReinstall.Verdict.Refused)
     }
 
     @Test fun aDevelopmentBuildWhoseReleaseIsntListedNowIsNeverInstalledUnchecked() {
         val staged = build("v1.2.0-dev.1")
-        // Development builds off and no passphrase: the feed lists full releases only.
+        // No passphrase: the feed lists full releases only, whatever the Development builds switch says. What helps is
+        // the passphrase, never the switch (it plays no part in finding the release).
         val feed = FakeFeed(listOf(release("v1.1.0", "DMXTools-1.1.0-android-arm64.apk")), emptyMap())
-        assertKept(recheck(feed, devChannel = false).check(plan("v1.2.0-dev.1"), staged), "isn't one of DMX Tools's releases", "Development builds on")
+        val noPassphrase = recheck(feed, listsDevBuilds = false).check(plan("v1.2.0-dev.1"), staged)
+        assertKept(noPassphrase, "isn't one of DMX Tools's releases", "suite passphrase", "About, under Download access")
+        // A feed that does list development builds and still hasn't this one: it has gone, and the line says so.
+        val listed = recheck(feed, listsDevBuilds = true).check(plan("v1.2.0-dev.1"), staged)
+        assertKept(listed, "isn't one of DMX Tools's releases", "once its release is listed again")
+        for (v in listOf(noPassphrase, listed)) {
+            val reason = (v as SafeReinstall.Verdict.Keep).reason
+            assertFalse(reason, reason.contains("Development builds"))
+        }
         assertFalse(feed.fetched.isNotEmpty())
+        // A full release that isn't listed installs on its other checks: nothing to advise.
+        assertEquals(SafeReinstall.Verdict.Passed, recheck(feed).check(plan("v1.2.0"), build("v1.2.0")))
+    }
+
+    @Test fun aHandPickedDevelopmentReleaseWithNoSignedListIsKeptNotInstalled() {
+        val staged = build("v1.2.0-dev.1")
+        val feed = FakeFeed(listOf(release("v1.2.0-dev.1", staged.assetName, withList = false)), emptyMap())
+        // Hand-picked from Install version (lenient) or not: a development build never installs without its list.
+        for (lenient in listOf(true, false)) {
+            assertKept(
+                recheck(feed, listsDevBuilds = true).check(plan("v1.2.0-dev.1", lenient = lenient), staged),
+                "doesn't publish one", "development build isn't installed without it",
+            )
+        }
+        assertTrue("the build is kept for another try", staged.file.isFile)
+        // The first install asks the same rule.
+        assertFalse(ListRule.mayGoWithoutList(lenient = true, tag = "v1.2.0-dev.1"))
+        assertTrue(ListRule.mayGoWithoutList(lenient = true, tag = "v1.2.0"))
+        assertFalse(ListRule.mayGoWithoutList(lenient = false, tag = "v1.2.0"))
+    }
+
+    /**
+     * By design: a reply to the RELEASES page that isn't a release list (a venue's sign-in page there, which the real
+     * client turns into a bad-response error) counts as no feed, so a full release installs on its record, the suite
+     * certificate and the package, exactly as offline. A development build is kept. (A sign-in page in place of the
+     * LIST itself is "unread" and keeps every build: see [aCaptivePortalPageInsteadOfTheListKeepsTheBuild].)
+     */
+    @Test fun aSignInPageOnTheReleasesPageCountsAsNoFeedSoAFullReleaseInstallsOnItsRecord() {
+        val signIn = object : KeptRecheck.Feed {
+            val fetched = mutableListOf<String>()
+            override fun releasesPage(page: Int): List<ReleaseInfo> = throw com.jamesbreedon.jbtheatretools.net.GitHubException.badResponse()
+            override fun fetch(asset: ReleaseAsset, max: Long): ByteArray { fetched += asset.name; error("never fetched") }
+        }
+        val full = build("v1.2.0")
+        assertEquals(SafeReinstall.Verdict.Passed, recheck(signIn).check(plan("v1.2.0"), full))
+        assertTrue(log.toString(), log.any { it.contains("checked against its record, the suite certificate and the package") })
+        assertKept(recheck(signIn, listsDevBuilds = true).check(plan("v1.2.0-dev.1"), build("v1.2.0-dev.1")), "couldn't be reached", "another network")
+        assertTrue(signIn.fetched.isEmpty())
     }
 
     // ── offline ──────────────────────────────────────────────────────────────
@@ -219,8 +238,8 @@ class KeptRecheckTest {
     @Test fun offlineADevelopmentBuildIsKeptNotInstalled() {
         val staged = build("v1.2.0-dev.1")
         val feed = feedFor(staged).apply { unreachable = true }
-        assertKept(recheck(feed, devChannel = true).check(plan("v1.2.0-dev.1"), staged), "couldn't be reached", "another network")
-        assertKept(recheck(null, devChannel = true).check(plan("v1.2.0-dev.1"), staged), "no release feed")
+        assertKept(recheck(feed, listsDevBuilds = true).check(plan("v1.2.0-dev.1"), staged), "couldn't be reached", "another network")
+        assertKept(recheck(null, listsDevBuilds = true).check(plan("v1.2.0-dev.1"), staged), "no release feed")
     }
 
     @Test fun aListThatCantBeFetchedIsUnreachedNotUnread() {

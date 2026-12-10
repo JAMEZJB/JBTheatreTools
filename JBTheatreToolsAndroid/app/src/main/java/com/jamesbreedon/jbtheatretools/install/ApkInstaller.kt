@@ -51,6 +51,17 @@ class ApkInstaller(private val context: Context) {
         }
 
         /**
+         * A removal's status intent, step by step: a new intent from [newIntent], filled by [fillRemovalStatus] through
+         * [fieldsOf], then made a broadcast by [broadcast] with the key's own request code. The launcher passes an
+         * [Intent] and a PendingIntent; the tests a plain record.
+         */
+        fun <I, P> removalStatus(key: String, newIntent: () -> I, fieldsOf: (I) -> StatusFields, broadcast: (I, Int) -> P): P {
+            val intent = newIntent()
+            fillRemovalStatus(key, fieldsOf(intent))
+            return broadcast(intent, key.hashCode())
+        }
+
+        /**
          * What a status for a removal means: removed, cancelled (the dialog was backed out of) or failed; null for
          * Android's "it needs the person's OK first", which is not an answer (the dialog is being shown).
          */
@@ -198,16 +209,20 @@ class ApkInstaller(private val context: Context) {
         fun extra(name: String, value: String)
     }
 
-    /** A removal's status intent, built by [fillRemovalStatus]. */
-    private fun uninstallStatusIntent(key: String): PendingIntent {
-        val intent = Intent(context, InstallResultReceiver::class.java)
-        fillRemovalStatus(key, object : StatusFields {
-            override fun action(value: String) { intent.action = value }
-            override fun data(scheme: String, schemeSpecificPart: String) { intent.data = Uri.fromParts(scheme, schemeSpecificPart, null) }
-            override fun extra(name: String, value: String) { intent.putExtra(name, value) }
-        })
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-        return PendingIntent.getBroadcast(context, key.hashCode(), intent, flags)
+    /** A removal's status intent, built by [removalStatus]. */
+    private fun uninstallStatusIntent(key: String): PendingIntent = removalStatus(
+        key,
+        newIntent = { Intent(context, InstallResultReceiver::class.java) },
+        fieldsOf = ::IntentFields,
+    ) { intent, requestCode ->
+        PendingIntent.getBroadcast(context, requestCode, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+    }
+
+    /** [StatusFields] written into a real [Intent]. */
+    private class IntentFields(private val intent: Intent) : StatusFields {
+        override fun action(value: String) { intent.action = value }
+        override fun data(scheme: String, schemeSpecificPart: String) { intent.data = Uri.fromParts(scheme, schemeSpecificPart, null) }
+        override fun extra(name: String, value: String) { intent.putExtra(name, value) }
     }
 
     private fun statusIntent(sessionKey: String, sessionId: Int, unattended: Boolean): PendingIntent {

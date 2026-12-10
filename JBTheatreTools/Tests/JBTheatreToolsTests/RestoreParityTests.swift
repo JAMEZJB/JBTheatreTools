@@ -123,8 +123,12 @@ final class RestoreParityTests: XCTestCase {
                 if Self.scalars(unpacked) != Self.scalars(c.unpacked ?? []) { wrong.append("\(c.case): unpacked \(unpacked)") }
                 for f in unpacked where (try? Data(contentsOf: o.url(f))) != member { wrong.append("\(c.case): \(f) holds something else") }
             } catch let e as SuiteBackup.Failure {
-                if c.expect != "refuse" { wrong.append("\(c.case): refused (\(e.localizedDescription)), expected \(c.expect)") }
-                else if case .notABackup = e {} else { wrong.append("\(c.case): refused as \(e), not as not a backup") }
+                switch (c.expect, e) {
+                case ("refuse", .notABackup), ("newer", .newer): break
+                case ("refuse", _): wrong.append("\(c.case): refused as \(e), not as not a backup")
+                case ("newer", _): wrong.append("\(c.case): refused as \(e), not as a newer launcher's")
+                default: wrong.append("\(c.case): refused (\(e.localizedDescription)), expected \(c.expect)")
+                }
             } catch {
                 wrong.append("\(c.case): \(error)")
             }

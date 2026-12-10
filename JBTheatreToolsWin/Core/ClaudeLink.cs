@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -30,10 +32,36 @@ public static class ClaudeSettingsFile
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return (State.Missing, null, ""); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
         { return (State.Unreadable, null, ex.Message); }
-        if (SuiteBackup.ParseObject(data) is not { } d) return (State.Unreadable, null, "it isn't a JSON object");
+        if (PlainUtf8(data, out var why) is not { } text) return (State.Unreadable, null, why);
+        JsonObject? d;
+        try { d = JsonNode.Parse(text) as JsonObject; }
+        catch (JsonException) { d = null; }
+        if (d == null) return (State.Unreadable, null, "it isn't a JSON object");
         if (!IsSchemaOne(d["schema"])) return (State.Unreadable, null, "its schema isn't 1");
         return (State.Document, d, "");
     }
+
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    /// <summary>Every reader takes only plain UTF-8 without a byte order mark (docs/settings-file-lock.md): decoded
+    /// strictly, then parsed, so the launchers, Stagehand and the apps read one file the same way. The text, or null and
+    /// why not. (A NUL, as in UTF-16 or UTF-32 without a mark, decodes but is never JSON: the parse refuses it.)</summary>
+    public static string? PlainUtf8(byte[] data, out string why)
+    {
+        why = "";
+        if (data.AsSpan().StartsWith(new byte[] { 0xEF, 0xBB, 0xBF })) { why = "it starts with a byte order mark"; return null; }
+        try { return StrictUtf8.GetString(data); }
+        catch (DecoderFallbackException) { why = "it isn't valid UTF-8"; return null; }
+    }
+
+    /// <summary>A <c>showLock</c> as every reader takes it (docs/settings-file-lock.md): JSON true is on, false or no
+    /// <c>showLock</c> at all is off, anything else (1, "true", null…) counts as on (fail closed).</summary>
+    public static bool ShowLockOn(JsonObject entry) =>
+        entry.TryGetPropertyValue("showLock", out var v) && (JsonBool(v) ?? true);
+
+    /// <summary>True or false when the value is a JSON true or false, null for anything else.</summary>
+    public static bool? JsonBool(JsonNode? v) =>
+        v is JsonValue j && j.GetValueKind() is JsonValueKind.True or JsonValueKind.False ? j.GetValueKind() == JsonValueKind.True : null;
 
     /// <summary><c>schema</c> is exactly the integer 1, as every reader checks it (docs/settings-file-lock.md): a JSON
     /// number written as <c>1</c>, never 1.0, 1.5, 1e0, true or "1".</summary>
@@ -59,31 +87,55 @@ public static class ClaudeSettingsFile
     /// <summary>The suite-wide show lock, or null when there's no file or it can't be read.</summary>
     public static bool? SuiteShowLock(string? path = null)
     {
-        try { return Load(path) is (State.Document, { } d, _) ? SuiteBackup.Bool(d["showLock"]) ?? false : null; }
+        try { return Load(path) is (State.Document, { } d, _) ? ShowLockOn(d) : null; }
         catch (Exception) { return null; }
     }
 
-    /// <summary>Apps whose own Show lock is on (their in-window switch, Stagehand, or the launcher's app details).</summary>
-    public static HashSet<string> AppShowLocks(string? path = null)
+    /// <summary>The suite-wide show lock as the apps take it (docs/settings-file-lock.md, "Reading claude.json"): on when
+    /// the file says so, and on when it is damaged (fail closed); off when there's no file. The command line and the
+    /// headless status go by this, never by <see cref="SuiteShowLock"/> alone (whose null is both "no file" and
+    /// "damaged").</summary>
+    public static bool AppsShowLockOn(string? path = null)
+    {
+        try
+        {
+            var (state, d, _) = Load(path);
+            return state switch { State.Missing => false, State.Document => ShowLockOn(d!), _ => true };
+        }
+        catch (Exception) { return true; }
+    }
+
+    /// <summary>Apps whose own Show lock is on (their in-window switch, Stagehand, or the launcher's app details); null
+    /// when claude.json exists but can't be read: every app then counts as show-locked (fail closed), and a caller says
+    /// so (<see cref="DamagedAppLock"/>). No file: none.</summary>
+    public static HashSet<string>? AppShowLocks(string? path = null)
     {
         var set = new HashSet<string>(StringComparer.Ordinal);
         try
         {
-            if (Load(path) is (State.Document, { } d, _) && d["apps"] is JsonObject apps)
-                foreach (var (id, v) in apps) if (v is JsonObject o && SuiteBackup.Bool(o["showLock"]) == true) set.Add(id);
+            var (state, d, _) = Load(path);
+            if (state == State.Unreadable) return null;
+            if (d?["apps"] is JsonObject apps)
+                foreach (var (id, v) in apps) if (v is JsonObject o && ShowLockOn(o)) set.Add(id);
         }
-        catch (Exception) { }
+        catch (Exception) { return null; }
         return set;
     }
 
+    /// <summary>Why an app counts as show-locked while claude.json is damaged (its row says so).</summary>
+    public const string DamagedAppLock = "Claude's settings file is damaged: treated as show lock on";
+
     /// <summary>Which copy of claude.json is on disk: every writer replaces the file, so any write by anyone changes this.
-    /// "none" when there's no file.</summary>
+    /// The file's identity (Windows: volume serial and file index; elsewhere device and inode) tells a new copy from
+    /// the old one even when both have the same length and write time (a rewrite inside one clock tick). "none" when
+    /// there's no file.</summary>
     public static string Stamp(string? path = null)
     {
+        var p = path ?? DefaultPath;
         try
         {
-            var info = new FileInfo(path ?? DefaultPath);
-            return info.Exists ? $"{info.LastWriteTimeUtc.Ticks}:{info.CreationTimeUtc.Ticks}:{info.Length}" : "none";
+            var info = new FileInfo(p);
+            return info.Exists ? $"{FileIdentity.Of(p)}:{info.LastWriteTimeUtc.Ticks}:{info.CreationTimeUtc.Ticks}:{info.Length}" : "none";
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         { return "none"; }
@@ -104,7 +156,7 @@ public static class ClaudeSettingsFile
     {
         var ok = Edit(path ?? DefaultPath, d =>
         {
-            if (SuiteBackup.Bool(d["showLock"]) == on) return false;
+            if (JsonBool(d["showLock"]) == on) return false;
             d["showLock"] = on;
             return true;
         }, $"show lock {(on ? "on" : "off")}", quick ? 1 : ReplaceTries,
@@ -121,7 +173,7 @@ public static class ClaudeSettingsFile
         {
             if (d["apps"] is not JsonObject apps) d["apps"] = apps = new JsonObject();
             if (apps[appId] is not JsonObject app) apps[appId] = app = new JsonObject();
-            if (SuiteBackup.Bool(app["showLock"]) == on) return false;
+            if (JsonBool(app["showLock"]) == on) return false;
             app["showLock"] = on;
             return true;
         }, $"{appId}'s show lock", ReplaceTries, lockWait ?? SettingsFileLock.DefaultWait, null, warn, clock, null);
@@ -175,12 +227,12 @@ public static class ClaudeSettingsFile
     /// <summary>What replacing a damaged claude.json came to.</summary>
     public enum DamagedReplace
     {
-        /// <summary>The damaged file was kept beside it (<c>KeptAs</c>) and a fresh one written in its place.</summary>
+        /// <summary>A copy of the damaged file was kept beside it (<c>KeptAs</c>) and a fresh one put in its place.</summary>
         Replaced,
         /// <summary>The file can be read now (or is missing): nothing was replaced; a normal write does the rest.</summary>
         NotDamaged,
-        /// <summary>The lock wasn't had, or the damaged file couldn't be moved aside or the fresh one written: nothing
-        /// changed.</summary>
+        /// <summary>The lock wasn't had, or the fresh file couldn't be written, the damaged one couldn't be kept or the
+        /// fresh one couldn't be put in place: claude.json is as it was.</summary>
         Failed,
     }
 
@@ -189,17 +241,25 @@ public static class ClaudeSettingsFile
     public static string DamagedName(string path, DateTime utc) =>
         Path.GetFileName(path) + ".damaged-" + utc.ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
 
+    /// <summary>What a hard link came to: made, the name is taken, or no link here (copy instead).</summary>
+    public enum Link { Made, Taken, Unsupported }
+
     /// <summary>A person asked to replace a damaged claude.json (docs/settings-file-lock.md, "Replacing a damaged file").
-    /// Under claude.json.lock: if the file still can't be read, it is renamed to claude.json.damaged-&lt;UTC time&gt;
-    /// (never deleted; -2, -3… when that name is taken; a rename refused while a reader has it open is tried again, as a
-    /// replace is) and a fresh schema 1 file is written: Claude off (<c>enabled: false</c>), the suite show lock
-    /// <paramref name="showLock"/>, no app entries (every app's permissions and own show lock back to their defaults).
-    /// If the fresh file can't be written the damaged one is moved back. Never throws.</summary>
+    /// Under claude.json.lock, if the file still can't be read: (1) a fresh schema 1 file is written to a temporary file
+    /// and flushed to disk: Claude off (<c>enabled: false</c>), the suite show lock <paramref name="showLock"/>, no app
+    /// entries (every app's permissions and own show lock back to their defaults); (2) a copy of the damaged file is kept
+    /// as claude.json.damaged-&lt;UTC time&gt; (-2, -3… when that name is taken; a hard link where the volume has them,
+    /// else a copy; never over a file, never deleted); (3) the temporary file replaces claude.json (tried again while a
+    /// reader has it open, as any replace is). claude.json is never missing on the way, and if any step fails it is left
+    /// as it was. <paramref name="link"/> and <paramref name="moveIntoPlace"/> are tests' stand-ins. Never throws.</summary>
     public static (DamagedReplace Result, string? KeptAs) ReplaceDamaged(bool showLock, string? path = null,
-        DateTime? nowUtc = null, Action<string>? warn = null)
+        DateTime? nowUtc = null, Action<string>? warn = null, Func<string, string, Link>? link = null,
+        Action<string, string>? moveIntoPlace = null)
     {
         var p = Path.GetFullPath(path ?? DefaultPath);
         warn ??= m => Log.Warn("claude", m);
+        link ??= HardLink;
+        moveIntoPlace ??= (from, to) => File.Move(from, to, overwrite: true);
         var result = (DamagedReplace.Failed, (string?)null);
         try
         {
@@ -207,43 +267,58 @@ public static class ClaudeSettingsFile
             {
                 var (state, _, why) = Load(p);
                 if (state != State.Unreadable) { result = (DamagedReplace.NotDamaged, null); return true; }
-                var dir = Path.GetDirectoryName(p)!;
-                var name = DamagedName(p, nowUtc ?? DateTime.UtcNow);
-                string? kept = null;
-                for (int n = 1; n <= 100 && kept == null; n++)
+                if (Directory.Exists(p))
                 {
-                    var candidate = Path.Combine(dir, n == 1 ? name : $"{name}-{n}");
-                    if (File.Exists(candidate) || Directory.Exists(candidate)) continue;
-                    for (int attempt = 1; ; attempt++)
-                    {
-                        try
-                        {
-                            if (Directory.Exists(p)) Directory.Move(p, candidate);
-                            else File.Move(p, candidate, overwrite: false);
-                            kept = candidate;
-                            break;
-                        }
-                        catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < ReplaceTries)
-                        { Thread.Sleep(ReplaceEvery); }
-                    }
-                }
-                if (kept == null)
-                {
-                    warn($"couldn't find a free name to keep the damaged {p} under: it is left as it is");
+                    warn($"{p} is a folder, so no copy of it can be kept: it is left as it is");
                     return false;
                 }
+                var dir = Path.GetDirectoryName(p)!;
+                // 1. The fresh file, on disk before anything else changes.
                 var fresh = new JsonObject { ["schema"] = 1, ["enabled"] = false, ["showLock"] = showLock, ["apps"] = new JsonObject() };
-                try { SuiteBackup.AtomicWrite(p, SuiteBackup.Json(fresh)); }
+                string tmp;
+                try { tmp = WriteTemporary(p, SuiteBackup.Json(fresh)); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    Log.Warn("claude", $"a fresh claude.json could not be written at {p} ({ex.Message}): the damaged one is moved back");
-                    try { if (Directory.Exists(kept)) Directory.Move(kept, p); else File.Move(kept, p, overwrite: false); }
-                    catch (Exception back) when (back is IOException or UnauthorizedAccessException) { warn($"couldn't move {kept} back ({back.Message})"); }
+                    warn($"a fresh claude.json couldn't be written beside {p} ({ex.Message}): it is left as it is");
                     return false;
                 }
-                Log.Write($"claude.json couldn't be read ({why}): kept as {Path.GetFileName(kept)} and replaced with a fresh file (Claude off, show lock {(showLock ? "on" : "off")}, every app's settings at their defaults)");
-                result = (DamagedReplace.Replaced, Path.GetFileName(kept));
-                return true;
+                try
+                {
+                    // 2. A copy of the damaged file under its kept name.
+                    var name = DamagedName(p, nowUtc ?? DateTime.UtcNow);
+                    string? kept = null;
+                    for (int n = 1; n <= 100 && kept == null; n++)
+                    {
+                        var candidate = Path.Combine(dir, n == 1 ? name : $"{name}-{n}");
+                        if (File.Exists(candidate) || Directory.Exists(candidate)) continue;
+                        try { if (KeepCopy(p, candidate, link)) kept = candidate; }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            warn($"couldn't keep a copy of the damaged {p} ({ex.Message}): it is left as it is");
+                            return false;
+                        }
+                    }
+                    if (kept == null)
+                    {
+                        warn($"couldn't find a free name to keep the damaged {p} under: it is left as it is");
+                        return false;
+                    }
+                    // 3. The fresh file over claude.json, in one step.
+                    for (int attempt = 1; ; attempt++)
+                    {
+                        try { moveIntoPlace(tmp, p); break; }
+                        catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < ReplaceTries) { Thread.Sleep(ReplaceEvery); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            warn($"couldn't put the fresh claude.json in place ({ex.Message}): {p} is left as it is (a copy is also kept as {Path.GetFileName(kept)})");
+                            return false;
+                        }
+                    }
+                    Log.Write($"claude.json couldn't be read ({why}): a copy is kept as {Path.GetFileName(kept)} and it is replaced with a fresh file (Claude off, show lock {(showLock ? "on" : "off")}, every app's settings at their defaults)");
+                    result = (DamagedReplace.Replaced, Path.GetFileName(kept));
+                    return true;
+                }
+                finally { try { File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
             }, SettingsFileLock.DefaultWait, warn);
         }
         catch (Exception ex)
@@ -253,6 +328,143 @@ public static class ClaudeSettingsFile
         }
         return result;
     }
+
+    /// <summary>A new temporary file beside <paramref name="path"/>, written and flushed to disk (FlushFileBuffers /
+    /// fsync); removed again if it can't be written.</summary>
+    private static string WriteTemporary(string path, byte[] data)
+    {
+        var tmp = Path.Combine(Path.GetDirectoryName(path)!, "." + Path.GetFileName(path) + "." + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            using var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            fs.Write(data);
+            fs.Flush(flushToDisk: true);
+        }
+        catch
+        {
+            try { File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            throw;
+        }
+        return tmp;
+    }
+
+    /// <summary>Makes <paramref name="dst"/> a copy of <paramref name="src"/>, never over an existing file: a hard link
+    /// where the volume has them, otherwise (FAT and exFAT have none) the bytes into a file made with CreateNew, flushed
+    /// to disk. False when the name is taken (try the next); throws when no copy can be made (a half-made copy is
+    /// removed, never the damaged file).</summary>
+    private static bool KeepCopy(string src, string dst, Func<string, string, Link> link)
+    {
+        switch (link(src, dst))
+        {
+            case Link.Made: return true;
+            case Link.Taken: return false;
+        }
+        var data = File.ReadAllBytes(src);
+        FileStream fs;
+        try { fs = new FileStream(dst, FileMode.CreateNew, FileAccess.Write, FileShare.None); }
+        catch (IOException) when (File.Exists(dst) || Directory.Exists(dst)) { return false; }
+        try
+        {
+            using (fs)
+            {
+                fs.Write(data);
+                fs.Flush(flushToDisk: true);
+            }
+        }
+        catch
+        {
+            try { File.Delete(dst); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            throw;
+        }
+        return true;
+    }
+
+    /// <summary>A hard link <paramref name="dst"/> to <paramref name="src"/> (CreateHardLink; link() elsewhere, then the
+    /// file flushed so the new name reaches the disk with it).</summary>
+    public static Link HardLink(string src, string dst)
+    {
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                if (Native.CreateHardLinkW(dst, src, IntPtr.Zero)) return Link.Made;   // NTFS: the link needs no flush
+                int err = Marshal.GetLastPInvokeError();
+                return err is 80 or 183 ? Link.Taken : Link.Unsupported;   // ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
+            }
+            if (Native.link(src, dst) != 0) return Marshal.GetLastPInvokeError() == 17 ? Link.Taken : Link.Unsupported;   // EEXIST
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { return Link.Unsupported; }
+        using (var fs = new FileStream(dst, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            fs.Flush(flushToDisk: true);
+        return Link.Made;
+    }
+
+    private static class Native
+    {
+        [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern bool CreateHardLinkW(string newName, string existing, IntPtr security);
+
+        [DllImport("libc", SetLastError = true)]
+        internal static extern int link(string existing, string newName);
+    }
+}
+
+/// <summary>Which file a path names, for <see cref="ClaudeSettingsFile.Stamp"/>: on Windows the volume serial number and
+/// the file index (GetFileInformationByHandle); elsewhere the device and inode (lstat). Every replace makes a new file,
+/// so this changes with every write, even one that leaves the same length and write time. "?" when it can't be told
+/// (the stamp then rests on the write time and length, as before).</summary>
+public static class FileIdentity
+{
+    public static string Of(string path)
+    {
+        try { return OperatingSystem.IsWindows() ? Windows(path) : Unix(path); }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or IOException or UnauthorizedAccessException)
+        { return "?"; }
+    }
+
+    private static string Windows(string path)
+    {
+        // No access asked for (attributes only), shared every way: never in a writer's way, even on a file this
+        // account can't read.
+        using var h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000 | 0x00200000, IntPtr.Zero);   // OPEN_EXISTING; BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+        if (h.IsInvalid) return "?";
+        return GetFileInformationByHandle(h, out var info)
+            ? $"{info.VolumeSerialNumber:x8}-{info.FileIndexHigh:x8}{info.FileIndexLow:x8}"
+            : "?";
+    }
+
+    private static string Unix(string path)
+    {
+        // struct stat: st_ino is 64-bit at offset 8 on macOS (64-bit inode) and 64-bit Linux; st_dev is 32-bit on
+        // macOS and 64-bit on Linux, at offset 0.
+        var buf = new byte[512];
+        int rc = OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.X64
+            ? lstat64(path, buf) : lstat(path, buf);
+        if (rc != 0) return "?";
+        long dev = OperatingSystem.IsMacOS() ? BitConverter.ToInt32(buf, 0) : BitConverter.ToInt64(buf, 0);
+        return $"{dev:x}-{BitConverter.ToUInt64(buf, 8):x}";
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]   // FILETIMEs are two DWORDs: 4-byte aligned
+    private struct ByHandleFileInformation
+    {
+        public uint FileAttributes;
+        public long CreationTime, LastAccessTime, LastWriteTime;
+        public uint VolumeSerialNumber, FileSizeHigh, FileSizeLow, NumberOfLinks, FileIndexHigh, FileIndexLow;
+    }
+
+    [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle h, out ByHandleFileInformation info);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int lstat(string path, byte[] buf);
+
+    [DllImport("libc", EntryPoint = "lstat$INODE64", SetLastError = true)]
+    private static extern int lstat64(string path, byte[] buf);
 }
 
 /// <summary>The words every show lock switch uses (the apps', Stagehand's and the launcher's), so they read the same.</summary>

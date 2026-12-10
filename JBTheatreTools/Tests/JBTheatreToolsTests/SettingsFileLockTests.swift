@@ -313,7 +313,168 @@ final class SettingsFileLockTests: XCTestCase {
         XCTAssertEqual(launcher, ["ok", "unreadable", "unreadable", "unreadable", "unreadable", "unreadable", "unreadable"])
     }
 
+    // MARK: - plain UTF-8 only, and the showLock rule
+
+    /// The same settings in every encoding a reader might be handed: only plain UTF-8 without a byte order mark is
+    /// read; the rest is damaged (and so show lock on).
+    static let encodings: [(String, Data, Bool)] = {
+        let json = #"{"schema": 1, "showLock": false, "apps": {"placeholder-app": {"showLock": false}}, "note": "caf\#u{e9}"}"#
+        let ascii = #"{"schema": 1, "showLock": false, "apps": {"placeholder-app": {"showLock": false}}}"#
+        func with(_ bom: [UInt8], _ body: Data) -> Data { Data(bom) + body }
+        return [
+            ("utf-8", Data(json.utf8), true),
+            ("utf-8 with a BOM", with([0xEF, 0xBB, 0xBF], Data(json.utf8)), false),
+            ("utf-16le with a BOM", with([0xFF, 0xFE], json.data(using: .utf16LittleEndian)!), false),
+            ("utf-16be with a BOM", with([0xFE, 0xFF], json.data(using: .utf16BigEndian)!), false),
+            ("utf-16le", json.data(using: .utf16LittleEndian)!, false),
+            ("utf-32le", json.data(using: .utf32LittleEndian)!, false),
+            // Plain ASCII in UTF-16 or UTF-32 is valid UTF-8 byte by byte (its zero bytes are NUL characters), and
+            // JSONSerialization would detect the encoding and read it: refused as not UTF-8 text.
+            ("ascii in utf-16le", ascii.data(using: .utf16LittleEndian)!, false),
+            ("ascii in utf-16be", ascii.data(using: .utf16BigEndian)!, false),
+            ("ascii in utf-32be", ascii.data(using: .utf32BigEndian)!, false),
+            ("latin-1", json.data(using: .isoLatin1)!, false),
+            ("an encoded surrogate", Data(json.utf8) + Data([0x20, 0xED, 0xA0, 0x80]), false),
+            ("an overlong slash", Data(json.utf8) + Data([0x20, 0xC0, 0xAF]), false),
+        ]
+    }()
+
+    func testOnlyPlainUTF8WithoutAByteOrderMarkIsRead() throws {
+        for (what, bytes, readable) in Self.encodings {
+            try bytes.write(to: file)
+            if case .document = ClaudeSettingsFile.load(at: file) { XCTAssertTrue(readable, what) } else { XCTAssertFalse(readable, what) }
+            XCTAssertEqual(ClaudeSettingsFile.isDamaged(at: file), !readable, what)
+            XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), readable ? false : nil, what)
+            XCTAssertEqual(ClaudeSettingsFile.appShowLocks(at: file) != nil, readable, "\(what): damaged = every app locked")
+            XCTAssertEqual(ClaudeSettingsFile.setSuiteShowLock(true, at: file, warn: warnings.add), readable, what)
+            if !readable { XCTAssertEqual(try Data(contentsOf: file), bytes, "\(what): never written over") }
+        }
+    }
+
+    /// Each refusal is the launcher's own, not left to JSONSerialization (which refuses broken UTF-8 today, but takes
+    /// UTF-16 and UTF-32).
+    func testEachEncodingIsRefusedBeforeItIsParsed() {
+        XCTAssertNil(ClaudeSettingsFile.notPlainUTF8(Data(#"{"note": "caf\#u{e9}"}"#.utf8)))
+        XCTAssertEqual(ClaudeSettingsFile.notPlainUTF8(Data([0xEF, 0xBB, 0xBF, 0x7B, 0x7D])), "it starts with a byte order mark")
+        XCTAssertEqual(ClaudeSettingsFile.notPlainUTF8("{}".data(using: .utf16LittleEndian)!), "it isn't UTF-8 text")
+        XCTAssertEqual(ClaudeSettingsFile.notPlainUTF8(Data([0x7B, 0xED, 0xA0, 0x80, 0x7D])), "it isn't valid UTF-8")
+        XCTAssertEqual(ClaudeSettingsFile.notPlainUTF8(Data([0x7B, 0xC0, 0xAF, 0x7D])), "it isn't valid UTF-8")
+        XCTAssertEqual(ClaudeSettingsFile.notPlainUTF8(Data([0x7B, 0xE9, 0x7D])), "it isn't valid UTF-8")
+    }
+
+    /// The doc's Python reference, run as a second process, takes the same encodings as the launcher.
+    func testThePythonReferenceReadsEncodingsExactlyAsTheLauncherDoes() throws {
+        var paths: [String] = []
+        for (i, e) in Self.encodings.enumerated() {
+            let p = dir.appendingPathComponent("encoding-\(i).json")
+            try e.1.write(to: p)
+            paths.append(p.path)
+        }
+        let child = try PythonChild.start(["schema"] + paths)
+        defer { child.stop() }
+        XCTAssertTrue(child.waitForExit(seconds: 30))
+        let said = child.output().split(separator: "\n").map(String.init)
+        XCTAssertEqual(child.status, 0, said.joined(separator: "\n"))
+        let launcher = paths.map { path -> String in
+            if case .document = ClaudeSettingsFile.load(at: URL(fileURLWithPath: path)) { return "ok" }
+            return "unreadable"
+        }
+        XCTAssertEqual(said, launcher)
+        XCTAssertEqual(launcher, Self.encodings.map { $0.2 ? "ok" : "unreadable" })
+    }
+
+    /// showLock: JSON true is on, false or none is off, anything else counts as on (fail closed); the same for the
+    /// suite's and an app's own. (JSONSerialization makes 1 and 0 numbers that `as? Bool` would take as true and false.)
+    static let showLockValues: [(String?, Bool)] = [
+        ("true", true), ("false", false), (nil, false), ("1", true), ("0", true), ("1.0", true),
+        (#""true""#, true), (#""false""#, true), ("null", true), ("{}", true),
+    ]
+
+    static func showLockFile(_ value: String?) -> String {
+        guard let value else { return #"{"schema": 1, "apps": {"placeholder-app": {}}}"# }
+        return #"{"schema": 1, "showLock": \#(value), "apps": {"placeholder-app": {"showLock": \#(value)}}}"#
+    }
+
+    func testShowLockIsOnUnlessItIsFalseOrMissing() throws {
+        for (value, on) in Self.showLockValues {
+            _ = try seed(Self.showLockFile(value))
+            XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), on, value ?? "none")
+            XCTAssertEqual(ClaudeSettingsFile.appShowLocks(at: file)?.contains("placeholder-app"), on, value ?? "none")
+            // A writer writes JSON true or false over whatever was there, and only "already says it" when it does.
+            XCTAssertTrue(ClaudeSettingsFile.setSuiteShowLock(false, at: file, warn: warnings.add))
+            XCTAssertTrue(ClaudeSettingsFile.setAppShowLock("placeholder-app", false, at: file, warn: warnings.add))
+            let d = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            XCTAssertEqual(ClaudeSettingsFile.jsonBool(d["showLock"]), false, value ?? "none")
+            XCTAssertEqual(ClaudeSettingsFile.jsonBool(((d["apps"] as? [String: Any])?["placeholder-app"] as? [String: Any])?["showLock"]),
+                           false, value ?? "none")
+        }
+        XCTAssertEqual(warnings.all, [])
+    }
+
+    /// The doc's Python reference reads every showLock value as the launcher does.
+    func testThePythonReferenceReadsShowLockExactlyAsTheLauncherDoes() throws {
+        var paths: [String] = []
+        for (i, v) in Self.showLockValues.enumerated() {
+            let p = dir.appendingPathComponent("showlock-\(i).json")
+            try Data(Self.showLockFile(v.0).utf8).write(to: p)
+            paths.append(p.path)
+        }
+        let child = try PythonChild.start(["showlock"] + paths)
+        defer { child.stop() }
+        XCTAssertTrue(child.waitForExit(seconds: 30))
+        let said = child.output().split(separator: "\n").map(String.init)
+        XCTAssertEqual(child.status, 0, said.joined(separator: "\n"))
+        let launcher = paths.map { path -> String in
+            let url = URL(fileURLWithPath: path)
+            func w(_ b: Bool) -> String { b ? "on" : "off" }
+            return w(ClaudeSettingsFile.suiteShowLock(at: url) == true) + " " + w(ClaudeSettingsFile.appShowLocks(at: url)?.contains("placeholder-app") == true)
+        }
+        XCTAssertEqual(said, launcher)
+        XCTAssertEqual(launcher, Self.showLockValues.map { $0.1 ? "on on" : "off off" })
+    }
+
+    /// A damaged file counts every app as show-locked: the launcher leaves them all out of Update All and automatic
+    /// updates, says why on each row, and keeps an app switch that is waiting (nothing reconciled).
+    func testADamagedFileCountsEveryAppAsShowLocked() throws {
+        _ = try seed(#"{"schema": 1, "apps": {"placeholder-kept": {"showLock": true}}}"#)
+        let w = AppShowLockWrites(write: { _, _ in false }, callbacks: DispatchQueue(label: "placeholder callbacks"))
+        let failed = expectation(description: "the switches failed")
+        failed.expectedFulfillmentCount = 2
+        w.set("placeholder-waiting", true) { _ in failed.fulfill() }
+        w.set("placeholder-kept", false) { _ in failed.fulfill() }   // an unlock waiting to be written (the file says on)
+        wait(for: [failed], timeout: 10)
+        var locks = w.locks(ClaudeSettingsFile.appShowLocks(at: file))
+        XCTAssertFalse(locks.everyApp)
+        XCTAssertTrue(locks.contains("placeholder-kept"))
+        XCTAssertTrue(locks.contains("placeholder-waiting"), "a failed lock-on counts as on")
+        XCTAssertFalse(locks.contains("placeholder-other"))
+        XCTAssertNil(locks.note)
+        _ = try seed("{ damaged (placeholder)")
+        XCTAssertNil(ClaudeSettingsFile.appShowLocks(at: file))
+        locks = w.locks(ClaudeSettingsFile.appShowLocks(at: file))
+        XCTAssertTrue(locks.everyApp)
+        XCTAssertTrue(locks.contains("placeholder-other"), "any app at all")
+        XCTAssertEqual(locks.note, "Claude's settings file is damaged: treated as show lock on")
+        XCTAssertEqual(w.failed, ["placeholder-waiting": true, "placeholder-kept": false], "nothing taken from a damaged file")
+        XCTAssertNotEqual(locks, AppShowLockWrites.Locks())
+        try FileManager.default.removeItem(at: file)
+        XCTAssertEqual(ClaudeSettingsFile.appShowLocks(at: file), [], "missing: none")
+    }
+
     // MARK: - a stamped write
+
+    /// Two copies of the same length with the same write time are still told apart: every replace makes a new file,
+    /// and the stamp names it (a rewrite inside one clock tick is seen).
+    func testTheStampTellsTwoCopiesWithTheSameLengthAndTimeApart() throws {
+        let when = Date(timeIntervalSince1970: 1_796_831_541)
+        try ClaudeSettingsFile.writePrivate(Data(#"{"schema": 1, "showLock": true}"#.utf8), to: file)
+        try FileManager.default.setAttributes([.modificationDate: when], ofItemAtPath: file.path)
+        let first = ClaudeSettingsFile.stamp(at: file)
+        XCTAssertEqual(ClaudeSettingsFile.stamp(at: file), first)
+        try ClaudeSettingsFile.writePrivate(Data(#"{"schema": 1, "showLock": 1234}"#.utf8), to: file)   // the same length
+        try FileManager.default.setAttributes([.modificationDate: when], ofItemAtPath: file.path)
+        XCTAssertNotEqual(ClaudeSettingsFile.stamp(at: file), first)
+    }
 
     func testAStampedWriteOverANewerCopyThatAlreadySaysItCountsAsSavedAndWritesNothing() throws {
         _ = try seed(#"{"schema": 1, "enabled": true, "showLock": true, "apps": {}}"#)
@@ -368,19 +529,121 @@ final class SettingsFileLockTests: XCTestCase {
         XCTAssertEqual(leftovers(), ["claude.json.lock"])
     }
 
-    func testADamagedFileIsNotReplacedWithoutTheLockOrWhenItCantBeMovedAside() throws {
+    func testADamagedFileIsNotReplacedWithoutTheLockOrWhenTheFreshFileCantBeWritten() throws {
         let damaged = try seed("{ damaged (placeholder)")
         let held = try XCTUnwrap(SettingsFileLock.acquire(file, wait: 0, warn: warnings.add))
         let c = StepClock()
         XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, clock: c.clock, warn: warnings.add), .failed)
         SettingsFileLock.release(held)
         XCTAssertEqual(try Data(contentsOf: file), damaged)
-        chmod(dir.path, 0o500)   // the folder refuses the rename
-        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, warn: warnings.add), .failed)
+        // The folder refuses new files: the fresh file is the first step, so nothing is linked, copied or moved.
+        chmod(dir.path, 0o500)
+        var linked = false
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, link: { _, _ in linked = true; errno = ENOTSUP; return -1 },
+                                                         warn: warnings.add), .failed)
         chmod(dir.path, 0o700)
+        XCTAssertFalse(linked)
         XCTAssertEqual(try Data(contentsOf: file), damaged, "left exactly as it was")
         XCTAssertEqual(leftovers(), ["claude.json.lock"])
         XCTAssertEqual(warnings.all.count, 2, "\(warnings.all)")
+        XCTAssertTrue(warnings.all[1].contains("a fresh claude.json couldn't be written"), warnings.all[1])
+    }
+
+    /// The new order: the fresh file is on disk before anything changes, a copy of the damaged file is kept next, and
+    /// only then does the fresh file replace claude.json, which is never missing on the way.
+    func testReplacingWritesTheFreshFileThenKeepsACopyThenReplacesSoClaudeJsonIsNeverMissing() throws {
+        let damaged = try seed("{ damaged (placeholder)")
+        var seen: [String] = []
+        let dir = self.dir!, file = self.file
+        let result = ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow, link: { src, dst in
+            XCTAssertEqual(try? Data(contentsOf: file), damaged, "still the damaged file")
+            let tmp = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(".tmp") }
+            XCTAssertEqual(tmp.count, 1, "the fresh file is written first")
+            if let name = tmp.first, let d = try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent(name))) as? [String: Any] {
+                XCTAssertTrue(ClaudeSettingsFile.showLockOn(d["showLock"]))
+            } else { XCTFail("no readable fresh file") }
+            seen.append("keep " + (dst as NSString).lastPathComponent)
+            return Darwin.link(src, dst)
+        }, moveIntoPlace: { tmp, to in
+            XCTAssertEqual(try? Data(contentsOf: file), damaged, "still there, still damaged")
+            XCTAssertEqual(try? Data(contentsOf: dir.appendingPathComponent("claude.json.damaged-20261209T155221Z")), damaged)
+            seen.append("replace")
+            return rename(tmp, to)
+        }, warn: warnings.add)
+        XCTAssertEqual(result, .replaced(keptAs: "claude.json.damaged-20261209T155221Z"))
+        XCTAssertEqual(seen, ["keep claude.json.damaged-20261209T155221Z", "replace"])
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true)
+        XCTAssertEqual(leftovers(), ["claude.json.damaged-20261209T155221Z", "claude.json.lock"], "no temporary file")
+        XCTAssertEqual(warnings.all, [])
+    }
+
+    /// Where the volume has hard links the kept copy is one (the very file that was claude.json); where it has none
+    /// (FAT and exFAT: link() is ENOTSUP) the bytes are copied into a new owner-only file.
+    func testTheKeptCopyIsAHardLinkWhereTheVolumeHasThemAndACopyWhereItDoesnt() throws {
+        _ = try seed("{ damaged (placeholder)")
+        let before = inode(file)
+        guard case .replaced(let kept) = ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow,
+                                                                            warn: warnings.add) else { return XCTFail("not replaced") }
+        XCTAssertEqual(inode(dir.appendingPathComponent(kept)), before, "linked: the same file, nothing copied")
+        XCTAssertNotEqual(inode(file), before, "claude.json is the fresh file")
+
+        let damaged = try seed("{ damaged again (placeholder)")
+        let old = inode(file)
+        let result = ClaudeSettingsFile.replaceDamaged(showLock: false, at: file, now: Self.fixedNow,
+                                                       link: { _, _ in errno = ENOTSUP; return -1 }, warn: warnings.add)
+        XCTAssertEqual(result, .replaced(keptAs: "claude.json.damaged-20261209T155221Z-2"))
+        let copied = dir.appendingPathComponent("claude.json.damaged-20261209T155221Z-2")
+        XCTAssertEqual(try Data(contentsOf: copied), damaged)
+        XCTAssertNotEqual(inode(copied), old, "a copy, not a link")
+        let mode = (try FileManager.default.attributesOfItem(atPath: copied.path)[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(mode, 0o600, "owner-only, as the file it copies")
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), false)
+        XCTAssertEqual(warnings.all, [])
+    }
+
+    func testATakenNameIsNeverWrittenOverAndNoFreeNameChangesNothing() throws {
+        let damaged = try seed("{ damaged (placeholder)")
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow,
+                                                         link: { _, _ in errno = EEXIST; return -1 }, warn: warnings.add), .failed)
+        XCTAssertEqual(try Data(contentsOf: file), damaged)
+        XCTAssertEqual(leftovers(), ["claude.json.lock"], "the fresh temporary file is gone again")
+        XCTAssertEqual(warnings.all.count, 1)
+        XCTAssertTrue(warnings.all[0].contains("couldn't find a free name"), warnings.all[0])
+    }
+
+    /// The put-back of the old order is gone: nothing is moved until the fresh file and the kept copy are on disk. A
+    /// copy that can't be kept changes nothing; a replace that fails leaves claude.json as the damaged file (and the
+    /// copy, which is the same bytes). (A fresh file that can't be written: the test above.)
+    func testAFailedKeepOrReplaceLeavesClaudeJsonAsItWas() throws {
+        let damaged = try seed("{ damaged (placeholder)")
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow,
+                                                         moveIntoPlace: { _, _ in errno = EBUSY; return -1 }, warn: warnings.add), .failed)
+        XCTAssertEqual(try Data(contentsOf: file), damaged)
+        XCTAssertTrue(ClaudeSettingsFile.isDamaged(at: file))
+        XCTAssertEqual(leftovers(), ["claude.json.damaged-20261209T155221Z", "claude.json.lock"], "no temporary file")
+        XCTAssertTrue(warnings.all.last?.contains("couldn't put the fresh claude.json in place") == true, "\(warnings.all)")
+
+        // No hard link here, and the damaged file can't be read to copy it.
+        chmod(file.path, 0o000)
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow,
+                                                         link: { _, _ in errno = ENOTSUP; return -1 }, warn: warnings.add), .failed)
+        chmod(file.path, 0o600)
+        XCTAssertEqual(try Data(contentsOf: file), damaged)
+        XCTAssertEqual(leftovers(), ["claude.json.damaged-20261209T155221Z", "claude.json.lock"], "nothing new")
+        XCTAssertTrue(warnings.all.last?.contains("couldn't keep a copy") == true, "\(warnings.all)")
+        XCTAssertEqual(warnings.all.count, 2)
+    }
+
+    /// A folder where claude.json should be can't be copied, so it is never replaced (moving it aside would leave
+    /// claude.json missing).
+    func testAFolderWhereClaudeJsonShouldBeIsLeftAsItIs() throws {
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: file.appendingPathComponent("placeholder"))
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow, warn: warnings.add), .failed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.appendingPathComponent("placeholder").path))
+        XCTAssertEqual(leftovers(), ["claude.json.lock"])
+        XCTAssertEqual(warnings.all.count, 1)
+        XCTAssertTrue(warnings.all[0].contains("is a folder"), warnings.all[0])
     }
 
     /// The doc's replace step, run by the Python reference as a second process, does what the launcher does.
@@ -401,6 +664,25 @@ final class SettingsFileLockTests: XCTestCase {
         _ = try seed("{ damaged again (placeholder)")
         XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow, warn: warnings.add),
                        .replaced(keptAs: "claude.json.damaged-20261209T155221Z-2"))
+    }
+
+    /// The doc's Python on a volume with no hard links (link() refused, as FAT and exFAT refuse it): it copies the
+    /// damaged file instead, and claude.json is still there, with the copy kept, when the fresh file replaces it.
+    func testThePythonReferenceCopiesWhereThereAreNoHardLinksAndNeverLeavesClaudeJsonMissing() throws {
+        let damaged = try seed("{ damaged (placeholder)")
+        let before = inode(file)
+        let child = try PythonChild.start(["replace-nolink", file.path, "20261209T155221Z"])
+        defer { child.stop() }
+        XCTAssertTrue(child.waitForExit(seconds: 30))
+        let said = child.output()
+        XCTAssertEqual(child.status, 0, said)
+        XCTAssertTrue(said.contains("before replace: claude.json there kept"), said)
+        XCTAssertTrue(said.contains("kept claude.json.damaged-20261209T155221Z"), said)
+        let kept = dir.appendingPathComponent("claude.json.damaged-20261209T155221Z")
+        XCTAssertEqual(try Data(contentsOf: kept), damaged)
+        XCTAssertNotEqual(inode(kept), before, "a copy, not a link")
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true)
+        XCTAssertEqual(leftovers(), ["claude.json.damaged-20261209T155221Z", "claude.json.lock"])
     }
 
     // MARK: - the write itself
@@ -485,6 +767,27 @@ final class PythonChild {
                 print("ok" if load(p) is not None else "missing", flush=True)
             except Unreadable:
                 print("unreadable", flush=True)
+    elif mode == "showlock":
+        for p in sys.argv[2:]:
+            try:
+                d = load(p)
+                print("on" if show_lock_on(d) else "off", "on" if show_lock_on(d["apps"]["placeholder-app"]) else "off", flush=True)
+            except Unreadable:
+                print("unreadable", flush=True)
+    elif mode == "replace-nolink":
+        import errno
+        def no_link(src, dst):
+            raise OSError(errno.ENOTSUP, "no hard links here (placeholder)")
+        os.link = no_link
+        real_replace = os.replace
+        def watched(src, dst):
+            kept = [n for n in os.listdir(os.path.dirname(dst)) if n.startswith(os.path.basename(dst) + ".damaged-")]
+            print("before replace:", "claude.json there" if os.path.exists(dst) else "claude.json missing",
+                  "kept" if kept else "nothing kept", flush=True)
+            real_replace(src, dst)
+        os.replace = watched
+        now = datetime.datetime.strptime(sys.argv[3], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+        print("kept", replace_damaged(path, True, now=now), flush=True)
     elif mode == "replace":
         on = sys.argv[3] == "on"
         now = datetime.datetime.strptime(sys.argv[4], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
@@ -566,8 +869,19 @@ final class SettingsFileLockDocTests: XCTestCase {
         XCTAssertTrue(reference.contains("return type(value) is int and value == 1"), "schema 1 is exactly the integer 1")
         XCTAssertTrue(reference.contains("os.O_RDWR | os.O_CREAT | _NOFOLLOW | _BINARY"), "the lock file: no links, binary")
         XCTAssertTrue(reference.contains("os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY"), "the temporary file: binary")
-        XCTAssertTrue(reference.contains("os.fsync(f.fileno())"), "flushed to disk before the replace")
+        XCTAssertTrue(reference.contains("_flush_to_disk(f.fileno())"), "flushed to disk before the replace")
+        XCTAssertTrue(reference.contains("fcntl.fcntl(fd, fcntl.F_FULLFSYNC)"), "macOS: onto the disk itself")
+        XCTAssertTrue(reference.contains(#"text = raw.decode("utf-8")"#), "strict UTF-8, then parsed")
+        XCTAssertTrue(reference.contains(#"raw.startswith(b"\xef\xbb\xbf")"#), "a BOM is damaged")
         XCTAssertTrue(reference.contains("def replace_damaged("))
+        // The replace order: the fresh file, then a kept copy, then the replace (claude.json is never missing).
+        let replace = String(reference[reference.range(of: "def replace_damaged(")!.lowerBound...])
+        let fresh = replace.range(of: "tmp = _write_temp(")?.lowerBound
+        let keep = replace.range(of: "_keep_copy(path, kept)")?.lowerBound
+        let move = replace.range(of: "_replace_with(tmp, path)")?.lowerBound
+        XCTAssertNotNil(fresh); XCTAssertNotNil(keep); XCTAssertNotNil(move)
+        if let fresh, let keep, let move { XCTAssertTrue(fresh < keep && keep < move, "fresh, keep, replace") }
+        XCTAssertFalse(replace.contains("os.rename("), "nothing is moved aside")
         XCTAssertEqual(SettingsFileLock.retryEvery, 0.020)
         XCTAssertEqual(SettingsFileLock.defaultWait, 2)
     }

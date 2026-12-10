@@ -505,7 +505,7 @@ struct SettingsView: View {
                         .tint(.selectorBlue)
                     Button(openingBackup ? "Opening\u{2026}" : "Restore all apps\u{2026}") { startRestore() }
                         .tint(.selectorBlue)
-                        .disabled(state.showLock || state.batchRunning || openingBackup)
+                        .disabled(state.installsLocked || state.batchRunning || openingBackup)
                 }
                 if openingBackup {
                     HStack(spacing: 8) {
@@ -523,8 +523,9 @@ struct SettingsView: View {
                 Text("Save every app's settings, and this launcher's, in one backup \u{2014} then restore them here or on a new show computer.")
                     .font(JBFont.small).foregroundStyle(Color.jbText2)
                     .fixedSize(horizontal: false, vertical: true)
-                if state.showLock {
-                    Text("Restoring waits until show lock is off.").font(JBFont.small).foregroundStyle(Color.jbInfo)
+                if let note = state.installsLockedNote(showLock: "Restoring waits until show lock is off.") {
+                    Text(note).font(JBFont.small).foregroundStyle(Color.jbInfo)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let e = restoreError {
                     Text(e).font(JBFont.small).foregroundStyle(Color.jbDanger)
@@ -567,9 +568,10 @@ struct SettingsView: View {
         GroupBox(label: panelLabel("Install location", "folder")) {
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("Install apps to the Applications folder", isOn: $installToApplications)
-                    .disabled(state.showLock)   // moving installed apps is paused under show lock
-                if state.showLock {
-                    Text("Paused while show lock is on.").font(JBFont.small).foregroundStyle(Color.jbInfo)
+                    .disabled(state.installsLocked)   // moving installed apps is paused under show lock
+                if let note = state.installsLockedNote(showLock: "Paused while show lock is on.") {
+                    Text(note).font(JBFont.small).foregroundStyle(Color.jbInfo)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Text("Off: apps stay inside the launcher. On: each installed app is placed in your Applications folder, so you can also open it from Launchpad or Spotlight without this launcher.")
                     .font(JBFont.small).foregroundStyle(Color.jbText2)
@@ -661,6 +663,7 @@ struct SettingsView: View {
 
     private func startRestore() {
         restoreError = nil
+        guard !state.blockedByLock("restore all") else { return }   // show lock, or claude.json damaged (read afresh)
         let panel = NSOpenPanel()
         panel.title = "Restore All Apps"
         panel.allowedContentTypes = [SuiteBackup.bundleType]

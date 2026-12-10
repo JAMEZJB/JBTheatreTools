@@ -311,18 +311,136 @@ public sealed class BackupInterruptTests : IDisposable
         AssertNothingWritten(dest, i);
     }
 
+    // ── An exit at once ───────────────────────────────────────────────────────────────────────────
+
+    /// <summary>The app's result file is tracked while the run is going (so an exit at once can remove it), and no
+    /// longer once the run has removed it itself.</summary>
+    [Fact]
+    public async Task TheRunTracksItsResultFile()
+    {
+        var exe = Script("slow-result-app",
+            "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in --result) out=\"$2\"; shift;; esac\n  shift\ndone\n" +
+            "printf '{}' > \"$out\"\nsleep 30\n",
+            "@echo off\n:loop\nif \"%~1\"==\"\" goto done\nif \"%~1\"==\"--result\" set out=%~2\nshift\ngoto loop\n:done\n" +
+            ">\"%out%\" echo {}\nping -n 30 127.0.0.1 >nul\n");
+        var running = new RunningChild();
+        var run = Task.Run(() => SettingsCli.RunAsync(exe, new[] { "--settings-describe" }, null, TimeSpan.FromSeconds(60), running));
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (running.RunningFor() == null && DateTime.UtcNow < deadline) await Task.Delay(20);
+        var result = Assert.Single(running.Files);
+        Assert.StartsWith("jbtt-result-", Path.GetFileName(result));
+        Assert.True(running.Stop());
+        await run.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Empty(running.Files);
+        Assert.False(File.Exists(result));
+    }
+
+    /// <summary>An exit at once removes the result file of the app it stopped (Environment.Exit never reaches the run's
+    /// own removal).</summary>
+    [Fact]
+    public void AnExitAtOnceRemovesTheAppsResultFile()
+    {
+        using var i = new BackupInterrupt(_scratch);
+        var result = Path.Combine(_dir, "jbtt-result-placeholder.json");
+        File.WriteAllText(result, "{}");
+        i.Child.Track(result);
+        Assert.Equal(CommandInterrupt.Action.StopSoon, i.Press());
+        Assert.Equal(CommandInterrupt.Action.ExitNow, i.Press());
+        Assert.True(i.Act(CommandInterrupt.Action.ExitNow));
+        Assert.False(File.Exists(result));
+    }
+
+    // ── The finished file and a late Ctrl+C ───────────────────────────────────────────────────────
+
+    [Fact]
+    public void ACtrlCAfterTheFileTookItsNameSaysItWasWritten()
+    {
+        using var i = new BackupInterrupt(_scratch);
+        var tmp = Path.Combine(_dir, "placeholder.tmp");
+        var dest = Path.Combine(_dir, "suite.jbtt-backup");
+        File.WriteAllText(tmp, "placeholder");
+        Assert.True(i.Place(() => File.Move(tmp, dest)));
+        Assert.True(i.Placed);
+        Assert.Equal(CommandInterrupt.Action.StopSoon, i.Press());
+        Assert.Equal("The backup was already written; finishing.", i.Notice(CommandInterrupt.Action.StopSoon));
+        Assert.Equal(CommandInterrupt.Action.ExitNow, i.Press());
+        Assert.Equal(BackupInterrupt.WrittenAnyway, i.Notice(CommandInterrupt.Action.ExitNow));
+        Assert.True(i.Act(CommandInterrupt.Action.ExitNow));
+        Assert.Equal("placeholder", File.ReadAllText(dest));   // the written file stays
+    }
+
+    [Fact]
+    public void ACtrlCWhileTheFileTakesItsNameWaitsForIt()
+    {
+        using var i = new BackupInterrupt(_scratch);
+        Task<CommandInterrupt.Action>? press = null;
+        Assert.True(i.Place(() =>
+        {
+            press = Task.Run(i.Press);
+            Assert.False(press.Wait(300), "the Ctrl+C didn't wait for the file to take its name");
+        }));
+        Assert.True(press!.Wait(5000));
+        Assert.Equal(CommandInterrupt.Action.StopSoon, press.Result);
+        Assert.Equal(BackupInterrupt.WrittenAnyway, i.Notice(CommandInterrupt.Action.ExitNow));
+    }
+
+    [Fact]
+    public void NoFileTakesItsNameAfterACtrlC()
+    {
+        using var i = new BackupInterrupt(_scratch);
+        i.Press();
+        bool moved = false;
+        Assert.False(i.Place(() => moved = true));
+        Assert.False(moved);
+        Assert.False(i.Placed);
+        Assert.Equal("Stopped. The unfinished backup was removed; no backup file was written.", i.Notice(CommandInterrupt.Action.ExitNow));
+    }
+
+    [Fact]
+    public async Task ABackupWrittenBeforeACtrlCStays()
+    {
+        var dest = Path.Combine(_dir, "suite.jbtt-backup");
+        using var i = new BackupInterrupt(_scratch);
+        await BackUp(Chosen("a"), false, dest, i, (_, _) => { });
+        Assert.True(i.Placed);
+        i.Press();
+        Assert.Equal(CommandInterrupt.Action.ExitNow, i.Press());
+        Assert.Equal(BackupInterrupt.WrittenAnyway, i.Notice(CommandInterrupt.Action.ExitNow));
+        Assert.True(i.Act(CommandInterrupt.Action.ExitNow));
+        Assert.True(File.Exists(dest));
+    }
+
     private static string ThisFile([CallerFilePath] string path = "") => path;
 
+    /// <summary>The command's steps, read with comments taken out (<see cref="CSharpSource"/>), so a step that is only
+    /// commented out fails.</summary>
     [Fact]
     public void TheCommandIsWiredToTheseSteps()
     {
         var win = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
-        var cli = File.ReadAllText(Path.Combine(win, "CliBackup.cs"));
-        foreach (var wired in new[] { "new BackupInterrupt(scratch)", "SuiteBackup.ProbeAsync(t, interrupt.Child)", "interrupt: interrupt)",
-                                      "catch (BackupStoppedException stop)", "return BackupInterrupt.ExitCode;", "pass, !noSecrets, interrupt.Child)",
-                                      "if (interrupt.Act(action)) Environment.Exit(RestoreInterrupt.ExitCode);" })
-            Assert.Contains(wired, cli);
-        var core = File.ReadAllText(Path.Combine(win, "Core", "SuiteBackup.cs"));
-        Assert.Contains("if (OperatingSystem.IsWindows()) psi.CreateNewProcessGroup = true;", core);
+        var cli = CSharpSource.Read(Path.Combine(win, "CliBackup.cs"));
+        var backUpAll = cli.Member("async Task<int> BackUpAllCommandAsync()")!;
+        // Ctrl+C is the command's from the moment the interrupt exists until the command ends.
+        Assert.True(backUpAll.Contains("using var interrupt = new BackupInterrupt(scratch); var onCancel = CtrlC(interrupt); Console.CancelKeyPress += onCancel;"));
+        Assert.True(backUpAll.Contains("finally { Console.CancelKeyPress -= onCancel; interrupt.CleanUp(); }"));
+        foreach (var wired in new[] { "SuiteBackup.ProbeAsync(t, interrupt.Child)", "interrupt: interrupt)", "catch (BackupStoppedException stop)",
+                                      "return BackupInterrupt.ExitCode;" })
+            Assert.True(backUpAll.Contains(wired), wired);
+        Assert.True(cli.Contains("SuiteBackup.RestoreAppAsync(opened.PathOf(app.File), t.Slots, pass, !noSecrets, interrupt.Child)"));
+        var ctrlC = cli.Member("private static ConsoleCancelEventHandler CtrlC(CommandInterrupt interrupt)")!;
+        Assert.True(ctrlC.Contains("e.Cancel = true; var action = interrupt.Press(); Console.Error.WriteLine(interrupt.Notice(action)); if (interrupt.Act(action)) Environment.Exit(RestoreInterrupt.ExitCode);"));
+
+        var core = CSharpSource.Read(Path.Combine(win, "Core", "SuiteBackup.cs"));
+        var run = core.Member("public static async Task<CliRun> RunAsync(")!;
+        int group = run.IndexOf("if (OperatingSystem.IsWindows()) psi.CreateNewProcessGroup = true;");
+        int track = run.IndexOf("child?.Track(result);");
+        int start = run.IndexOf("RunTrackedAsync(psi, passphrase, result, timeout, child)");
+        Assert.True(group >= 0, "the app no longer starts in a process group of its own");
+        Assert.True(track > group && start > track, "the result file is tracked before the app starts");
+        Assert.True(run.Contains("finally { SuiteBackup.TryDelete(result); child?.Untrack(result); }"));
+        Assert.True(core.Member("public bool Act(Action action)")!.Contains("case Action.ExitNow: Child.Stop(); BeforeExit(); CleanUp(); return true;"));
+        Assert.True(core.Member("public void CleanUp()")!.Contains("extra.AddRange(Child.Files);"));
+        Assert.True(core.Member("public static void Write(string staging, string dest, CommandInterrupt? interrupt = null)")!
+            .Contains("else if (!interrupt.Place(() => File.Move(tmp, dest, overwrite: true))) throw new OperationCanceledException(interrupt.Token);"));
     }
 }

@@ -25,6 +25,12 @@ class KeptLedger(
     private val unsaved = ConcurrentHashMap<String, KeptBuild>()
 
     /**
+     * Held while an unanswered removal's record is re-written and while a late answer drops one, so the two never
+     * interleave (a late "not removed" between the two would otherwise leave a record waiting for an answer that came).
+     */
+    private val awaitingLock = Any()
+
+    /**
      * The record written just before the removal is asked. False when it couldn't be written: then nothing may be
      * removed (a launcher stopped mid-way would leave the app gone and no record of the checked build).
      */
@@ -55,11 +61,27 @@ class KeptLedger(
     fun afterOutcome(plan: SafeReinstall.Plan, kind: String, outcome: SafeReinstall.Outcome) {
         when (outcome) {
             is SafeReinstall.Outcome.NotInstalled -> keep(plan, kind, outcome.staged, outcome.reason, awaitingRemoval = false)
-            is SafeReinstall.Outcome.Unanswered -> keep(plan, kind, outcome.staged, outcome.reason, awaitingRemoval = true)
+            is SafeReinstall.Outcome.Unanswered -> stillAwaiting(plan, kind, outcome)
             // Installed, Kept and Lost: the build was discarded, and its record with it ([drop]).
             else -> Unit
         }
     }
+
+    /**
+     * Android hasn't answered the removal: the record written before it was asked takes the outcome's reason, unless
+     * a late answer has already dropped that record and its build (a "not removed" that came in the meantime). Then
+     * nothing is written: a record put back would wait for an answer that has come, for a build that's gone. False
+     * when nothing was written.
+     */
+    private fun stillAwaiting(plan: SafeReinstall.Plan, kind: String, outcome: SafeReinstall.Outcome.Unanswered): Boolean =
+        synchronized(awaitingLock) {
+            val fileName = outcome.staged.file.name
+            if (all().none { it.appId == plan.appId && it.fileName == fileName && it.awaitingRemoval }) {
+                log("reinstall ${plan.appId}: Android answered the removal before its record was updated; nothing is kept")
+                return false
+            }
+            keep(plan, kind, outcome.staged, outcome.reason, awaitingRemoval = true)
+        }
 
     /** The build [fileName] was deleted: its record goes too. */
     fun drop(fileName: String) {
@@ -84,8 +106,9 @@ class KeptLedger(
      * A late "not removed" with the app still there: the record of THAT attempt (its build [fileName]) is dropped
      * with its build. A newer attempt's record is never touched.
      */
-    fun dropAwaiting(appId: String, fileName: String) {
+    fun dropAwaiting(appId: String, fileName: String): Unit = synchronized(awaitingLock) {
         all().firstOrNull { it.appId == appId && it.fileName == fileName && it.awaitingRemoval }?.let(::discard)
+        Unit
     }
 
     /** Every kept build: the records on disk, with any that couldn't be written in their place. Oldest first. */

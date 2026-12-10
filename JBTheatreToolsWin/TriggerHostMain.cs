@@ -55,7 +55,9 @@ internal static class TriggerHostMain
                 return showLock.Warning(s.ShowLock, ClaudeSettingsFile.SuiteShowLock(), s.SharedShowLockWaiting,
                                         ClaudeSettingsFile.IsDamaged());
             },
-            appsShowLock: () => ClaudeSettingsFile.SuiteShowLock() == true);
+            // A damaged claude.json counts as show lock on for the apps (fail closed), and the status says it's damaged.
+            appsShowLock: () => ClaudeSettingsFile.AppsShowLockOn(),
+            claudeSettingsDamaged: () => ClaudeSettingsFile.IsDamaged());
         // The token is read again on every pass (a change made in the window applies at once).
         string Token() { var t = HeadlessTrigger.Word(TokenStore.LoadTriggerToken); Log.RegisterSecret(t); return t; }
         var trigger = new LauncherTrigger(host,

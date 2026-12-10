@@ -390,6 +390,26 @@ public sealed class RunningChild
     private readonly object _lock = new();
     private Action? _stop;
     private DateTime? _since;
+    private readonly List<string> _files = new();
+
+    /// <summary>A file the app run writes (its result) until the run has removed it: an exit at once
+    /// (<see cref="CommandInterrupt.Act"/>) removes it too, after stopping the app.</summary>
+    public void Track(string path)
+    {
+        lock (_lock) _files.Add(path);
+    }
+
+    /// <summary>The run has removed <paramref name="path"/> itself.</summary>
+    public void Untrack(string path)
+    {
+        lock (_lock) _files.Remove(path);
+    }
+
+    /// <summary>The files tracked now.</summary>
+    public IReadOnlyList<string> Files
+    {
+        get { lock (_lock) return _files.ToList(); }
+    }
 
     /// <summary>An app started; <paramref name="stop"/> stops it (and waits for it to go).</summary>
     public void Began(Action stop, DateTime? at = null)
@@ -445,6 +465,7 @@ public abstract class CommandInterrupt : IDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly List<string> _extra = new();
     private int _presses;
+    private bool _placed;
 
     protected CommandInterrupt(string folder) { Folder = folder; }
 
@@ -484,11 +505,36 @@ public abstract class CommandInterrupt : IDisposable
                 return false;
             case Action.ExitNow:
                 Child.Stop();
+                BeforeExit();
                 CleanUp();
                 return true;
             default:
                 return false;
         }
+    }
+
+    /// <summary>Called by an exit at once, after the app running now is stopped and before the folder is removed: what
+    /// must stop writing into the folder first.</summary>
+    protected virtual void BeforeExit() { }
+
+    /// <summary>The finished file takes its name (<paramref name="place"/>, one rename), or not at all: false, and
+    /// nothing is placed, once a Ctrl+C has come. Once it has begun a Ctrl+C waits for it, so the file is never left
+    /// half-placed, and the notice that follows says the file was written (<see cref="Placed"/>).</summary>
+    public bool Place(System.Action place)
+    {
+        lock (Lock)
+        {
+            if (IsCancelled) return false;
+            place();
+            _placed = true;
+            return true;
+        }
+    }
+
+    /// <summary>The finished file has taken its name.</summary>
+    public bool Placed
+    {
+        get { lock (Lock) return _placed; }
     }
 
     /// <summary>A file outside the folder that <see cref="CleanUp"/> removes too (a backup's temporary file next to its
@@ -504,6 +550,7 @@ public abstract class CommandInterrupt : IDisposable
     {
         List<string> extra;
         lock (Lock) extra = _extra.ToList();
+        extra.AddRange(Child.Files);   // the running app's result file (its run never reaches its own removal on an exit at once)
         for (int i = 0; i < 20; i++)
         {
             try { if (Directory.Exists(Folder)) Directory.Delete(Folder, true); }
@@ -535,9 +582,24 @@ public sealed class RestoreInterrupt : CommandInterrupt
     /// <summary>How long an app's restore may run before a second Ctrl+C stops it.</summary>
     public static readonly TimeSpan Patience = TimeSpan.FromSeconds(30);
 
+    /// <summary>How long a second Ctrl+C waits for the opening to stop before it removes the folder anyway.</summary>
+    public static readonly TimeSpan OpeningStops = TimeSpan.FromSeconds(10);
+
     private bool _restoring;
+    private readonly ManualResetEventSlim _notOpening = new(true);
 
     public RestoreInterrupt(string folder) : base(folder) { }
+
+    /// <summary>The backup is being opened into the folder (<see cref="EndOpening"/> when that has stopped, whatever
+    /// it came to).</summary>
+    public void BeginOpening() => _notOpening.Reset();
+
+    /// <summary>The opening has stopped: it writes nothing more into the folder.</summary>
+    public void EndOpening() => _notOpening.Set();
+
+    /// <summary>A second Ctrl+C while opening: the opening, already told to stop, stops at its next step and removes what
+    /// it unpacked; the folder goes only after that, so nothing it was still writing is left behind.</summary>
+    protected override void BeforeExit() => _notOpening.Wait(OpeningStops);
 
     /// <summary>Apps are about to be restored: from now on a second Ctrl+C no longer ends the command at once. False
     /// when a Ctrl+C already came (nothing is restored then).</summary>
@@ -598,9 +660,17 @@ public sealed class BackupInterrupt : CommandInterrupt
             .Concat(launcher ? new[] { new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName, LineState.Skipped, new() { NotReached }) }
                              : Array.Empty<BackupLine>());
 
-    public override string Notice(Action action) => action == Action.ExitNow
-        ? "Stopped. The unfinished backup was removed; no backup file was written."
-        : "Stopping after the app being backed up now… (Ctrl+C again to stop at once)";
+    public const string WrittenAnyway = "Stopped. The backup was written: it was already finished. Its temporary files were removed.";
+
+    /// <summary>A Ctrl+C that comes once the file has taken its name (<see cref="CommandInterrupt.Place"/>) says so:
+    /// the file stays.</summary>
+    public override string Notice(Action action)
+    {
+        if (Placed) return action == Action.ExitNow ? WrittenAnyway : "The backup was already written; finishing.";
+        return action == Action.ExitNow
+            ? "Stopped. The unfinished backup was removed; no backup file was written."
+            : "Stopping after the app being backed up now… (Ctrl+C again to stop at once)";
+    }
 }
 
 /// <summary><c>--backup-all</c> stopped by Ctrl+C: what each part came to, and how many apps' exports ran.</summary>
@@ -948,7 +1018,10 @@ public sealed record BundleManifest(string Created, JsonObject Source, string La
     {
         if (SuiteBackup.ParseObject(data) is not { } d || SuiteBackup.Str(d["format"]) != SuiteBackup.BundleFormat)
             throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup);
-        if (SuiteBackup.Int(d["schema"]) is not { } schema || schema > SuiteBackup.BundleSchema)
+        // Exactly the whole number 1 opens: a number that isn't whole, true, text or none is no backup of ours (as on the
+        // Mac); a bigger one is a newer launcher's.
+        if (SuiteBackup.Int(d["schema"]) is not { } schema || schema < 1) throw new SuiteBackup.Failure(SuiteBackup.FailureKind.NotABackup);
+        if (schema > SuiteBackup.BundleSchema)
             throw new SuiteBackup.Failure(SuiteBackup.FailureKind.Newer, "This backup was made by a newer JB Theatre Tools. Update it, then restore.");
         var apps = new List<BundleApp>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -1203,8 +1276,8 @@ public static class SuiteBundle
                     interrupt?.Token.ThrowIfCancellationRequested();
                     zip.CreateEntryFromFile(f, Path.GetFileName(f), CompressionLevel.Optimal);
                 }
-            interrupt?.Token.ThrowIfCancellationRequested();
-            File.Move(tmp, dest, overwrite: true);
+            if (interrupt == null) File.Move(tmp, dest, overwrite: true);
+            else if (!interrupt.Place(() => File.Move(tmp, dest, overwrite: true))) throw new OperationCanceledException(interrupt.Token);
         }
         finally { SuiteBackup.TryDelete(tmp); }
     }
@@ -1506,6 +1579,19 @@ public static class SettingsCli
         // A windowed Windows build may start without a usable stdin; the suite's module then reads the same value from
         // this variable (never from the command line, which other users can see).
         if (passphrase is { Length: > 0 } && OperatingSystem.IsWindows()) psi.Environment["JBTT_SETTINGS_PASSPHRASE"] = passphrase;
+        // Tracked before the app can write it, so an exit at once removes it too (this run's own removal never comes then).
+        child?.Track(result);
+        try { return await RunTrackedAsync(psi, passphrase, result, timeout, child).ConfigureAwait(false); }
+        finally
+        {
+            SuiteBackup.TryDelete(result);
+            child?.Untrack(result);
+        }
+    }
+
+    private static async Task<CliRun> RunTrackedAsync(ProcessStartInfo psi, string? passphrase, string result, TimeSpan timeout,
+                                                      RunningChild? child)
+    {
         Process p;
         try { p = Process.Start(psi) ?? throw new InvalidOperationException("It didn't start."); }
         catch (Exception ex) { return new CliRun(null, null, false, ex.Message); }
@@ -1610,5 +1696,195 @@ public static class SettingsCli
             return new ImportOutcome(ImportState.AppOpen, new(), new(), false, false, r.Message ?? "Quit the app, then restore its settings.");
         if ((r.TimedOut && r.Result == null) || LooksUnsupported(r)) return ImportOutcome.Unsupported();
         return new ImportOutcome(ImportState.Failed, new(), new(), false, false, Err(r));
+    }
+}
+
+/// <summary>Restore all's run in the window (Settings → "Restore all apps…"): the review's choices, what each run did,
+/// and Try Again, which re-runs only what hasn't finished. <see cref="StepOf"/> is what the next run does with each app,
+/// and both the run and <see cref="NeedsPassphrase"/> go by it, so the passphrase is asked for exactly when the next run
+/// will open protected passwords. The window gives the real effects (<see cref="Effects"/>); tests give stand-ins. The
+/// same on the Mac (<c>RestoreAllModel</c> in BackupViews.swift).</summary>
+public sealed class RestoreAllRun
+{
+    /// <summary>One app in the backup, and the review's choice for it.</summary>
+    public sealed class Part
+    {
+        public required BundleApp App { get; init; }
+        public required string File { get; init; }
+        public required SuiteBundle.AppFileInfo Info { get; init; }
+        /// <summary>It is in this launcher's list.</summary>
+        public bool InList { get; init; }
+        public string? ListName { get; init; }
+        public BackupTarget? Target { get; set; }
+        public bool Chosen { get; set; } = true;
+        public bool InstallFirst { get; set; } = true;
+        public bool Open { get; set; }
+        public string Id => App.Id;
+        public string Name => ListName ?? App.Name;
+    }
+
+    public enum Step
+    {
+        /// <summary>Restored, failed or skipped by an earlier run: never run again.</summary>
+        Finished,
+        NotChosen,
+        /// <summary>Its part of the backup can't be read (or is another app's).</summary>
+        Unreadable,
+        NotInList,
+        /// <summary>Not installed here, and Skip chosen.</summary>
+        Skipped,
+        /// <summary>Not installed here: installed first, then restored.</summary>
+        Install,
+        Restore,
+    }
+
+    /// <summary>What a run does outside the window's state.</summary>
+    /// <param name="Install">Installs the app and returns what is installed now (null: it couldn't be).</param>
+    /// <param name="IsOpen">One of its installed editions is running.</param>
+    /// <param name="VerifyLauncher">Throws <see cref="SuiteBackup.Failure"/> when the passphrase is wrong or missing for
+    /// the launcher's own sealed passwords (nothing has changed then).</param>
+    /// <param name="RestoreLauncher">Restores the launcher's own settings and says how it went.</param>
+    /// <param name="Say">The progress line.</param>
+    public sealed record Effects(
+        Func<Part, Task<BackupTarget?>> Install,
+        Func<BackupTarget, bool> IsOpen,
+        Func<Part, BackupTarget, string?, bool, Task<ImportOutcome>> RestoreApp,
+        Action<string?, bool> VerifyLauncher,
+        Func<string?, bool, BackupLine> RestoreLauncher,
+        Action<string> Say,
+        Action<string> Log);
+
+    public enum Result
+    {
+        /// <summary>A passphrase was refused before anything ran this time: the review stays.</summary>
+        Refused,
+        /// <summary>A passphrase was refused part-way: the results show, with the error and Try Again.</summary>
+        Stopped,
+        Done,
+    }
+
+    private readonly HashSet<string> _finished = new(StringComparer.Ordinal);
+
+    public RestoreAllRun(IEnumerable<Part> parts, LauncherSettings.Info? launcherInfo)
+    {
+        Parts = parts.ToList();
+        LauncherInfo = launcherInfo;
+        LauncherChosen = launcherInfo != null;
+    }
+
+    public IReadOnlyList<Part> Parts { get; }
+    public LauncherSettings.Info? LauncherInfo { get; }
+    public bool LauncherChosen { get; set; }
+    public bool RestoreSecrets { get; set; } = true;
+    public List<BackupLine> Lines { get; } = new();
+    /// <summary>The refused passphrase's message, until the next run.</summary>
+    public string? PassError { get; private set; }
+
+    public Step StepOf(Part p)
+    {
+        if (_finished.Contains(p.Id)) return Step.Finished;
+        if (!p.Chosen) return Step.NotChosen;
+        if (!p.Info.Readable || p.Info.AppId != p.Id) return Step.Unreadable;
+        if (!p.InList) return Step.NotInList;
+        if (p.Target == null) return p.InstallFirst ? Step.Install : Step.Skipped;
+        return Step.Restore;
+    }
+
+    /// <summary>The next run restores this app's settings.</summary>
+    public bool Restores(Part p) => StepOf(p) is Step.Install or Step.Restore;
+
+    /// <summary>The launcher's own settings are ticked and haven't been restored yet.</summary>
+    public bool LauncherPending => LauncherChosen && LauncherInfo != null && !_finished.Contains(SuiteBackup.LauncherId);
+
+    /// <summary>The next run will open passwords locked with the passphrase: an app it will really restore, or the
+    /// launcher's own settings while they are still to do, with saved passwords restored.</summary>
+    public bool NeedsPassphrase => RestoreSecrets &&
+        (Parts.Any(p => Restores(p) && p.Info.Protected) || (LauncherPending && LauncherInfo?.Protected == true));
+
+    public bool HasSecrets => Parts.Any(p => p.Chosen && p.Info.HasSecrets) || (LauncherChosen && LauncherInfo?.HasSecrets == true);
+
+    public bool HasRetry => Lines.Any(l => l.State == LineState.Retry);
+    /// <summary>The results offer Try Again: an app waits to be retried, or a passphrase was refused.</summary>
+    public bool CanTryAgain => HasRetry || PassError != null;
+    /// <summary>The results show the passphrase field whenever Try Again needs it, not only after a refused one.</summary>
+    public bool AsksPassphraseAgain => CanTryAgain && (NeedsPassphrase || PassError != null);
+    /// <summary>Restore (or Try Again) can be pressed, show lock aside.</summary>
+    public bool Ready(string typed) => (LauncherChosen || Parts.Any(p => p.Chosen)) && (!NeedsPassphrase || typed.Length > 0);
+
+    private void SetLine(BackupLine line)
+    {
+        int i = Lines.FindIndex(l => l.Id == line.Id);
+        if (i >= 0) Lines[i] = line; else Lines.Add(line);
+        if (line.State != LineState.Retry) _finished.Add(line.Id);
+    }
+
+    /// <summary>One Restore or Try Again with <paramref name="pass"/> (null: none typed). The caller clears the typed
+    /// passphrase after every attempt.</summary>
+    public async Task<Result> RunAsync(string? pass, Effects fx)
+    {
+        PassError = null;
+        bool secrets = RestoreSecrets;
+        // A wrong passphrase stops before anything changes (checked on the launcher's own sealed passwords).
+        if (LauncherPending)
+        {
+            try { fx.VerifyLauncher(pass, secrets); }
+            catch (SuiteBackup.Failure ex) { PassError = ex.Message; return Result.Refused; }
+        }
+        foreach (var p in Parts) p.Open = p.Target != null && fx.IsOpen(p.Target);
+        foreach (var p in Parts)
+        {
+            switch (StepOf(p))
+            {
+                case Step.Finished or Step.NotChosen:
+                    continue;
+                case Step.Unreadable:
+                    SetLine(new BackupLine(p.Id, p.Name, LineState.Failed, new() { "this part of the backup can't be read" }));
+                    continue;
+                case Step.NotInList:
+                    SetLine(new BackupLine(p.Id, p.Name, LineState.Skipped, new() { "it isn't in this launcher's list" }));
+                    continue;
+                case Step.Skipped:
+                    SetLine(new BackupLine(p.Id, p.Name, LineState.Skipped, new() { "not installed here" }));
+                    continue;
+                case Step.Install:
+                    fx.Say($"Installing {p.Name}…");
+                    p.Target = await fx.Install(p);
+                    if (p.Target == null)
+                    {
+                        SetLine(new BackupLine(p.Id, p.Name, LineState.Failed,
+                            new() { "it couldn't be installed. Install it from the list, then restore again." }));
+                        continue;
+                    }
+                    break;
+            }
+            var target = p.Target!;
+            if (fx.IsOpen(target))
+            {
+                p.Open = true;
+                SetLine(new BackupLine(p.Id, p.Name, LineState.Retry, new() { "it's open. Quit it, then press Try Again." }));
+                continue;
+            }
+            fx.Say($"Restoring {p.Name}…");
+            var outcome = await fx.RestoreApp(p, target, pass, secrets);
+            if (outcome.State == ImportState.Passphrase)
+            {
+                // Nothing changed for this app: the error shows under the field.
+                PassError = outcome.Message ?? "That passphrase doesn't open this backup.";
+                return Lines.Count > 0 ? Result.Stopped : Result.Refused;
+            }
+            fx.Log($"restore {p.Id}: {outcome.State}");
+            if (outcome.State == ImportState.AppOpen)
+            {
+                SetLine(new BackupLine(p.Id, p.Name, LineState.Retry, new() { "it's open. Quit it, then press Try Again." }));
+                continue;
+            }
+            SetLine(SuiteBackup.Line(p.Id, p.Name, outcome));
+        }
+        if (LauncherPending)
+        {
+            fx.Say("Restoring JB Theatre Tools…");
+            SetLine(fx.RestoreLauncher(pass, secrets));
+        }
+        return Result.Done;
     }
 }

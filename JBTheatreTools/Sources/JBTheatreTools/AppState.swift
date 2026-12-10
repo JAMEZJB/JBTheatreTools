@@ -2480,9 +2480,14 @@ final class AppState: ObservableObject {
 
     /// Apps whose own Show lock is on in claude.json (a row pill; Update All and automatic updates leave them alone),
     /// with a switch still being written shown as asked and a lock-on that couldn't be written still counted as on.
-    @Published private(set) var lockedApps: Set<String> = []
+    /// While claude.json can't be read every app counts as show-locked (fail closed, as the apps take it), and each row
+    /// says why.
+    @Published private(set) var appLocks = AppShowLockWrites.Locks()
 
-    func isAppLocked(_ id: String) -> Bool { lockedApps.contains(id) }
+    func isAppLocked(_ id: String) -> Bool { appLocks.contains(id) }
+
+    /// Why a row's app counts as show-locked when it isn't its own switch, or nil.
+    func appLockNote(_ id: String) -> String? { appLocks.note }
 
     /// The app details' "Show lock" switch: this app only, shared with the app's own switch and Stagehand. Written off
     /// the main thread; a write that fails is said in the lock banner, with Retry.
@@ -2495,12 +2500,13 @@ final class AppState: ObservableObject {
         AppLog.shared.log("show lock for \(id) \(on ? "on" : "off")")
     }
 
-    /// `lockedApps` from claude.json and the app switches still waiting; the banner follows.
-    private func refreshLockedApps(file: Set<String>? = nil) {
-        let file = file ?? ClaudeSettingsFile.appShowLocks()
-        appLockWrites.reconcile(file)
-        let apps = appLockWrites.effective(file)
-        if apps != lockedApps { lockedApps = apps; bumpRows() }
+    /// `appLocks` from claude.json and the app switches still waiting; the banner follows.
+    private func refreshLockedApps() {
+        let locks = appLockWrites.locks(ClaudeSettingsFile.appShowLocks())
+        if locks.everyApp && !appLocks.everyApp {
+            AppLog.shared.warn("show-lock", "claude.json can't be read: every app counts as show-locked (no automatic updates, left out of Update All)")
+        }
+        if locks != appLocks { appLocks = locks; bumpRows() }
         syncShowLockWarning()
     }
 
@@ -2511,19 +2517,23 @@ final class AppState: ObservableObject {
     private let appLockWrites = AppShowLockWrites.claudeFile()
 
     /// "Launcher locked. Couldn't turn on show lock for apps." (or the unlock twin) while claude.json couldn't be written,
-    /// and the same for an app's own switch; nil when the apps see what the launcher does. The lock banner shows it with
-    /// Retry.
+    /// and the same for an app's own switch; "Claude's settings file is damaged, so show lock is treated as on for apps."
+    /// while claude.json is damaged and nothing waits; nil when the apps see what the launcher does
+    /// (`SharedShowLock.banner`). The lock banner shows it.
     @Published private(set) var showLockWarning: String?
-    /// claude.json is damaged and a show lock write waits on it: the lock banner offers "Replace damaged file".
+    /// claude.json is damaged (as last read, at start and whenever the window comes forward), or a show lock write waits
+    /// on a damaged file: the lock banner offers "Replace Damaged File".
     @Published private(set) var claudeFileDamaged = false
+    /// A show lock write waits (the launcher's, or an app's own switch): the lock banner offers Retry.
+    @Published private(set) var showLockRetry = false
 
     private func syncShowLockWarning() {
-        let parts = [sharedLock.warning, appLockWrites.warning { id in rows.first { $0.id == id }?.app.name ?? id }]
-        let w = parts.compactMap { $0 }.joined(separator: " ")
-        let shown = w.isEmpty ? nil : w
-        if showLockWarning != shown { showLockWarning = shown }
-        let damaged = sharedLock.pending != nil && sharedLock.damaged
-        if claudeFileDamaged != damaged { claudeFileDamaged = damaged }
+        // `appLocks.everyApp`: claude.json was damaged at the last read (`refreshLockedApps`).
+        let banner = sharedLock.banner(apps: appLockWrites.warning { id in rows.first { $0.id == id }?.app.name ?? id },
+                                       fileDamaged: appLocks.everyApp)
+        if showLockWarning != banner.warning { showLockWarning = banner.warning }
+        if claudeFileDamaged != banner.offerReplace { claudeFileDamaged = banner.offerReplace }
+        if showLockRetry != banner.offerRetry { showLockRetry = banner.offerRetry }
         // For the hidden copy behind the web trigger: a write that failed, as opposed to a choice made in Stagehand.
         if let p = sharedLock.pending { UserDefaults.standard.set(p, forKey: SharedShowLock.waitingKey) }
         else { UserDefaults.standard.removeObject(forKey: SharedShowLock.waitingKey) }
@@ -2558,12 +2568,14 @@ final class AppState: ObservableObject {
     /// it as locked. After the person confirms, the damaged file is kept beside it (claude.json.damaged-<UTC time>) and a
     /// fresh one is written with Claude off, the launcher's show lock and no app entries (docs/settings-file-lock.md).
     func replaceDamagedClaudeFile() {
-        guard sharedLock.pending != nil, sharedLock.damaged else { return syncShowLockWarning() }
+        refreshLockedApps()   // the file as it is now: it may have been replaced or mended elsewhere
+        guard claudeFileDamaged else { return }
         let alert = NSAlert()
         alert.messageText = "Replace Claude's Damaged Settings File?"
+        // Nothing here names the launcher's lock: a web trigger press can change it while this is open. It is read after.
         alert.informativeText = "Claude's settings file can't be read, so show lock can't be shared with apps. A new file "
-            + "will have show lock \(showLock ? "on" : "off") and Claude switched off, and every app's Claude permissions go "
-            + "back to their defaults. The damaged file is kept beside it."
+            + "will have the launcher's show lock and Claude switched off. Every app's own show lock is turned off and "
+            + "its Claude permissions go back to their defaults. A copy of the damaged file is kept beside it."
         // Cancel is the default (Return): replacing the file takes a deliberate click.
         alert.addButton(withTitle: "Cancel")
         let replace = alert.addButton(withTitle: "Replace")
@@ -2579,9 +2591,9 @@ final class AppState: ObservableObject {
                 self.syncShowLockWarning()
                 let done = NSAlert()
                 done.messageText = "Settings File Replaced"
-                done.informativeText = "Show lock is \(on ? "on" : "off") for apps again. Every app's Claude permissions are "
-                    + "back to their defaults, and Claude is switched off until you turn it on in Stagehand. The damaged "
-                    + "copy is kept beside it as \(kept)."
+                done.informativeText = "Show lock is \(on ? "on" : "off") for apps again. Every app's own show lock is off "
+                    + "and its Claude permissions are back to their defaults, and Claude is switched off until you turn it "
+                    + "on in Stagehand. A copy of the damaged file is kept beside it as \(kept)."
                 done.runModal()
             case .notDamaged:
                 AppLog.shared.log("show lock: claude.json can be read again, so show lock is written as usual")
@@ -2631,11 +2643,35 @@ final class AppState: ObservableObject {
         launch(Self.stagehandId)
     }
 
-    /// The model-level guard behind every install / update / removal path (the UI hides them too).
-    private func blockedByLock(_ what: String) -> Bool {
-        guard showLock else { return false }
-        AppLog.shared.log("\(what): blocked by show lock")
+    /// The model-level guard behind every install / update / removal path (the UI hides them too): show lock, or a
+    /// damaged claude.json read afresh here (`InstallLock`), so a file mended in Stagehand lets it go ahead at once. A
+    /// file found damaged or mended since the last read brings the rows, buttons and banner up to date.
+    func blockedByLock(_ what: String) -> Bool {
+        let reason = installLockReason()
+        switch reason {
+        case nil: return false
+        case .showLock: AppLog.shared.log("\(what): blocked by show lock")
+        case .damaged: AppLog.shared.log("\(what): blocked — \(InstallLock.damagedReason)")
+        }
         return true
+    }
+
+    /// `InstallLock.reason` now, keeping `appLocks` (and so `installsLocked`) in step with the file it read.
+    func installLockReason() -> InstallLock.Reason? {
+        let reason = InstallLock.reason(launcherLock: showLock)
+        if reason != .showLock, (reason == .damaged) != appLocks.everyApp { refreshLockedApps() }
+        return reason
+    }
+
+    /// Installs, updates, uninstalls, roll backs, imports and restores are paused in the window: show lock, or claude.json
+    /// damaged as last read (`appLocks.everyApp`). For buttons and rows; each action reads the file again
+    /// (`blockedByLock`).
+    var installsLocked: Bool { showLock || appLocks.everyApp }
+
+    /// The line under a paused control: the caller's show lock words, the damaged-file reason, or nil.
+    func installsLockedNote(showLock words: String) -> String? {
+        if showLock { return words }
+        return appLocks.everyApp ? InstallLock.damagedReason : nil
     }
 
     // MARK: - After a check: notifications, automatic updates, the scheduler
@@ -2907,8 +2943,9 @@ final class AppState: ObservableObject {
 
     /// Reads a setup file and shows what importing it would do (nothing installs until `runImport`).
     func importSetup() {
-        guard !showLock else {
-            inform("Show Lock Is On", "Unlock it to import a setup.")
+        if let reason = installLockReason() {
+            reason == .showLock ? inform("Show Lock Is On", "Unlock it to import a setup.")
+                                : inform("Claude's Settings File Is Damaged", InstallLock.damagedReason)
             return
         }
         let panel = NSOpenPanel()
@@ -3256,7 +3293,10 @@ final class AppState: ObservableObject {
     func updateLauncher() async {
         if launcherPendingRestart != nil { await restartLauncher(); return }   // already swapped: just restart
         guard let s = selfInfo, !launcherDownloading else { return }
-        if showLock { launcherDownloadMessage = "Show lock is on — turn it off to update JB Theatre Tools."; return }
+        if let reason = installLockReason() {   // as the command line's --self-update
+            launcherDownloadMessage = InstallLock.message(reason, showLock: "Show lock is on — turn it off to update JB Theatre Tools.")
+            return
+        }
         if batchRunning || rows.contains(where: { $0.busy }) {
             launcherDownloadMessage = "Installs are in progress. Updating restarts JB Theatre Tools, so let them finish (or stop them) first."
             return
@@ -3464,7 +3504,7 @@ final class AppState: ObservableObject {
 
     func restartLauncher() async {
         guard let (tag, old) = launcherPendingRestart, !launcherDownloading else { return }
-        if showLock || batchRunning || rows.contains(where: { $0.busy }) {
+        if installLockReason() != nil || batchRunning || rows.contains(where: { $0.busy }) {
             launcherDownloadMessage = "JB Theatre Tools \(tag) is installed — press Restart when the installs have finished (or it opens next time)."
             return
         }
@@ -3581,7 +3621,8 @@ extension AppState {
             },
             log: { AppLog.shared.log($0) },
             showLockWarning: { self.sharedLock.warningNow },   // the suite lock only (an app's own switch isn't the trigger's)
-            appsShowLock: { ClaudeSettingsFile.suiteShowLock() == true })
+            appsShowLock: { ClaudeSettingsFile.appsShowLockOn() },   // a damaged claude.json counts as on (fail closed)
+            claudeSettingsDamaged: { ClaudeSettingsFile.isDamaged() })
     }
 
     func runTriggerAction(_ id: String, _ source: String) -> WebTriggerReply {

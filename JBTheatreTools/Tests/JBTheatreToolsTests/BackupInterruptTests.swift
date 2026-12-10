@@ -216,14 +216,155 @@ final class BackupInterruptTests: XCTestCase {
         try assertNothingWritten(dest, i)
     }
 
+    // MARK: An exit at once
+
+    /// The app's result file is tracked while the run is going (so an exit at once can remove it), and no longer once
+    /// the run has removed it itself.
+    func testTheRunTracksItsResultFile() throws {
+        let child = try script("slow-result-app", "printf '{}' > \"$out\"\nsleep 30\n")
+        let running = RunningChild()
+        let done = expectation(description: "run")
+        DispatchQueue.global().async {
+            _ = SettingsCLI.runBlocking(child, ["--settings-describe"], passphrase: nil, timeout: 60, child: running)
+            done.fulfill()
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while running.runningFor() == nil, Date() < deadline { usleep(20_000) }
+        XCTAssertEqual(running.files.count, 1)
+        let result = try XCTUnwrap(running.files.first)
+        XCTAssertTrue(result.lastPathComponent.hasPrefix("jbtt-result-"))
+        XCTAssertTrue(running.stop())
+        wait(for: [done], timeout: 15)
+        XCTAssertEqual(running.files, [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: result.path))
+    }
+
+    /// An exit at once removes the result file of the app it stopped (`exit()` never reaches the run's own removal).
+    func testAnExitAtOnceRemovesTheAppsResultFile() throws {
+        let i = BackupInterrupt(folder: scratch)
+        let result = dir.appendingPathComponent("jbtt-result-placeholder.json")
+        try Data("{}".utf8).write(to: result)
+        i.child.track(result)
+        XCTAssertEqual(i.press(), .stopSoon)
+        XCTAssertEqual(i.press(), .exitNow)
+        XCTAssertTrue(i.act(.exitNow))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: result.path))
+    }
+
+    // MARK: The finished file and a late Ctrl+C
+
+    func testACtrlCAfterTheFileTookItsNameSaysItWasWritten() throws {
+        let i = BackupInterrupt(folder: scratch)
+        let tmp = dir.appendingPathComponent("placeholder.tmp"), dest = dir.appendingPathComponent("suite.jbtt-backup")
+        try Data("placeholder".utf8).write(to: tmp)
+        XCTAssertTrue(try i.place { try FileManager.default.moveItem(at: tmp, to: dest) })
+        XCTAssertTrue(i.placed)
+        XCTAssertEqual(i.press(), .stopSoon)
+        XCTAssertEqual(i.notice(.stopSoon), "The backup was already written; finishing.")
+        XCTAssertEqual(i.press(), .exitNow)
+        XCTAssertEqual(i.notice(.exitNow), BackupInterrupt.writtenAnyway)
+        XCTAssertTrue(i.act(.exitNow))
+        XCTAssertEqual(try Data(contentsOf: dest), Data("placeholder".utf8), "the written file stays")
+    }
+
+    func testACtrlCWhileTheFileTakesItsNameWaitsForIt() throws {
+        let i = BackupInterrupt(folder: scratch)
+        let pressed = DispatchSemaphore(value: 0)
+        var action: CommandInterrupt.Action?
+        XCTAssertTrue(i.place {
+            DispatchQueue.global().async { action = i.press(); pressed.signal() }
+            XCTAssertEqual(pressed.wait(timeout: .now() + 0.3), .timedOut, "the Ctrl+C didn't wait for the file to take its name")
+        })
+        XCTAssertEqual(pressed.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(action, .stopSoon)
+        XCTAssertEqual(i.notice(.exitNow), BackupInterrupt.writtenAnyway)
+    }
+
+    func testNoFileTakesItsNameAfterACtrlC() throws {
+        let i = BackupInterrupt(folder: scratch)
+        _ = i.press()
+        var moved = false
+        XCTAssertFalse(i.place { moved = true })
+        XCTAssertFalse(moved)
+        XCTAssertFalse(i.placed)
+        XCTAssertEqual(i.notice(.exitNow), "Stopped. The unfinished backup was removed; no backup file was written.")
+    }
+
+    func testABackupWrittenBeforeACtrlCStays() async throws {
+        let dest = dir.appendingPathComponent("suite.jbtt-backup")
+        let i = BackupInterrupt(folder: scratch)
+        _ = try await SuiteBackup.backUpAll(try chosen(["a"]), includeLauncher: false, prefs: FilePrefs(url: dir.appendingPathComponent("prefs.json")),
+                                            secrets: FileLauncherSecrets(url: dir.appendingPathComponent("secrets.json")),
+                                            launcherVersion: "1.42.1", includeSecrets: false, passphrase: nil, dest: dest,
+                                            interrupt: i)
+        XCTAssertTrue(i.placed)
+        _ = i.press()
+        XCTAssertEqual(i.press(), .exitNow)
+        XCTAssertEqual(i.notice(.exitNow), BackupInterrupt.writtenAnyway)
+        XCTAssertTrue(i.act(.exitNow))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dest.path))
+    }
+
+    // MARK: --restore-all: a second Ctrl+C while opening
+
+    /// The folder goes only once the opening has stopped writing into it.
+    func testASecondCtrlCWhileOpeningWaitsForTheOpeningToStop() throws {
+        let i = RestoreInterrupt(folder: scratch)
+        i.beginOpening()
+        XCTAssertEqual(i.press(), .stopSoon)
+        XCTAssertEqual(i.press(), .exitNow)
+        let acted = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { _ = i.act(.exitNow); acted.signal() }
+        XCTAssertEqual(acted.wait(timeout: .now() + 0.3), .timedOut, "the folder was removed while the opening was still going")
+        // The opening's last write before it notices the stop.
+        let unpacked = scratch.appendingPathComponent("jbtt-restore-placeholder", isDirectory: true)
+        try FileManager.default.createDirectory(at: unpacked, withIntermediateDirectories: true)
+        try Data("placeholder".utf8).write(to: unpacked.appendingPathComponent("m001.jbtt-settings"))
+        i.endOpening()
+        XCTAssertEqual(acted.wait(timeout: .now() + 5), .success)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scratch.path), "a settings file was left in the temporary folder")
+    }
+
+    func testASecondCtrlCAfterOpeningDoesNotWait() {
+        let i = RestoreInterrupt(folder: scratch)
+        i.beginOpening()
+        i.endOpening()
+        _ = i.press()
+        let started = Date()
+        XCTAssertTrue(i.act(i.press()))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+    }
+
+    /// Swift source with `//` comments taken out (never inside a string), so a call that is only commented out is gone.
+    static func code(_ text: String) -> String {
+        text.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+            var out = "", inString = false, previous: Character = " "
+            for c in line {
+                if c == "\"" && previous != "\\" { inString.toggle() }
+                if !inString && c == "/" && previous == "/" { out.removeLast(); break }
+                out.append(c)
+                previous = c
+            }
+            return out
+        }.joined(separator: "\n")
+    }
+
     func testTheCommandIsWiredToTheseSteps() throws {
         let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../Sources/JBTheatreTools").standardizedFileURL
-        let cli = try String(contentsOf: sources.appendingPathComponent("CLIBackup.swift"), encoding: .utf8)
+        let cli = Self.code(try String(contentsOf: sources.appendingPathComponent("CLIBackup.swift"), encoding: .utf8))
         for wired in ["BackupInterrupt(folder: scratch)", "SuiteBackup.probe(t, child: interrupt.child)",
                       "passphrase: pass, dest: url, interrupt: interrupt)", "catch let stop as BackupStopped",
-                      "return BackupInterrupt.exitCode", "child: interrupt.child)", "if self.act(action) { exit(Self.exitCode) }"] {
+                      "return BackupInterrupt.exitCode", "child: interrupt.child)", "if self.act(action) { exit(Self.exitCode) }",
+                      "interrupt.beginOpening()\n        do {\n            defer { interrupt.endOpening() }\n            opened = try SuiteBundle.open(",
+                      "child.stop()\n            beforeExit()\n            cleanUp()", "let tracked = child.files"] {
             XCTAssertTrue(cli.contains(wired), "CLIBackup.swift no longer has: \(wired)")
         }
+        let backup = Self.code(try String(contentsOf: sources.appendingPathComponent("SettingsBackup.swift"), encoding: .utf8))
+        for wired in ["child?.track(resultURL)\n        defer {", "guard try interrupt.place(move) else {"] {
+            XCTAssertTrue(backup.contains(wired), "SettingsBackup.swift no longer has: \(wired)")
+        }
+        XCTAssertFalse(Self.code("a() // b()").contains("b()"))
+        XCTAssertTrue(Self.code("a(\"// b()\")").contains("b()"))
     }
 }

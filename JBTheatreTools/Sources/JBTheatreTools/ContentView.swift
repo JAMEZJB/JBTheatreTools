@@ -193,7 +193,7 @@ struct ContentView: View {
 
     /// Update All is on offer: something to update, nothing else running, not under show lock.
     private var canUpdateAll: Bool {
-        state.hasCredentials && !state.showLock && !state.batchRunning && !refreshing && state.updatesAvailable > 0
+        state.hasCredentials && !state.installsLocked && !state.batchRunning && !refreshing && state.updatesAvailable > 0
     }
 
     /// " (120 MB)" after a batch label, when the size is known.
@@ -232,7 +232,7 @@ struct ContentView: View {
                 .buttonStyle(.jbSecondary)
                 .disabled(state.batchStopRequested)
                 .help("Stop after the app that's installing now — the download in progress is cancelled")
-            } else if state.hasVisibleRows, state.hasCredentials, !state.showLock,
+            } else if state.hasVisibleRows, state.hasCredentials, !state.installsLocked,
                state.updatesAvailable > 0 || state.hasAnyToDownload(includeFull: false) {
                 let updates = state.updatesAvailable
                 Menu {
@@ -299,7 +299,7 @@ struct ContentView: View {
             Button { state.showActivity() } label: { Label("Activity…", systemImage: "clock.arrow.circlepath") }
             Button { state.exportSetup() } label: { Label("Export Setup…", systemImage: "square.and.arrow.up") }
             Button { state.importSetup() } label: { Label("Import Setup…", systemImage: "square.and.arrow.down") }
-                .disabled(state.showLock || state.batchRunning)
+                .disabled(state.installsLocked || state.batchRunning)
             Divider()
             Button { state.copyDiagnostics() } label: { Label("Copy Diagnostics", systemImage: "doc.on.clipboard") }
             Button { AppLog.shared.open() } label: { Label("Open Log", systemImage: "doc.text") }
@@ -407,8 +407,9 @@ struct ContentView: View {
     }
 
     /// Show lock is on: nothing installs, updates or uninstalls until it's turned off. When claude.json couldn't be
-    /// written, the banner says the apps don't have the launcher's lock (warning colour) and offers Retry, and, when the
-    /// reason is a damaged claude.json, "Replace Damaged File".
+    /// written, the banner says the apps don't have the launcher's lock (warning colour) and offers Retry. Whenever
+    /// claude.json is damaged (a write waiting on it or not) it says so and offers "Replace Damaged File"
+    /// (`SharedShowLock.banner`).
     private var lockBanner: some View {
         let warning = state.showLockWarning
         let tint: Color = warning != nil ? .jbWarn : .jbInfo
@@ -417,7 +418,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(warning ?? "Show lock is on").font(JBFont.status).foregroundStyle(tint)
                     .fixedSize(horizontal: false, vertical: true)
-                if state.showLock {
+                if state.installsLocked {
                     Text(warning != nil ? "Installs, updates and uninstalls are paused here. Launching still works."
                                         : "Installs, updates and uninstalls are paused. Launching still works.")
                         .font(JBFont.small).foregroundStyle(Color.jbText2)
@@ -430,7 +431,7 @@ struct ContentView: View {
                     .buttonStyle(.jbSecondary)
                     .help("Keep the damaged claude.json beside it and write a fresh one with the launcher's show lock")
             }
-            if warning != nil {
+            if state.showLockRetry {
                 Button("Retry") { state.retrySharedShowLock() }
                     .buttonStyle(.jbSecondary)
                     .help("Write show lock for the apps again")
@@ -485,7 +486,7 @@ struct ContentView: View {
                                 ForEach(group.rows) { row in
                                     AppGridTile(row: row, isPinned: state.isPinned(row.id),
                                                 selectedVariantId: state.selectedVariantId(row.app),
-                                                isHeld: state.isHeld(row.id), locked: state.showLock,
+                                                isHeld: state.isHeld(row.id), locked: state.installsLocked,
                                                 filtering: state.isFiltering)
                                         .equatable()
                                 }
@@ -782,8 +783,8 @@ struct ReorderableList: View {
         if let row = state.rows.first(where: { $0.id == id }) {
             AppRowView(row: row, cursor: cursor, draggingId: $draggingId, order: $order,
                        isPinned: state.isPinned(id), selectedVariantId: state.selectedVariantId(row.app),
-                       isHeld: state.isHeld(id), locked: state.showLock, filtering: state.isFiltering,
-                       appLocked: state.isAppLocked(id))
+                       isHeld: state.isHeld(id), locked: state.installsLocked, filtering: state.isFiltering,
+                       appLocked: state.isAppLocked(id), appLockNote: state.appLockNote(id))
                 .equatable()   // body runs only when `row` publishes or these inputs change
                 .background(
                     GeometryReader { geo in
@@ -1041,12 +1042,15 @@ struct AppRowView: View, Equatable {
     let filtering: Bool
     /// The app's own Show lock is on (claude.json) — the row shows "Show lock on", like under the every-app lock.
     var appLocked = false
+    /// Why the app counts as show-locked when it isn't its own switch (claude.json is damaged), or nil.
+    var appLockNote: String? = nil
 
     /// Only these decide whether a PARENT re-render needs this row's body; the row's own `@ObservedObject`
     /// publishes (busy/status/installed…) still re-render it regardless.
     static func == (a: AppRowView, b: AppRowView) -> Bool {
         a.row === b.row && a.cursor === b.cursor && a.isPinned == b.isPinned && a.selectedVariantId == b.selectedVariantId
             && a.isHeld == b.isHeld && a.locked == b.locked && a.filtering == b.filtering && a.appLocked == b.appLocked
+            && a.appLockNote == b.appLockNote
     }
     @State private var hovering = false
     @State private var confirmingUninstall = false
@@ -1365,8 +1369,8 @@ struct AppRowView: View, Equatable {
     }
 
     private var lockHelp: String? {
-        if locked { return "Show lock is on for every app" }
-        return appLocked ? "Show lock is on for this app" : nil
+        if locked { return appLockNote ?? "Show lock is on for every app" }   // the note: claude.json is damaged
+        return appLocked ? appLockNote ?? "Show lock is on for this app" : nil
     }
 
     @ViewBuilder
@@ -1670,7 +1674,7 @@ struct AppMenuButtons: View {
                 get: { state.prefersIntel(row) },
                 set: { on in Task { await state.setRunsAsIntel(row.id, on) } }
             ))
-            .disabled(state.showLock || row.busy)
+            .disabled(state.installsLocked || row.busy)
         }
     }
 
@@ -1682,13 +1686,13 @@ struct AppMenuButtons: View {
                 ForEach(offered) { rel in
                     Button { Task { await state.install(row.id, tag: rel.tagName, lenient: true) } }
                         label: { Text(versionLabel(rel)) }
-                        .disabled(state.showLock || row.busy)
+                        .disabled(state.installsLocked || row.busy)
                 }
             }
         }
         if let tag = state.rollbackTag(row) {
             Button("Roll Back to \(VersionDisplay.display(tag))…") { state.requestRollBack(row.id, to: tag) }
-                .disabled(state.showLock || row.busy)
+                .disabled(state.installsLocked || row.busy)
         }
     }
 
@@ -1703,7 +1707,7 @@ struct AppMenuButtons: View {
             }
             Divider()
             Button("Uninstall \(row.displayName)", role: .destructive) { requestUninstall() }
-                .disabled(state.showLock || row.busy)
+                .disabled(state.installsLocked || row.busy)
         }
     }
 

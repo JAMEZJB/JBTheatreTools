@@ -125,7 +125,12 @@ extension CLI {
         interrupt.install()
         defer { interrupt.finish() }
         let opened: SuiteBundle.Opened
-        do { opened = try SuiteBundle.open(url, scratchRoot: scratch, isCancelled: { interrupt.flag.isCancelled }) } catch {
+        // A second Ctrl+C while opening waits for the opening to stop before it removes the folder.
+        interrupt.beginOpening()
+        do {
+            defer { interrupt.endOpening() }
+            opened = try SuiteBundle.open(url, scratchRoot: scratch, isCancelled: { interrupt.flag.isCancelled })
+        } catch {
             if error is CancellationError || interrupt.flag.isCancelled {
                 fputs("\(RestoreInterrupt.nothingChanged)\n", stderr)
                 return RestoreInterrupt.exitCode
@@ -280,6 +285,24 @@ final class RunningChild: @unchecked Sendable {
     private let lock = NSLock()
     private var stopper: (() -> Void)?
     private var since: Date?
+    private var tracked: [URL] = []
+
+    /// A file the app run writes (its result) until the run has removed it: an exit at once (`CommandInterrupt.act`)
+    /// removes it too, after stopping the app — `exit()` never reaches the run's own removal.
+    func track(_ url: URL) {
+        lock.lock(); tracked.append(url); lock.unlock()
+    }
+
+    /// The run has removed `url` itself.
+    func untrack(_ url: URL) {
+        lock.lock(); tracked.removeAll { $0 == url }; lock.unlock()
+    }
+
+    /// The files tracked now.
+    var files: [URL] {
+        lock.lock(); defer { lock.unlock() }
+        return tracked
+    }
 
     /// An app started; `stop` stops it (and waits for it to go).
     func began(at: Date = Date(), stop: @escaping () -> Void) {
@@ -332,6 +355,7 @@ class CommandInterrupt: @unchecked Sendable {
     let lock = NSLock()
     private var presses = 0
     private var extra: [URL] = []
+    private var placedFile = false
     private var source: DispatchSourceSignal?
     private var previous: sig_t?
 
@@ -360,11 +384,33 @@ class CommandInterrupt: @unchecked Sendable {
             return false
         case .exitNow:
             child.stop()
+            beforeExit()
             cleanUp()
             return true
         case .stopSoon, .keepFinishing:
             return false
         }
+    }
+
+    /// Called by an exit at once, after the app running now is stopped and before the folder is removed: what must stop
+    /// writing into the folder first.
+    func beforeExit() {}
+
+    /// The finished file takes its name (`move`, one rename), or not at all: false, and nothing is placed, once a Ctrl+C
+    /// has come. Once it has begun a Ctrl+C waits for it, so the file is never left half-placed, and the notice that
+    /// follows says the file was written (`placed`).
+    func place(_ move: () throws -> Void) rethrows -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if flag.isCancelled { return false }
+        try move()
+        placedFile = true
+        return true
+    }
+
+    /// The finished file has taken its name.
+    var placed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return placedFile
     }
 
     /// A file outside the folder that `cleanUp()` removes too (a backup's temporary file next to its destination).
@@ -391,6 +437,8 @@ class CommandInterrupt: @unchecked Sendable {
     func cleanUp() {
         let fm = FileManager.default
         lock.lock(); let all = [folder] + extra; lock.unlock()
+        let tracked = child.files   // the running app's result file (its run never reaches its own removal on exit())
+        for url in tracked { try? fm.removeItem(at: url) }
         for _ in 0..<20 {
             for url in all { try? fm.removeItem(at: url) }
             if !all.contains(where: { fm.fileExists(atPath: $0.path) }) { return }
@@ -423,7 +471,34 @@ final class RestoreInterrupt: CommandInterrupt, @unchecked Sendable {
     /// How long an app's restore may run before a second Ctrl+C stops it.
     static let patience: TimeInterval = 30
 
+    /// How long a second Ctrl+C waits for the opening to stop before it removes the folder anyway.
+    static let openingStops: TimeInterval = 10
+
     private var restoring = false
+    private let notOpening = DispatchSemaphore(value: 1)
+    private var opening = false
+
+    /// The backup is being opened into the folder (`endOpening()` when that has stopped, whatever it came to).
+    func beginOpening() {
+        lock.lock(); defer { lock.unlock() }
+        guard !opening else { return }
+        opening = true
+        notOpening.wait()
+    }
+
+    /// The opening has stopped: it writes nothing more into the folder.
+    func endOpening() {
+        lock.lock(); defer { lock.unlock() }
+        guard opening else { return }
+        opening = false
+        notOpening.signal()
+    }
+
+    /// A second Ctrl+C while opening: the opening, already told to stop, stops at its next step and removes what it
+    /// unpacked; the folder goes only after that, so nothing it was still writing is left behind.
+    override func beforeExit() {
+        if notOpening.wait(timeout: .now() + Self.openingStops) == .success { notOpening.signal() }
+    }
 
     /// Apps are about to be restored: from now on a second Ctrl+C no longer ends the command at once. False when a
     /// Ctrl+C already came (nothing is restored then).
@@ -480,7 +555,11 @@ final class BackupInterrupt: CommandInterrupt, @unchecked Sendable {
                                            detail: [notReached])] : [])
     }
 
+    static let writtenAnyway = "Stopped. The backup was written: it was already finished. Its temporary files were removed."
+
+    /// A Ctrl+C that comes once the file has taken its name (`place`) says so: the file stays.
     override func notice(_ action: Action) -> String {
+        if placed { return action == .exitNow ? Self.writtenAnyway : "The backup was already written; finishing." }
         switch action {
         case .exitNow: return "Stopped. The unfinished backup was removed; no backup file was written."
         default: return "Stopping after the app being backed up now\u{2026} (Ctrl+C again to stop at once)"

@@ -463,7 +463,9 @@ enum HeadlessTriggerHost {
                                                         damaged: damaged)
                 return warning != nil && !damaged && shared.writing ? SharedShowLock.onWriting : warning
             },
-            appsShowLock: { ClaudeSettingsFile.suiteShowLock(at: claude) == true })
+            // A damaged claude.json counts as show lock on for the apps (fail closed), and the status says it's damaged.
+            appsShowLock: { ClaudeSettingsFile.appsShowLockOn(at: claude) },
+            claudeSettingsDamaged: { ClaudeSettingsFile.isDamaged(at: claude) })
     }
 
     /// The trigger was switched off in the window: refused from the very next press (the loop lets go within 3 s).

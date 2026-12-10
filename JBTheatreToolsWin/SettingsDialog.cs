@@ -18,7 +18,8 @@ public sealed record SettingsExtras(
     Func<bool>? WebTriggerHasToken = null,
     Action? WebTriggerTokenChanged = null,
     Func<string>? WebTriggerAnswering = null,                                 // "Answering presses: …" ('' when off)
-    Action<bool>? PublishShowLock = null);                                    // writes the suite show lock without holding up the dialog
+    Action<bool>? PublishShowLock = null,                                     // writes the suite show lock without holding up the dialog
+    Func<bool>? ClaudeSettingsDamaged = null);                                // claude.json is damaged now (restoring waits, as under show lock)
 
 /// <summary>Settings, laid out like the macOS Settings sheet (SettingsView.swift): two equal columns of rounded panels,
 /// each under a caps micro-label, with the same grouping — Download access, Updates, Appearance, When I close the window
@@ -119,6 +120,8 @@ public sealed class SettingsDialog : Form
     private readonly Label _trigNoApps = new();
     private readonly HouseButton _trigGuide = new() { Text = "How it works…", AutoSize = true };
     private bool _trigSyncing;
+    /// <summary>Restore all replaced the launcher's settings: closing then never asks about the fields' old edits.</summary>
+    private bool _restoredAll;
 
     // Bottom bar.
     private readonly HouseButton _openLog = new() { Text = "Open Log", AutoSize = true };
@@ -339,8 +342,8 @@ public sealed class SettingsDialog : Form
             _settings.ShowLock = _showLock.Checked;
             // Shared with Stagehand and the apps at once (the main window reads claude.json back when it's active again).
             // Through the main window's record of it, so a write that fails is shown there (with Retry) and never undone.
-            if (_extras?.PublishShowLock is { } publish) publish(_showLock.Checked);
-            else { bool on = _showLock.Checked; _ = Task.Run(() => ClaudeSettingsFile.SetSuiteShowLock(on)); }   // never on the UI thread
+            // (The main window always passes it, and publishes again when Settings closes with the lock changed.)
+            _extras?.PublishShowLock?.Invoke(_showLock.Checked);
             UpdateCacheButton();
         };
 
@@ -402,7 +405,7 @@ public sealed class SettingsDialog : Form
         _backUpAll.Click += (_, _) => _extras?.BackUpAll?.Invoke(this);
         _restoreAll.Click += (_, _) =>
         {
-            if (_extras?.RestoreAll?.Invoke(this) == true) { DialogResult = DialogResult.OK; Close(); }   // the main window re-reads everything
+            if (_extras?.RestoreAll?.Invoke(this) == true) { _restoredAll = true; DialogResult = DialogResult.OK; Close(); }   // the main window re-reads everything
         };
         _restoreLocked.Text = "Restoring waits until show lock is off.";
         _restoreLocked.ForeColor = Theme.Info;
@@ -454,11 +457,14 @@ public sealed class SettingsDialog : Form
         // Un-hides everything; MainForm re-applies when the dialog closes.
         _showHidden.Click += (_, _) => { _settings.HiddenApps.Clear(); _showHidden.Enabled = false; _showHidden.Text = "Show Hidden Apps"; LayoutBar(); };
         AcceptButton = _done;
-        // Enter in a secret field with something typed in it saves it (the mac Save button's Return shortcut); anywhere
-        // else Enter is Done. Done used to take it from the field too, closing Settings with the passphrase unsaved.
-        BindSubmit(_token, _save);
-        BindSubmit(_serverPass, _serverSave);
-        BindSubmit(_trigTokenField.Box, _trigSave);
+        // Enter in a secret field with something typed in it saves it (the mac Save button's Return shortcut); Enter in
+        // the web trigger's Listen on or Port always saves that section (with its usual checks); anywhere else Enter is
+        // Done. Done used to take it from these fields too, closing Settings with the edit unsaved (SettingsFields).
+        BindSubmit(_token, SettingsFields.Field.Token);
+        BindSubmit(_serverPass, SettingsFields.Field.ServerPass);
+        BindSubmit(_trigTokenField.Box, SettingsFields.Field.TriggerToken);
+        BindSubmit(_trigBindField.Box, SettingsFields.Field.TriggerBind);
+        BindSubmit(_trigPortField.Box, SettingsFields.Field.TriggerPort);
 
         BuildSections();
         SetShown(_viewRelease, false);
@@ -502,15 +508,52 @@ public sealed class SettingsDialog : Form
         };
     }
 
-    /// <summary>While <paramref name="box"/> has the focus and holds text, Enter presses <paramref name="save"/>
-    /// (the dialog's AcceptButton follows the field); otherwise Enter is Done.</summary>
-    private void BindSubmit(TextBox box, HouseButton save)
+    /// <summary>While <paramref name="box"/> has the focus, Enter presses the button <see cref="SettingsFields.ForEnter"/>
+    /// picks for <paramref name="field"/> and what it holds (the dialog's AcceptButton follows the field); otherwise
+    /// Enter is Done.</summary>
+    private void BindSubmit(TextBox box, SettingsFields.Field field)
     {
-        void Sync() => AcceptButton = box.Focused && box.Text.Trim().Length > 0 ? save : _done;
+        void Sync() => AcceptButton = box.Focused ? EnterButton(SettingsFields.ForEnter(field, box.Text)) : _done;
         box.GotFocus += (_, _) => Sync();
         box.LostFocus += (_, _) => Sync();
         box.TextChanged += (_, _) => Sync();
     }
+
+    private HouseButton EnterButton(SettingsFields.Enter enter) => enter switch
+    {
+        SettingsFields.Enter.SaveToken => _save,
+        SettingsFields.Enter.SaveServerPass => _serverSave,
+        SettingsFields.Enter.SaveTrigger => _trigSave,
+        _ => _done,
+    };
+
+    /// <summary>The web trigger's Listen on or Port holds an edit that isn't saved (and Save is there to keep it).</summary>
+    private bool TriggerUnsaved() =>
+        _extras?.ApplyWebTrigger != null &&
+        SettingsFields.TriggerUnsaved(_trigBindField.Box.Text, _trigPortField.Box.Text, _settings.WebTriggerBind, _settings.WebTriggerPort);
+
+    /// <summary>Done, the X and the Update button close Settings: with an unsaved Listen on or Port edit it asks first
+    /// (Save / Discard / Cancel; never naming what was typed). Restore all, and Windows closing the app, don't ask.</summary>
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        base.OnFormClosing(e);
+        if (e.Cancel || _restoredAll || e.CloseReason is not (CloseReason.UserClosing or CloseReason.None)) return;
+        if (SettingsFields.MayClose(TriggerUnsaved(), AskTriggerClose, () => { SaveTrigger(); return !TriggerUnsaved(); })) return;
+        e.Cancel = true;                    // WinForms puts the dialog's result back to None
+        RequestedLauncherUpdate = false;    // an Update press that didn't close Settings never runs later
+        Log.Write("settings: closing waited: the web trigger's address or port isn't saved");
+    }
+
+    private SettingsFields.CloseAnswer AskTriggerClose() =>
+        HouseMessage.Ask(this, "Save the web trigger changes?",
+                "Listen on or Port in Dashboard web trigger has changed and isn't saved. Save it now, or discard the change?",
+                new[] { ("Save", DialogResult.Yes), ("Discard", DialogResult.No), ("Cancel", DialogResult.Cancel) },
+                defaultResult: DialogResult.Yes, cancelResult: DialogResult.Cancel, MessageBoxIcon.Question) switch
+        {
+            DialogResult.Yes => SettingsFields.CloseAnswer.Save,
+            DialogResult.No => SettingsFields.CloseAnswer.Discard,
+            _ => SettingsFields.CloseAnswer.Cancel,
+        };
 
     // ── Sections ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -558,7 +601,7 @@ public sealed class SettingsDialog : Form
             Full(Hint("Stagehand sets which apps Claude can use and what it may do in each."))));
         _right.Add(NewSection("Settings backup", Row(null, _backUpAll, _restoreAll),
             Full(Hint("Save every app's settings, and this launcher's, in one backup — then restore them here or on a new show computer.")),
-            Full(_restoreLocked, () => _settings.ShowLock)));
+            Full(_restoreLocked, () => RestoreLocked)));
         _right.Add(NewSection("When updates are found", Full(_notify), Full(_autoInstall),
             Full(Hint("Held apps and apps that are open are left alone, and nothing installs during show lock."))));
         _right.Add(NewSection("Install location", Full(_installToApps), Full(_installHint)));
@@ -839,10 +882,16 @@ public sealed class SettingsDialog : Form
         _done.Location = new Point(_bar.Width - pad - _done.Width, y);
     }
 
-    /// <summary>The window: two 430 px columns wide (the mac sheet's width) and as tall as the panels need.</summary>
+    /// <summary>The window: two 430 px columns wide (the mac sheet's width), never wider than the working area of its
+    /// screen (the columns narrow instead: a 1280-wide screen at 150 %), and as tall as the panels need.</summary>
     private void SizeToContent(Rectangle? workingArea)
     {
         int width = S(2 * 430 + 16 + 2 * 20);
+        if (workingArea is { } wa)
+        {
+            width = SettingsWindow.Fit(width, wa.Width, Width - ClientSize.Width, S(16), S(480));
+            if (IsHandleCreated && Right > wa.Right) Left = Math.Max(wa.Left, wa.Right - (width + Width - ClientSize.Width));
+        }
         ClientSize = new Size(width, ClientSize.Height);
         _scroll.Bounds = new Rectangle(0, 0, width, Math.Max(S(200), ClientSize.Height - _bar.Height));
         LayoutColumns();
@@ -862,7 +911,7 @@ public sealed class SettingsDialog : Form
         {
             int chrome = Height - ClientSize.Height;   // the title bar and borders
             int want = _content.Height + _bar.Height;
-            int h = Math.Min(want, Math.Max(S(360), wa.Height - chrome - S(16)));
+            int h = SettingsWindow.Fit(want, wa.Height, chrome, S(16), S(360));
             if (h != ClientSize.Height || _bar.Bottom != h)
             {
                 ClientSize = new Size(ClientSize.Width, h);
@@ -919,7 +968,14 @@ public sealed class SettingsDialog : Form
     }
 
     /// <summary>Clearing the cache is off during show lock and while anything is downloading or installing.</summary>
-    private void UpdateRestoreButton() => _restoreAll.Enabled = _extras?.RestoreAll != null && !_settings.ShowLock;
+    private void UpdateRestoreButton()
+    {
+        _restoreAll.Enabled = _extras?.RestoreAll != null && !RestoreLocked;
+        _restoreLocked.Text = _settings.ShowLock ? "Restoring waits until show lock is off." : InstallLock.DamagedReason;
+    }
+
+    /// <summary>Restoring waits: show lock, or claude.json damaged (read afresh each time this is asked).</summary>
+    private bool RestoreLocked => _settings.ShowLock || _extras?.ClaudeSettingsDamaged?.Invoke() == true;
 
     private void UpdateCacheButton() =>
         _clearCache.Enabled = _extras != null && !_settings.ShowLock && _extras.CanClearCache();

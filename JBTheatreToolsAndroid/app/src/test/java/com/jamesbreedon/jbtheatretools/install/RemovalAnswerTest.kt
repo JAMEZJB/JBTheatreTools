@@ -63,4 +63,22 @@ class RemovalAnswerTest {
             assertEquals("…and what the receiver reads back", key, intent.extras[InstallResultReceiver.EXTRA_SESSION_KEY])
         }
     }
+
+    /**
+     * The status intent exactly as the removal builds it ([ApkInstaller.removalStatus], which the launcher's own
+     * uninstallStatusIntent goes through with a real Intent and PendingIntent): filled for the attempt's key, then made a
+     * broadcast with that key's own request code.
+     */
+    @Test fun theRemovalsStatusIntentIsFilledForItsOwnKey() {
+        class Made(val fields: Fields, val requestCode: Int)
+        val keys = List(2) { ApkInstaller.newRemovalKey("dmx") }
+        val made = keys.map { key -> ApkInstaller.removalStatus(key, newIntent = { Fields() }, fieldsOf = { it }) { f, code -> Made(f, code) } }
+        for ((key, m) in keys.zip(made)) {
+            assertEquals(InstallResultReceiver.ACTION_UNINSTALL_STATUS, m.fields.action)
+            assertEquals("the key is the intent's data", key, m.fields.data?.second)
+            assertEquals("…and what the receiver reads back", key, m.fields.extras[InstallResultReceiver.EXTRA_SESSION_KEY])
+            assertEquals(key.hashCode(), m.requestCode)
+        }
+        assertNotEquals(made[0].fields.identity, made[1].fields.identity)
+    }
 }

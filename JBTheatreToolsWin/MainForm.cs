@@ -509,35 +509,33 @@ public sealed class MainForm : Form
         return _lockBanner;
     }
 
-    /// <summary>The lock banner's buttons, right to left: Turn Off (while locked), then Retry (while the apps don't see it),
-    /// then Replace Damaged File (while the reason is a damaged claude.json).
+    /// <summary>The lock banner's buttons, right to left: Turn Off (while locked), then Retry (while a write waits), then
+    /// Replace Damaged File (whenever claude.json is damaged).
     /// Chosen from the state, not from Visible: while the window is hidden in the tray every control reads not visible,
     /// and the banner laid out then would place no button at all.</summary>
     private void LayoutLockBanner()
     {
         var buttons = new List<Button>();
         if (Locked) buttons.Add(_unlockBtn);
-        if (LockWarning != null) buttons.Add(_retryLockBtn);
+        if (LockBanner.OfferRetry) buttons.Add(_retryLockBtn);
         if (ClaudeFileDamaged) buttons.Add(_replaceDamagedBtn);
         LayoutBanner(_lockBanner, _lockBannerText, buttons.ToArray());
     }
 
-    /// <summary>claude.json is damaged and a show lock write waits on it.</summary>
-    private bool ClaudeFileDamaged => _sharedLock.Pending != null && _sharedLock.Damaged;
+    /// <summary>claude.json is damaged (as last read: at start and whenever the window comes forward), or a show lock write
+    /// waits on a damaged file.</summary>
+    private bool ClaudeFileDamaged => LockBanner.OfferReplace;
+
+    /// <summary>The lock banner (<see cref="SharedShowLock.BannerFor"/>); <c>_lockedApps.EveryApp</c> = claude.json was
+    /// damaged at the last read (<see cref="RefreshLockedApps"/>).</summary>
+    private SharedShowLock.Banner LockBanner => _sharedLock.BannerNow(_appLockWrites.Warning(AppName), _lockedApps.EveryApp);
 
     /// <summary>Info blue for the lock itself; warn orange while the apps don't see it.</summary>
     private Color LockTint => LockWarning != null ? Theme.Warn : Theme.Info;
 
-    /// <summary>What the lock banner says is wrong: the suite lock or an app's own switch that claude.json couldn't take;
-    /// null when the apps see what the launcher does.</summary>
-    private string? LockWarning
-    {
-        get
-        {
-            var w = string.Join(" ", new[] { _sharedLock.Warning, _appLockWrites.Warning(AppName) }.Where(x => x != null));
-            return w.Length == 0 ? null : w;
-        }
-    }
+    /// <summary>What the lock banner says is wrong: the suite lock or an app's own switch that claude.json couldn't take,
+    /// or a damaged claude.json; null when the apps see what the launcher does.</summary>
+    private string? LockWarning => LockBanner.Warning;
 
     private string AppName(string id) =>
         _rows.FirstOrDefault(r => r.App.Id == id)?.DisplayName ?? _catalog.Apps.FirstOrDefault(a => a.Id == id)?.Name ?? id;
@@ -872,7 +870,7 @@ public sealed class MainForm : Form
             row.PrefersX64Query = r => _settings.X64Slots.Contains(InstallKey(r.App));
             row.RunsEmulatedQuery = RunsEmulated;
             row.X64ToggleRequested += SetX64Async;
-            row.SetLocked(_settings.ShowLock);
+            row.SetLocked(InstallsLocked);
             row.SetSelectedVariant(SelectedVariant(app));
             var slot = InstallKey(app);
             var installed = InstallManager.Shared.InstalledVersion(slot);
@@ -1337,16 +1335,21 @@ public sealed class MainForm : Form
     /// (docs/settings-file-lock.md). Off the UI thread; the button is off meanwhile.</summary>
     private async void ReplaceDamagedClaudeFile()
     {
+        RefreshLockedApps(apply: false);   // the file as it is now: it may have been replaced or mended elsewhere
         if (!ClaudeFileDamaged) { ApplyLock(); return; }
-        bool on = _settings.ShowLock;
         // Cancel is the default (Enter) and what Esc or the close box answer: replacing the file takes a deliberate click.
+        // The dialog names no lock state: a web trigger press can turn show lock on while it is open.
         if (HouseMessage.Ask(this, "Replace Claude's Damaged Settings File?",
-                "Claude's settings file can't be read, so show lock can't be shared with apps. A new file will have show "
-                + $"lock {(on ? "on" : "off")} and Claude switched off, and every app's Claude permissions go back to their "
-                + "defaults. The damaged file is kept beside it.",
+                "Claude's settings file can't be read, so show lock can't be shared with apps. A new file will have the "
+                + "launcher's show lock and Claude switched off. Every app's own show lock is turned off and its Claude "
+                + "permissions go back to their defaults. A copy of the damaged file is kept beside it.",
                 new[] { ("Cancel", DialogResult.Cancel), ("Replace", DialogResult.OK) },
                 defaultResult: DialogResult.Cancel, cancelResult: DialogResult.Cancel, MessageBoxIcon.Warning,
                 primaryResult: DialogResult.OK) != DialogResult.OK) return;
+        if (IsDisposed) return;
+        RefreshLockedApps(apply: false);
+        if (!ClaudeFileDamaged) { ApplyLock(); return; }   // replaced, or readable again, while the dialog was open
+        bool on = _settings.ShowLock;   // as it is now, after the dialog (the Mac reads it there too)
         _replaceDamagedBtn.Enabled = false;
         _retryLockBtn.Enabled = false;
         try
@@ -1358,9 +1361,9 @@ public sealed class MainForm : Form
                 case ClaudeSettingsFile.DamagedReplace.Replaced:
                     Log.Write($"show lock: damaged claude.json replaced (kept as {kept}); show lock {(on ? "on" : "off")} for the apps");
                     RefreshLockedApps();
-                    HouseMessage.Show(this, $"Show lock is {(on ? "on" : "off")} for apps again. Every app's Claude permissions "
-                        + "are back to their defaults, and Claude is switched off until you turn it on in Stagehand. The "
-                        + $"damaged copy is kept beside it as {kept}.", "Settings File Replaced",
+                    HouseMessage.Show(this, $"Show lock is {(on ? "on" : "off")} for apps again. Every app's own show lock "
+                        + "is off and its Claude permissions are back to their defaults, and Claude is switched off until you "
+                        + $"turn it on in Stagehand. A copy of the damaged file is kept beside it as {kept}.", "Settings File Replaced",
                         MessageBoxButtons.OK, MessageBoxIcon.Information);
                     break;
                 case ClaudeSettingsFile.DamagedReplace.NotDamaged:
@@ -1406,25 +1409,25 @@ public sealed class MainForm : Form
     /// banner, rows and Download All follow unless <paramref name="apply"/> is false.</summary>
     private void RefreshLockedApps(bool apply = true)
     {
-        var file = ClaudeSettingsFile.AppShowLocks();
-        _appLockWrites.Reconcile(file);
-        var apps = _appLockWrites.Effective(file);
-        bool changed = !apps.SetEquals(_lockedApps);
-        if (changed) _lockedApps = apps;
+        var locks = _appLockWrites.LocksFrom(ClaudeSettingsFile.AppShowLocks());
+        if (locks.EveryApp && !_lockedApps.EveryApp)
+            Log.Warn("show-lock", "claude.json can't be read: every app counts as show-locked (no automatic updates, left out of Update All)");
+        if (!locks.SameAs(_lockedApps)) _lockedApps = locks;
         if (apply) ApplyLock();
     }
 
     /// <summary>Reads the suite show lock from claude.json. At start: either side locked → both locked (never unlock
     /// silently). Later: a change made in Stagehand or an app's own switch is taken as it is (the user chose it there).</summary>
-    /// <summary>Apps whose own Show lock is on (claude.json): a row pill, and Update All / automatic updates leave them alone.</summary>
-    private HashSet<string> _lockedApps = new();
+    /// <summary>Apps whose own Show lock is on (claude.json): a row pill, and Update All / automatic updates leave them
+    /// alone. While claude.json can't be read every app counts as locked (fail closed), and each row says why.</summary>
+    private AppShowLockWrites.Locks _lockedApps = AppShowLockWrites.Locks.None;
     private bool AppLocked(string id) => _lockedApps.Contains(id);
 
     private void AdoptClaudeShowLock(bool initial)
     {
         var before = _lockedApps;
         RefreshLockedApps(apply: false);
-        if (!initial && !before.SetEquals(_lockedApps)) ApplyLock();
+        if (!initial && !before.SameAs(_lockedApps)) ApplyLock();
         if (initial)
         {
             // A launcher lock the apps don't have yet is written in the background; the banner follows its result.
@@ -1461,10 +1464,10 @@ public sealed class MainForm : Form
         var warning = LockWarning;
         _lockBanner.Visible = Locked || warning != null;
         _lockBannerText.Text = warning != null
-            ? warning + (Locked ? " Installs, updates and uninstalls are paused here." : "")
+            ? warning + (InstallsLocked ? " Installs, updates and uninstalls are paused here." : "")
             : "Show lock is on — installs, updates and uninstalls are paused. Launching still works.";
         _unlockBtn.Visible = Locked;
-        _retryLockBtn.Visible = warning != null;
+        _retryLockBtn.Visible = LockBanner.OfferRetry;
         _replaceDamagedBtn.Visible = ClaudeFileDamaged;
         // For the hidden copy behind the web trigger: a write that failed, as opposed to a choice made in Stagehand.
         if (_settings.SharedShowLockWaiting != _sharedLock.Pending)
@@ -1477,17 +1480,36 @@ public sealed class MainForm : Form
         _lockBannerText.ForeColor = LockTint;
         LayoutLockBanner();
         _lockBanner.Invalidate();
-        foreach (var r in _rows) { r.SetLocked(Locked); r.SetAppLocked(AppLocked(r.App.Id)); }
+        foreach (var r in _rows) { r.SetLocked(InstallsLocked); r.SetAppLocked(AppLocked(r.App.Id), _lockedApps.Note); }
         RefreshDownloadAllButton();
     }
 
-    /// <summary>The model-level guard behind every install / update / removal path (the UI hides them too).</summary>
+    /// <summary>The model-level guard behind every install / update / removal path (the UI hides them too): show lock, or
+    /// a damaged claude.json read afresh here (<see cref="InstallLock"/>), so a file mended in Stagehand lets it go ahead
+    /// at once. A file found damaged or mended since the last read brings the rows, buttons and banner up to date.</summary>
     private bool BlockedByLock(string what)
     {
-        if (!Locked) return false;
-        Log.Write($"{what}: blocked by show lock");
-        return true;
+        switch (InstallLockReason())
+        {
+            case InstallLock.Reason.ShowLock: Log.Write($"{what}: blocked by show lock"); return true;
+            case InstallLock.Reason.Damaged: Log.Write($"{what}: blocked — {InstallLock.DamagedReason}"); return true;
+            default: return false;
+        }
     }
+
+    /// <summary><see cref="InstallLock.Check"/> now, keeping <see cref="_lockedApps"/> (and so
+    /// <see cref="InstallsLocked"/>) in step with the file it read.</summary>
+    private InstallLock.Reason InstallLockReason()
+    {
+        var reason = InstallLock.Check(Locked);
+        if (reason != InstallLock.Reason.ShowLock && (reason == InstallLock.Reason.Damaged) != _lockedApps.EveryApp) RefreshLockedApps();
+        return reason;
+    }
+
+    /// <summary>Installs, updates, uninstalls, roll backs, imports and restores are paused in the window: show lock, or
+    /// claude.json damaged as last read. For buttons and rows; each action reads the file again
+    /// (<see cref="BlockedByLock"/>).</summary>
+    private bool InstallsLocked => Locked || _lockedApps.EveryApp;
 
     /// <summary>A row is eligible to show (installed or reachable) and not user-hidden — "would show",
     /// ignoring collapse. Drives the no-access / empty-state notices and the download-all button.</summary>
@@ -1925,7 +1947,7 @@ public sealed class MainForm : Form
     {
         int updates = UpdatesAvailable();
         bool show = _batchRunning
-                    || (!Locked && _rows.Any(WouldShow)
+                    || (!InstallsLocked && _rows.Any(WouldShow)
                         && AuthClient.CanDownload(_settings, _catalog.DownloadServer)
                         && (updates > 0 || HasAnyToDownload(false)));
         bool stopping = _batchRunning && _batchCts?.IsCancellationRequested == true;
@@ -2939,10 +2961,10 @@ public sealed class MainForm : Form
     private async Task UpdateLauncherAsync()
     {
         if (_catalog.Self == null || _launcherUpdating) return;
-        if (Locked)
+        // As the command line's --self-update: show lock, or a damaged claude.json (read afresh).
+        if (InstallLock.Message(InstallLockReason(), "Show lock is on — turn it off to update JB Theatre Tools.") is { } refused)
         {
-            HouseMessage.Show(this, "Show lock is on — turn it off to update JB Theatre Tools.", "Update JB Theatre Tools",
-                            MessageBoxButtons.OK, MessageBoxIcon.Information);
+            HouseMessage.Show(this, refused, "Update JB Theatre Tools", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
         if (LauncherBusy())
@@ -2973,7 +2995,7 @@ public sealed class MainForm : Form
             }
             // Installed. Restart now unless something started meanwhile (an install, show lock, a dialog that's open)
             // — then the new version opens next time.
-            if (Locked || LauncherBusy() || OwnedForms.Length > 0 || Application.OpenForms.Count > 1)
+            if (InstallLockReason() != InstallLock.Reason.None || LauncherBusy() || OwnedForms.Length > 0 || Application.OpenForms.Count > 1)
             {
                 _updateBannerText.Text = $"JB Theatre Tools {staged.Tag} is installed — it opens next time you start JB Theatre Tools.";
                 button.Visible = false;
@@ -3067,7 +3089,8 @@ public sealed class MainForm : Form
             WebTriggerApps: TriggerAppChoices,
             WebTriggerHasToken: () => _triggerToken.Length > 0,
             WebTriggerTokenChanged: ReloadTriggerToken,
-            PublishShowLock: on => _ = PublishSharedLockAsync(on)));
+            PublishShowLock: on => _ = PublishSharedLockAsync(on),
+            ClaudeSettingsDamaged: () => InstallLock.Check(false) == InstallLock.Reason.Damaged));
         dlg.ApplyTheme(Theme.IsDark(_settings.Appearance));
         // Settings has no Cancel: every control edits the live settings object as it changes (as the mac sheet does), so
         // closing it with its X is the same as Done. (Only Done used to apply and save them: after the X the window
@@ -3326,7 +3349,7 @@ public sealed class MainForm : Form
     /// <summary>Opens a backup and shows what it holds; true when the launcher's own settings were restored.</summary>
     private bool RestoreAll(IWin32Window owner)
     {
-        if (Locked) return false;
+        if (BlockedByLock("restore all")) return false;
         Directory.CreateDirectory(BackupResults.DocumentsFolder);
         using var pick = new OpenFileDialog
         {
@@ -3359,7 +3382,7 @@ public sealed class MainForm : Form
                     if (_rows.FirstOrDefault(r => r.App.Id == id) is { } row)
                         await InstallSlotAsync(row, null, edition, interactive: false);
                 },
-                () => Locked, Theme.IsDark(_settings.Appearance));
+                () => InstallLock.Message(InstallLockReason(), "Restoring waits until show lock is off."), Theme.IsDark(_settings.Appearance));
         }
         catch
         {
@@ -3511,7 +3534,8 @@ public sealed class MainForm : Form
     {
         public bool ShowLock => f._settings.ShowLock;
         public string? ShowLockWarning => f._sharedLock.WarningNow;   // the suite lock only (an app's own switch isn't the trigger's)
-        public bool? AppsShowLock => ClaudeSettingsFile.SuiteShowLock() == true;
+        public bool? AppsShowLock => ClaudeSettingsFile.AppsShowLockOn();   // a damaged claude.json counts as on (fail closed)
+        public bool ClaudeSettingsDamaged => ClaudeSettingsFile.IsDamaged();
 
         /// <summary>Exactly Ctrl+L: the launcher's lock, the suite lock in claude.json, and every download stopped. Already
         /// on for the launcher only: the write to claude.json is tried again.</summary>
@@ -3585,7 +3609,7 @@ public sealed class MainForm : Form
         var export = new ToolStripMenuItem("Export setup…") { ToolTipText = "Save which apps are installed, to set up another machine the same way" };
         export.Click += (_, _) => ExportSetup();
         menu.Items.Add(export);
-        var import = new ToolStripMenuItem("Import setup…") { Enabled = !Locked && !_batchRunning };
+        var import = new ToolStripMenuItem("Import setup…") { Enabled = !InstallsLocked && !_batchRunning };
         import.Click += async (_, _) => await ImportSetupAsync();
         menu.Items.Add(import);
         menu.Items.Add(new ToolStripSeparator());
@@ -3661,9 +3685,9 @@ public sealed class MainForm : Form
 
     private async Task ImportSetupAsync()
     {
-        if (Locked)
+        if (InstallLock.Message(InstallLockReason(), "Show lock is on — turn it off to import a setup.") is { } refused)
         {
-            HouseMessage.Show(this, "Show lock is on — turn it off to import a setup.", "Import setup", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            HouseMessage.Show(this, refused, "Import setup", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
         using var ofd = new OpenFileDialog
@@ -3701,9 +3725,9 @@ public sealed class MainForm : Form
                                                     plan.ToInstall.Count > 0, Path.GetFileName(ofd.FileName), dark);
         if (preview.ShowDialog(this) != DialogResult.OK) return;
         // Something may have started while the dialogs were open (an automatic update, show lock).
-        if (Locked)
+        if (InstallLock.Message(InstallLockReason(), "Show lock is on — turn it off to import a setup.") is { } refusedNow)
         {
-            HouseMessage.Show(this, "Show lock is on — turn it off to import a setup.", "Import setup", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            HouseMessage.Show(this, refusedNow, "Import setup", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
         if (_batchRunning && plan.ToInstall.Count > 0)
@@ -3823,7 +3847,7 @@ public sealed class MainForm : Form
                 OpenSettings();
                 return true;
             case Keys.Control | Keys.U:
-                if (!Locked && !_batchRunning && UpdatesAvailable() > 0) _ = UpdateAllAsync();
+                if (!InstallsLocked && !_batchRunning && UpdatesAvailable() > 0) _ = UpdateAllAsync();
                 return true;
             case Keys.Control | Keys.L:
                 RequestShowLock(!Locked);

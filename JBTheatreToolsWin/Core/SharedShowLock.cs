@@ -10,6 +10,30 @@ namespace JBTheatreTools;
 /// While claude.json is damaged (it exists but can't be read) the warning says so and the window offers to replace it
 /// (<see cref="ReplaceDamagedAsync"/>); a waiting unlock keeps waiting then, because every reader takes a damaged file as
 /// show lock on.</summary>
+/// <summary>The window's installs, updates, uninstalls, roll backs, setup imports, restores and its own update, refused as
+/// show lock refuses them while claude.json is damaged: the same set the command line refuses
+/// (<c>Cli.ShowLockRefusal</c>), so a damaged file stops them however they are asked for. The file is read again at each
+/// action, so a file mended or replaced elsewhere (Stagehand) lets them go ahead at once.</summary>
+public static class InstallLock
+{
+    public const string DamagedReason = "Claude's settings file is damaged, so show lock is treated as on. Use Replace Damaged File.";
+
+    public enum Reason { None, ShowLock, Damaged }
+
+    /// <summary>Why such an action is refused now: the launcher's own show lock, else a damaged claude.json, read
+    /// afresh.</summary>
+    public static Reason Check(bool launcherLock, string? claudePath = null) =>
+        launcherLock ? Reason.ShowLock : ClaudeSettingsFile.IsDamaged(claudePath) ? Reason.Damaged : Reason.None;
+
+    /// <summary>The refusal's words: the caller's own show lock words, the damaged-file reason, or null.</summary>
+    public static string? Message(Reason reason, string showLockWords) => reason switch
+    {
+        Reason.ShowLock => showLockWords,
+        Reason.Damaged => DamagedReason,
+        _ => null,
+    };
+}
+
 public sealed class SharedShowLock
 {
     public const string OnFailed = "Launcher locked. Couldn't turn on show lock for apps.";
@@ -109,6 +133,38 @@ public sealed class SharedShowLock
         false => Damaged ? OffDamaged : OffFailed,
         _ => null,
     };
+
+    /// <summary>The lock banner's line when claude.json is damaged and no show lock write waits on it: every app takes the
+    /// file as locked, so installs and updates are refused (the command line too) until it's replaced.</summary>
+    public const string DamagedNotice = "Claude's settings file is damaged, so show lock is treated as on for apps.";
+
+    /// <summary>What the window's lock banner says and offers: the warning line (null when the apps see what the launcher
+    /// does and the file can be read), "Replace Damaged File", and Retry (only when a write waits).</summary>
+    public sealed record Banner(string? Warning, bool OfferReplace, bool OfferRetry);
+
+    /// <summary>The lock banner from the waiting suite write (<paramref name="pending"/>; <paramref name="writeDamaged"/> =
+    /// it was seen failing on a damaged file), a waiting app switch's line (<paramref name="apps"/>) and whether
+    /// claude.json is damaged as last read (<paramref name="fileDamaged"/>). A waiting write keeps its own "Launcher
+    /// locked/unlocked…" words, said as damaged when the file is; with nothing waiting a damaged file still gets its line
+    /// and the Replace button, so the window always says why installs and updates are refused.</summary>
+    public static Banner BannerFor(bool? pending, bool writeDamaged, string? apps, bool fileDamaged)
+    {
+        bool damaged = writeDamaged || fileDamaged;
+        string? write = pending switch
+        {
+            true => damaged ? OnDamaged : OnFailed,
+            false => damaged ? OffDamaged : OffFailed,
+            _ => null,
+        };
+        var parts = new[] { write ?? (fileDamaged ? DamagedNotice : null), apps }.Where(x => x != null).ToArray();
+        return new Banner(parts.Length == 0 ? null : string.Join(" ", parts),
+                          OfferReplace: fileDamaged || (pending != null && writeDamaged),
+                          OfferRetry: pending != null || apps != null);
+    }
+
+    /// <summary>The banner as things stand here, with <paramref name="apps"/> and <paramref name="fileDamaged"/> from the
+    /// caller.</summary>
+    public Banner BannerNow(string? apps, bool fileDamaged) => BannerFor(Pending, Damaged, apps, fileDamaged);
 
     /// <summary>For an answer that can't wait for a write on its way (the web trigger): the warning, or that a lock-on is
     /// still being written.</summary>
@@ -472,6 +528,27 @@ public sealed class AppShowLockWrites(Func<string, bool, bool> write)
         lock (_sync)
             foreach (var (id, e) in _entries.ToList())
                 if (e.Failed && file.Contains(id) == e.On) _entries.Remove(id);
+    }
+
+    /// <summary>Which apps count as show-locked: those whose own lock is on (or waits to be written on), or every app
+    /// while claude.json can't be read (<c>EveryApp</c>: fail closed, as every app takes it).</summary>
+    public sealed record Locks(IReadOnlySet<string> Apps, bool EveryApp)
+    {
+        public static readonly Locks None = new(new HashSet<string>(StringComparer.Ordinal), false);
+        public bool Contains(string id) => EveryApp || Apps.Contains(id);
+        /// <summary>Why every app counts as locked, for its row; null when each app's own switch decides.</summary>
+        public string? Note => EveryApp ? ClaudeSettingsFile.DamagedAppLock : null;
+        public bool SameAs(Locks other) => EveryApp == other.EveryApp && Apps.SetEquals(other.Apps);
+    }
+
+    /// <summary>From claude.json as read (<see cref="ClaudeSettingsFile.AppShowLocks"/>; null = damaged) and the writes
+    /// here: reconciled, then <see cref="Effective"/>. A damaged file reconciles nothing and counts every app as
+    /// locked.</summary>
+    public Locks LocksFrom(HashSet<string>? file)
+    {
+        if (file == null) return new Locks(Effective(Array.Empty<string>()), true);
+        Reconcile(file);
+        return new Locks(Effective(file), false);
     }
 
     /// <summary>The banner's line while an app write waits, or null.</summary>

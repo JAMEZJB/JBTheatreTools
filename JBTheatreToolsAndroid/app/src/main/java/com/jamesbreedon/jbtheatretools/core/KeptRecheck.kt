@@ -4,7 +4,9 @@ import com.jamesbreedon.jbtheatretools.net.DownloadCancelledException
 import com.jamesbreedon.jbtheatretools.net.GitHubClient
 import com.jamesbreedon.jbtheatretools.net.ReleaseAsset
 import com.jamesbreedon.jbtheatretools.net.ReleaseInfo
+import java.io.File
 import java.io.IOException
+import java.util.UUID
 
 /** The release an exact tag names, by version equality (so "1.2.0" finds "v1.2.0"), paging back as far as needed. */
 object ReleaseLookup {
@@ -32,6 +34,15 @@ object ReleaseLookup {
     }
 }
 
+/** When a build may install with no signed checksum list in its release: the first install and a retry ask the same. */
+object ListRule {
+    /**
+     * Only a hand-picked FULL release ([lenient], from Install version) that predates the list: its suite certificate
+     * and package are its checks. A development build never installs without its list.
+     */
+    fun mayGoWithoutList(lenient: Boolean, tag: String): Boolean = lenient && !VersionCompare.isDev(tag)
+}
+
 /**
  * A kept build's second look before a retry installs it (the app has already been removed), beyond its record's
  * SHA-256, which [SafeReinstall] has just checked against the file:
@@ -41,10 +52,15 @@ object ReleaseLookup {
  *     Development builds switch says now.
  *
  * Kept builds are retried so they install without the network, so for a full release an unreachable feed, or a
- * release that isn't listed any more, leaves the other checks standing. A development build always needs its list:
- * without it, it isn't installed. A list that ARRIVES but can't be read or verified (a venue's sign-in page, a cut-off
- * file, a bad signature) never deletes the build: it's kept, not installed, for another try on another network. Only a
- * list that verifies and vouches for different bytes refuses the build for good ([SafeReinstall.Verdict.Refused]).
+ * release that isn't listed any more, leaves the other checks standing. "Unreachable" includes a reply to the RELEASES
+ * page that isn't a release list (a venue's sign-in page there reads as no feed at all): a full release then installs
+ * on its record, the suite certificate and the package, exactly as offline. That is on purpose, not a gap.
+ *
+ * A development build always needs its list: without it (no feed, a release that isn't listed, or one that doesn't
+ * publish a list, hand-picked or not) it isn't installed. A list that ARRIVES but can't be read or verified (a
+ * venue's sign-in page in place of the list, a cut-off file, a bad signature) never deletes the build: it's kept, not
+ * installed, for another try on another network. Only a list that verifies and vouches for different bytes refuses
+ * the build for good ([SafeReinstall.Verdict.Refused]).
  */
 class KeptRecheck(
     private val app: CatalogApp,
@@ -52,8 +68,11 @@ class KeptRecheck(
     private val offline: (StagedBuild) -> Unit,
     /** The release feed, or null when there is none. */
     private val feed: Feed?,
-    /** The Development builds switch now (only for the wording: the release is found whatever it says). */
-    private val devChannel: () -> Boolean,
+       /**
+     * The feed lists development builds (a passphrase or token is saved): what a development build whose release isn't
+     * listed needs. The Development builds switch plays no part (the release is found whatever it says).
+     */
+    private val listsDevBuilds: () -> Boolean,
     /** The key the list must be signed with: the suite key (a test passes its throwaway key). */
     private val publicKey: String = Minisign.SUITE_PUBLIC_KEY,
     private val log: (String) -> Unit = {},
@@ -81,13 +100,16 @@ class KeptRecheck(
             )
         }
         val dev = VersionCompare.isDev(staged.tag)
-        val again = if (dev && !devChannel()) "try again with Development builds on" else "try again on another network"
+        val again = "try again on another network"
 
-        /** The list couldn't be reached: a full release installs on its other checks; a development build doesn't. */
-        fun unreached(why: String): SafeReinstall.Verdict {
+        /**
+         * The list couldn't be reached: a full release installs on its other checks; a development build doesn't.
+         * [then] is what helps the person.
+         */
+        fun unreached(why: String, then: String = again): SafeReinstall.Verdict {
             if (dev) {
                 log("reinstall ${app.id}: $why; $tag is a development build, so it isn't installed without its signed list")
-                return SafeReinstall.Verdict.Keep("couldn't check it against the release's signed list: $why; it's kept, $again")
+                return SafeReinstall.Verdict.Keep("couldn't check it against the release's signed list: $why; it's kept, $then")
             }
             log("reinstall ${app.id}: $why; $tag checked against its record, the suite certificate and the package")
             return SafeReinstall.Verdict.Passed
@@ -106,14 +128,31 @@ class KeptRecheck(
         } catch (e: DownloadCancelledException) {
             throw e
         } catch (e: ReleaseLookup.NotFound) {
-            return unreached(e.message ?: "the release isn't listed")
+            // Not listed: without a passphrase or token the feed lists full releases only (another network wouldn't
+            // change that); with one, the release has gone from the feed.
+            val then = when {
+                !dev -> again
+                !listsDevBuilds() -> "development builds are listed only with the suite passphrase: enter it in About, under Download access, then try again"
+                else -> "try again once its release is listed again"
+            }
+            return unreached(e.message ?: "the release isn't listed", then)
         } catch (e: IOException) {
+            // Whatever the releases page said that isn't a release list (no connection, a server error, a venue's
+            // sign-in page in its place) counts as no feed: a full release installs on its other checks, on purpose.
             return unreached("the release feed couldn't be reached (${UserMessage.of(e)})")
         }
         val sumsAsset = release.assets.firstOrNull { it.name == SUMS }
         val sigAsset = release.assets.firstOrNull { it.name == SIG }
         if (sumsAsset == null || sigAsset == null) {
-            if (plan.lenient) {
+            if (dev) {
+                // Hand-picked or not: a development build never installs without its list.
+                log("reinstall ${app.id}: $tag publishes no signed checksum list; a development build isn't installed without one, so it's kept")
+                return SafeReinstall.Verdict.Keep(
+                    "couldn't check it against the release's signed list: the release doesn't publish one, and a " +
+                        "development build isn't installed without it; it's kept",
+                )
+            }
+            if (ListRule.mayGoWithoutList(plan.lenient, staged.tag)) {
                 // A hand-picked version that predates the list: its certificate and package were its checks the first
                 // time too.
                 log("reinstall ${app.id}: $tag predates the signed checksum list; checked against its record, the suite certificate and the package")
@@ -151,8 +190,47 @@ class KeptRecheck(
 
     private fun why(e: Exception): String = e.message?.trim()?.trimEnd('.')?.takeIf { it.isNotEmpty() } ?: e.javaClass.simpleName
 
+    /**
+     * The release feed as the launcher reads it through [client]: [app]'s releases, and a small asset's bytes, held to
+     * the ceiling given, through a file of its own in [downloads] that is deleted once read.
+     */
+    class ClientFeed(private val client: GitHubClient, private val app: CatalogApp, private val downloads: File) : Feed {
+        override fun releasesPage(page: Int): List<ReleaseInfo> = client.releasesPage(app.owner, app.repo, page)
+
+        override fun fetch(asset: ReleaseAsset, max: Long): ByteArray {
+            downloads.mkdirs()
+            val file = File(downloads, "${app.id}-recheck-${UUID.randomUUID()}-${PathSafe.component(asset.name)}")
+            try {
+                client.downloadAsset(app.owner, app.repo, asset.id, file, maxBytes = max, name = asset.name)
+                return DownloadLimits.readBytes(file, asset.name, max)
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
     companion object {
         const val SUMS = "SHA256SUMS"
         const val SIG = "SHA256SUMS.minisig"
+
+        /**
+         * The second look the launcher gives [app]'s kept build: [client]'s feed (null: there is none), with the
+         * advice for a development build that isn't listed taken from whether [client] sends a passphrase or token.
+         */
+        fun forLauncher(
+            app: CatalogApp,
+            client: GitHubClient?,
+            downloads: File,
+            offline: (StagedBuild) -> Unit,
+            publicKey: String = Minisign.SUITE_PUBLIC_KEY,
+            log: (String) -> Unit = {},
+        ) = KeptRecheck(
+            app = app,
+            offline = offline,
+            feed = client?.let { ClientFeed(it, app, downloads) },
+            listsDevBuilds = { client?.sendsCredential == true },
+            publicKey = publicKey,
+            log = log,
+        )
     }
 }

@@ -22,8 +22,8 @@ processes (and across threads of one process).
    switch then says it couldn't be saved, with a way to try again). Never write without the lock.
 4. **Never delete the lock file.** Don't rename it, replace it or write anything in it either. It is created the first
    time it is needed and then stays. The lock is the operating system's lock on that file, not the file itself.
-5. **Never replace an unreadable `claude.json` by yourself.** If the file exists but can't be read, isn't JSON, isn't a
-   JSON object or its `schema` isn't exactly the integer 1 (see [Reading](#reading-claudejson)), the write fails and the
+5. **Never replace an unreadable `claude.json` by yourself.** If the file exists but can't be read, isn't plain UTF-8,
+   isn't JSON, isn't a JSON object or its `schema` isn't exactly the integer 1 (see [Reading](#reading-claudejson)), the write fails and the
    file is left exactly as it is: writing a fresh file over it would drop every app's permissions, every show lock and
    Claude's switch. Only a missing file starts a fresh one: `{"schema": 1, "enabled": false, "showLock": false,
    "apps": {}}` plus the change. The one exception is a person asking for it: see
@@ -33,18 +33,43 @@ processes (and across threads of one process).
 
 Every reader (Stagehand, every app, both launchers) reads the file the same way:
 
+- **Plain UTF-8 without a byte order mark, decoded strictly, then parsed.** A file that starts with a UTF-8 byte order
+  mark (`EF BB BF`), isn't valid UTF-8 (a strict decode: no replacement characters, no encoded surrogates, no overlong
+  forms) or holds a NUL byte (UTF-16 and UTF-32 always do; a JSON text never does) is damaged. Python:
+  `raw.decode("utf-8")`, then `json.loads(text)`; never `json.loads(raw)`, which takes a BOM and UTF-16/32 on bytes.
+  Swift: refuse the BOM and NUL, check that `String(decoding:as: UTF8.self)` gives back the same bytes, then
+  `JSONSerialization` (which would otherwise take a BOM and UTF-16/32). .NET: refuse the BOM, decode with
+  `new UTF8Encoding(false, throwOnInvalidBytes: true)`, then `JsonNode.Parse` the text. Every writer writes UTF-8
+  without a BOM.
 - **Schema 1 is exactly the integer 1.** `1` is schema 1; `1.0`, `1.5`, `1e0`, `true` and `"1"` are not. Python:
   `type(x) is int and x == 1` (`bool` is a subclass of `int`, and `1.0 == 1`, so `x == 1` alone is wrong). Swift: an
   integer `NSNumber` (not a `CFBoolean`, not a double, not an `NSDecimalNumber`) equal to 1. .NET: a JSON number
   written without `.`, `e` or `E` whose value is 1.
+- **`showLock`** (the suite-wide one, and each app's own under `apps.<app id>`): JSON `true` is on; JSON `false`, or no
+  `showLock` at all, is off; anything else (`1`, `1.0`, `"true"`, `null`, …) counts as on, as a damaged file does (fail
+  closed). Python: `value is not False` once the key is there (`show_lock_on` below). Swift: a `CFBoolean`, never
+  `as? Bool` (that takes the numbers 1 and 0 too). .NET: a JSON `true` or `false` token. A writer that sets it writes
+  `true` or `false`, over whatever was there.
 - **Missing:** nobody has turned anything on (every switch creates the file): Claude is off, show lock is off.
 - **Damaged** (it exists but can't be read, isn't JSON, isn't a JSON object or isn't schema 1): **fail closed.** Claude
   counts as not connected (everything Claude asks for is refused), and **show lock counts as on** for every app,
   including an app's own equipment sends that don't go through Claude (Stagehand's `show_lock_state` says `"unknown"`
   and `is_show_locked(strict=True)` treats that as locked). A launcher can't share its show lock while the file is
-  damaged: its lock banner says "Claude's settings file is damaged, so show lock can't be shared with apps." and offers
-  to replace the file. A launcher's unlock that is still waiting to be written keeps waiting (and keeps saying so)
-  until the file can be read again or is replaced, because the apps still take the damaged file as locked.
+  damaged. Whenever the file is damaged (checked at start and whenever the window comes forward) a launcher's lock
+  banner says "Claude's settings file is damaged, so show lock is treated as on for apps." and offers to replace the
+  file; while one of its show lock writes waits on the damaged file it says "Launcher locked." or "Launcher unlocked."
+  followed by "Claude's settings file is damaged, so show lock can't be shared with apps." instead. A launcher's unlock that is still waiting to be written keeps waiting (and keeps saying so)
+  until the file can be read again or is replaced, because the apps still take the damaged file as locked. Every app's
+  own show lock counts as on too: a launcher leaves every app out of Update All and automatic updates, as it does an
+  app whose own lock is on, and each row says "Claude's settings file is damaged: treated as show lock on". A
+  launcher's command line refuses every verb show lock pauses (installs, updates, uninstalls, `--install-file`,
+  `--restore-all`, `--self-update`) for every app, with the exit code show lock gives that verb and "Claude's settings
+  file is damaged, so show lock is treated as on. Open the launcher and use Replace Damaged File." Its `status` action
+  says `apps_show_lock: true` and `claude_settings_damaged: true` (`false` while the file can be read or is missing).
+  A launcher's window refuses the same actions (Install, Update, Uninstall, Roll back, Import Setup, Restore and its
+  own update), the way its own show lock does, saying "Claude's settings file is damaged, so show lock is treated as on.
+  Use Replace Damaged File." It reads the file again at each of them, so a file mended or replaced elsewhere lets them
+  go ahead at once.
 
 ## Files
 
@@ -94,8 +119,9 @@ Don't open the lock file without sharing (`FileShare.None`): the next writer cou
 3. Read `claude.json`. Missing: start from the fresh file above. Unreadable: let go of the lock and fail (rule 5).
 4. Change your part, and only your part.
 5. Write a new temporary file in the same folder (owner-only; on Windows in binary mode, `O_BINARY`, so nothing
-   translates the newlines), flush it to disk (`fsync`; .NET `Flush(flushToDisk: true)`, which is `FlushFileBuffers`)
-   and only then replace `claude.json` with it, so a power cut leaves the old copy or the whole new one, never an empty
+   translates the newlines), flush it to disk (`fsync`; on macOS `fcntl(F_FULLFSYNC)` first, because `fsync` there
+   leaves the data in the drive's cache, and `fsync` if that is refused; .NET `Flush(flushToDisk: true)`, which is
+   `FlushFileBuffers`) and only then replace `claude.json` with it, so a power cut leaves the old copy or the whole new one, never an empty
    file. On Windows a replace can be refused for a moment while a reader has the file open: try it again, up to 10
    times 50 ms apart. Remove the temporary file if the write fails.
 6. Let go of the lock and close the file, on every path, including a failed write.
@@ -116,25 +142,34 @@ program itself, and the result (saved, or the failure with a Retry) follows.
 ## Replacing a damaged file
 
 Only when a person asks for it (never by itself), after a confirmation that says what is lost. The launchers offer
-it from the lock banner ("Replace Damaged File") while a show lock write waits on a damaged file; Stagehand offers its
+it from the lock banner ("Replace Damaged File") whenever the file is damaged; Stagehand offers its
 own. Every program does exactly this:
 
 1. Take the lock (the normal wait, 2 s).
 2. Read `claude.json` again. If it can be read now, or is missing, replace nothing: let go, and write the change as
    usual (a missing file starts fresh).
-3. Rename the damaged file, in the same folder, to `claude.json.damaged-<UTC time>`, the time as
+3. Write a fresh schema 1 file to a temporary file as in step 5 of [Steps](#steps) (flushed to disk), but don't
+   replace anything yet: `{"schema": 1, "enabled": false, "showLock": <value>, "apps": {}}`. Claude stays switched **off** until the
+   person turns it on in Stagehand. `showLock` is the replacing program's own show lock, read when the person has
+   confirmed (a launcher writes its own; a program without one writes `true`, which is what every reader took the
+   damaged file to mean, unless the person chose otherwise in the same step). No app entries: every app's Claude
+   permissions go back to their defaults and **every app's own show lock is off**. The confirmation says so, and names
+   no show lock state that could change while it is open.
+4. Keep a copy of the damaged file in the same folder as `claude.json.damaged-<UTC time>`, the time as
    `yyyyMMddTHHmmssZ` (for example `claude.json.damaged-20261209T155221Z`); if that name is taken, add `-2`, `-3` and
    so on. Never over an existing file, and **never delete the damaged copy**: it is the only record of what was set.
-   On Windows a rename refused while a reader has the file open is tried again as a replace is (up to 10 times 50 ms
-   apart).
-4. Write a fresh schema 1 file as in step 5 above: `{"schema": 1, "enabled": false, "showLock": <value>, "apps": {}}`.
-   Claude stays switched **off** until the person turns it on in Stagehand. `showLock` is the replacing program's own
-   show lock (a launcher writes its own; a program without one writes `true`, which is what every reader took the
-   damaged file to mean, unless the person chose otherwise in the same step). No app entries: every app's Claude
-   permissions and its own show lock go back to their defaults.
-5. If the fresh file can't be written, rename the damaged copy back to `claude.json`, so nothing has changed.
-6. Let go of the lock. Tell the person that the apps' permissions are back to their defaults, that Claude is off, and
-   that the damaged copy is kept beside the new file, by name.
+   Make it a hard link (`link`; Windows `CreateHardLink`) where the volume has them; where it doesn't (macOS FAT and
+   exFAT refuse `link` with `ENOTSUP`, errno 45), copy the bytes into a file created with `O_EXCL` (.NET
+   `FileMode.CreateNew`). An existing name (`EEXIST`) means try the next one. Flush a copied file to disk as the
+   temporary file is; on macOS and Linux flush a hard link's file too (an NTFS link needs no flush). If no copy can be
+   kept, remove the temporary file and stop: nothing has changed. A folder where `claude.json` should be
+   can't be copied: nothing is replaced, and the person moves it away.
+5. Replace `claude.json` with the temporary file, in one step (`rename`; .NET `File.Move(…, overwrite: true)`; on
+   Windows tried again as in step 5 of [Steps](#steps)). `claude.json` is never missing on the way: until this step it is the
+   damaged file, which every reader takes as show lock on, and after it the fresh one. If the replace fails, remove the
+   temporary file: `claude.json` is still the damaged file (the kept copy stays; it is the same bytes).
+6. Let go of the lock. Tell the person that every app's own show lock is off and its permissions are back to their
+   defaults, that Claude is off, and that the damaged copy is kept beside the new file, by name.
 
 ## Python reference
 
@@ -181,6 +216,9 @@ if os.name == "nt":
     def _unlock(fd: int) -> None:
         os.lseek(fd, 0, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+    def _flush_to_disk(fd: int) -> None:
+        os.fsync(fd)                                # FlushFileBuffers
 else:
     import fcntl
 
@@ -193,6 +231,15 @@ else:
 
     def _unlock(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def _flush_to_disk(fd: int) -> None:
+        if hasattr(fcntl, "F_FULLFSYNC"):            # macOS: fsync leaves the data in the drive's cache
+            try:
+                fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+                return
+            except OSError:
+                pass                                 # refused by this file system: fsync instead
+        os.fsync(fd)
 
 
 @contextlib.contextmanager
@@ -232,8 +279,9 @@ def is_schema_one(value) -> bool:
 
 
 def load(path) -> dict | None:
-    """claude.json, or None when there is none. Raises Unreadable when it exists but can't be read, isn't a JSON
-    object or isn't schema 1. A reader that gets Unreadable fails closed: Claude not connected, show lock on."""
+    """claude.json, or None when there is none. Raises Unreadable when it exists but can't be read, isn't plain UTF-8
+    (a byte order mark, UTF-16/32 or invalid UTF-8), isn't a JSON object or isn't schema 1. A reader that gets
+    Unreadable fails closed: Claude not connected, show lock on."""
     try:
         with open(path, "rb") as f:
             raw = f.read()
@@ -241,8 +289,14 @@ def load(path) -> dict | None:
         return None
     except OSError as e:
         raise Unreadable(f"{path} can't be read ({e})") from e
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise Unreadable(f"{path} starts with a byte order mark")
     try:
-        data = json.loads(raw)
+        text = raw.decode("utf-8")   # strict; never json.loads(raw), which takes a BOM and UTF-16/32
+    except UnicodeDecodeError as e:
+        raise Unreadable(f"{path} isn't UTF-8 ({e})") from e
+    try:
+        data = json.loads(text)
     except ValueError as e:
         raise Unreadable(f"{path} isn't JSON ({e})") from e
     if not isinstance(data, dict) or not is_schema_one(data.get("schema")):
@@ -250,25 +304,47 @@ def load(path) -> dict | None:
     return data
 
 
-def write_private(path, text: str) -> None:
-    """A new temporary file in the same folder, owner-only, flushed to disk, then an atomic replace (tried again on
-    Windows)."""
-    path = os.fspath(path)
+def show_lock_on(entry: dict) -> bool:
+    """showLock in the file (entry is the file, or one app's entry under "apps"): true is on; false or none at all is
+    off; anything else (1, "true", None...) counts as on (fail closed)."""
+    return "showLock" in entry and entry["showLock"] is not False
+
+
+def _write_temp(path: str, text: str) -> str:
+    """A new temporary file beside path, owner-only, flushed to disk. Removed again if it can't be written."""
     tmp = f"{path}.{os.getpid()}.{time.monotonic_ns()}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY, 0o600)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(text.encode("utf-8"))
             f.flush()
-            os.fsync(f.fileno())
-        for attempt in range(REPLACE_TRIES):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:
-                if os.name != "nt" or attempt == REPLACE_TRIES - 1:
-                    raise
-                time.sleep(REPLACE_EVERY)
+            _flush_to_disk(f.fileno())
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+    return tmp
+
+
+def _replace_with(tmp: str, path: str) -> None:
+    """An atomic replace of path by tmp, tried again on Windows while a reader has path open."""
+    for attempt in range(REPLACE_TRIES):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == REPLACE_TRIES - 1:
+                raise
+            time.sleep(REPLACE_EVERY)
+
+
+def write_private(path, text: str) -> None:
+    """A new temporary file in the same folder, owner-only, flushed to disk, then an atomic replace (tried again on
+    Windows)."""
+    path = os.fspath(path)
+    tmp = _write_temp(path, text)
+    try:
+        _replace_with(tmp, path)
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
@@ -292,21 +368,41 @@ def damaged_name(path, now: datetime.datetime | None = None) -> str:
     return f"{os.path.basename(os.fspath(path))}.damaged-{now.astimezone(datetime.timezone.utc):%Y%m%dT%H%M%SZ}"
 
 
-def _move_aside(src: str, dst: str) -> None:
-    for attempt in range(REPLACE_TRIES):
+def _keep_copy(src: str, dst: str) -> None:
+    """dst becomes a copy of src, flushed to disk, never over an existing file (FileExistsError: try the next name). A
+    hard link where the volume has them; otherwise (macOS FAT/exFAT: ENOTSUP) the bytes, into a file made with
+    O_EXCL."""
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        raise
+    except OSError:
+        with open(src, "rb") as f:                   # no hard links here: copy it
+            data = f.read()
+        fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY, 0o600)
         try:
-            os.rename(src, dst)   # dst is checked to be free first (under the lock nobody else makes these names)
-            return
-        except PermissionError:
-            if os.name != "nt" or attempt == REPLACE_TRIES - 1:
-                raise
-            time.sleep(REPLACE_EVERY)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                _flush_to_disk(f.fileno())
+        except BaseException:
+            os.unlink(dst)                           # the half-made copy, never the damaged file itself
+            raise
+        return
+    if os.name != "nt":                              # the new name reaches the disk with the file (NTFS: no need)
+        fd = os.open(dst, os.O_RDONLY)
+        try:
+            _flush_to_disk(fd)
+        finally:
+            os.close(fd)
 
 
 def replace_damaged(path, show_lock: bool, wait: float = WAIT, now: datetime.datetime | None = None) -> str | None:
-    """A person asked to replace a damaged claude.json ("Replacing a damaged file"). Returns the name the damaged copy is
-    kept under, beside the fresh file; None when the file can be read now or is missing (nothing replaced: write as
-    usual). Raises LockBusy or OSError when nothing could be done; the damaged copy is never deleted."""
+    """A person asked to replace a damaged claude.json ("Replacing a damaged file"). Returns the name a copy of the
+    damaged file is kept under, beside the fresh file; None when the file can be read now or is missing (nothing
+    replaced: write as usual). Raises LockBusy or OSError when nothing could be done: claude.json is then as it was.
+    claude.json is never missing on the way: the fresh file is written first, a copy of the damaged one is kept, and
+    only then does the fresh file replace it."""
     path = os.fspath(path)
     with settings_file_lock(path, wait):
         try:
@@ -314,19 +410,24 @@ def replace_damaged(path, show_lock: bool, wait: float = WAIT, now: datetime.dat
             return None
         except Unreadable:
             pass
-        base = os.path.join(os.path.dirname(os.path.abspath(path)), damaged_name(path, now))
-        for n in range(1, 101):
-            kept = base if n == 1 else f"{base}-{n}"
-            if not os.path.lexists(kept):
-                break
-        else:
-            raise OSError(f"no free name to keep the damaged {path} under")
-        _move_aside(path, kept)
+        if os.path.isdir(path):
+            raise OSError(f"{path} is a folder: no copy of it can be kept, so it is left as it is")
+        tmp = _write_temp(path, json.dumps({**empty(), "showLock": bool(show_lock)}, indent=2))   # 1. the fresh file
         try:
-            write_private(path, json.dumps({**empty(), "showLock": bool(show_lock)}, indent=2))
-        except BaseException:
-            os.rename(kept, path)   # nothing changed
-            raise
+            base = os.path.join(os.path.dirname(os.path.abspath(path)), damaged_name(path, now))
+            for n in range(1, 101):                                                                  # 2. a kept copy
+                kept = base if n == 1 else f"{base}-{n}"
+                try:
+                    _keep_copy(path, kept)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise OSError(f"no free name to keep the damaged {path} under")
+            _replace_with(tmp, path)                                                                 # 3. in one step
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
         return os.path.basename(kept)
 ```
 
@@ -340,6 +441,9 @@ def set_app_show_lock(app_id: str, on: bool) -> None:
     with _write_lock:
         update(settings_file(), change)   # LockBusy / Unreadable: say the switch wasn't saved
 ```
+
+Reading a show lock (the suite's, or an app's own): `show_lock_on(data)` or `show_lock_on(data["apps"][app_id])`, and
+on when `load` raises `Unreadable`.
 
 A caller turns `LockBusy` and `Unreadable` into "couldn't be saved" for the person, as it would any other failed
 write (and says why when it is `Unreadable`). Replacing a damaged file (a person asked for it) is

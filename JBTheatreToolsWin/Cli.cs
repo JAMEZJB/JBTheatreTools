@@ -157,9 +157,13 @@ public static partial class Cli
                 Log.Debug("cli", $"{cmd}: through the download server {(DownloadAccess.IsUsablePassphrase(_serverPass) ? "with the passphrase" : "without a passphrase (full releases only)")}");
         }
 
-        // Show lock (set in the app) pauses installs, updates and removals — the command line honours it too.
-        if ((settings.ShowLock || ClaudeSettingsFile.SuiteShowLock() == true) && cmd is "--install" or "--install-file" or "--uninstall")
-            return Fail(ExitCode.ShowLock, "show lock is on — installs, updates and uninstalls are paused. Turn it off in JB Theatre Tools (More ▾ → Show lock) first.");
+        // Show lock (set in the app) pauses installs, updates and removals — the command line honours it too. A damaged
+        // claude.json counts as show lock on (fail closed). --self-update is refused the same way.
+        if (ShowLockRefusal(cmd, settings.ShowLock) is { } refused)
+        {
+            Log.Write($"cli: {cmd} refused: {refused.Message}");
+            return Fail(refused.Code, refused.Message);
+        }
 
         return cmd switch
         {
@@ -344,9 +348,8 @@ public static partial class Cli
     {
         var s = catalog.Self;
         if (s == null) { Console.Error.WriteLine("error: no `self` entry in catalog."); return 1; }
-        // The launcher's own show lock, or the suite-wide one set from Stagehand or an app (claude.json).
-        if (settings.ShowLock || ClaudeSettingsFile.SuiteShowLock() == true)
-            return Fail(ExitCode.ShowLock, "show lock is on — turn it off in JB Theatre Tools first.");
+        // The launcher's own show lock, the suite-wide one set from Stagehand or an app, or a damaged claude.json:
+        // RunCommandAsync has already refused (ShowLockRefusal).
         var current = MainForm.CurrentVersion();
         try
         {

@@ -495,13 +495,7 @@ class LauncherRepository private constructor(private val context: Context) {
         onProgress: (InstallProgress) -> Unit,
         onRemovalRequested: () -> Unit,
     ): SafeReinstall.Outcome? = detached(app, Caller(onProgress, onRemovalRequested)) { progress, removalRequested ->
-        reserved(app) {
-            val outcome = ledger.unlessAwaiting(app.id, app.name) {
-                log.log("reinstall ${app.id}: ${plan.from} → ${plan.tag} — preparing it before anything is removed")
-                safeReinstall(app, kind, progress, removalRequested).run(plan)
-            }
-            reported(app, plan, kind, progress, outcome)
-        }
+        runs.older(app, plan, kind, progress, removalRequested) { outcome -> reported(app, plan, progress, outcome) }
     }
 
     /** Another try at installing a build [reinstallOlder] kept after the app was removed. Null when already running. */
@@ -510,11 +504,20 @@ class LauncherRepository private constructor(private val context: Context) {
         record: KeptBuild,
         onProgress: (InstallProgress) -> Unit,
     ): SafeReinstall.Outcome? = detached(app, Caller(onProgress) {}) { progress, _ ->
-        reserved(app) {
-            val staged = record.staged(stagedDir)
-            log.log("reinstall ${app.id}: trying ${staged.tag} again (the app is not installed)")
-            reported(app, record.plan(), record.kind, progress, safeReinstall(app, record.kind, progress) {}.retry(record.plan(), staged))
-        }
+        runs.retry(app, record, record.staged(stagedDir), progress) { outcome -> reported(app, record.plan(), progress, outcome) }
+    }
+
+    /** The slot, the AWAITING refusal, a retry's second look and the records, around each attempt ([DowngradeRuns]). */
+    private val runs by lazy {
+        DowngradeRuns(
+            ledger = ledger,
+            running = ActiveInstalls.running,
+            reinstall = { a -> safeReinstall(a.app, a.kind, a.onProgress, a.onRemovalRequested, a.recheck) },
+            recheckFor = ::keptRecheck,
+            onSlotTaken = { appId -> lastFailure.remove(appId) },
+            onSlotFreed = { appId -> gate.finish(appId) },
+            log = { line -> log.log(line) },
+        )
     }
 
     /** What the screen that started a downgrade hears from it (dropped once that screen goes away). */
@@ -577,29 +580,16 @@ class LauncherRepository private constructor(private val context: Context) {
         runCatching { keptStore.sweep(olderThanMs, System.currentTimeMillis()) }
     }
 
-    /** Runs [block] holding [app]'s one-install-at-a-time slot; null when another install of it holds the slot. */
-    private suspend fun reserved(app: CatalogApp, block: suspend () -> SafeReinstall.Outcome): SafeReinstall.Outcome? =
-        withContext(Dispatchers.IO) {
-            if (!ActiveInstalls.running.add(app.id)) {
-                log.log("reinstall ${app.id}: already downloading or installing — not started again")
-                return@withContext null
-            }
-            lastFailure.remove(app.id)
-            try { block() } finally {
-                ActiveInstalls.running.remove(app.id)
-                gate.finish(app.id)
-            }
-        }
-
-    /** Logs [outcome], keeps or drops the retry record, records a refusal in the history, and leaves the row showing how it ended. */
+    /**
+     * Logs [outcome], records a refusal in the history, and leaves the row showing how it ended. (The record the
+     * outcome leaves is [DowngradeRuns]'s.)
+     */
     private fun reported(
         app: CatalogApp,
         plan: SafeReinstall.Plan,
-        kind: String,
         onProgress: (InstallProgress) -> Unit,
         outcome: SafeReinstall.Outcome,
-    ): SafeReinstall.Outcome {
-        ledger.afterOutcome(plan, kind, outcome)
+    ) {
         when (outcome) {
             is SafeReinstall.Outcome.Installed -> log.log("reinstall ${app.id}: ${outcome.tag} installed")
             is SafeReinstall.Outcome.Kept -> {
@@ -628,15 +618,18 @@ class LauncherRepository private constructor(private val context: Context) {
                 onProgress(InstallProgress(app.id, InstallProgress.Phase.FAILED, message = outcome.reason))
             }
         }
-        return outcome
     }
 
-    /** The real steps behind [SafeReinstall] for [app]. [kind] is kept with the build's record. */
+    /**
+     * The real steps behind [SafeReinstall] for [app]. [kind] is kept with the build's record; [recheck] is a retry's
+     * second look at its kept build.
+     */
     private fun safeReinstall(
         app: CatalogApp,
         kind: String,
         onProgress: (InstallProgress) -> Unit,
         onRemovalRequested: () -> Unit,
+        recheck: SafeReinstall.Recheck?,
     ): SafeReinstall {
         val noStop: () -> Boolean = { false }
         @Suppress("UNCHECKED_CAST")
@@ -678,8 +671,7 @@ class LauncherRepository private constructor(private val context: Context) {
             isCancellation = { it is DownloadCancelledException || it is ShowLockedException },
             describe = { UserMessage.of(it) },
             onStep = { step -> log.debug("reinstall", "${app.id}: ${step.name.lowercase()}") },
-            // Built only when a retry needs it (the feed and the key as they are then).
-            recheck = { plan, staged -> keptRecheck(app).recheck(plan, staged) },
+            recheck = recheck,
         )
     }
 
@@ -720,8 +712,10 @@ class LauncherRepository private constructor(private val context: Context) {
      * A kept build's second look before a retry installs it ([KeptRecheck]): the suite certificate and the package, and
      * the release's signed checksum list, found whatever the Development builds switch says now.
      */
-    private fun keptRecheck(app: CatalogApp) = KeptRecheck(
+    private fun keptRecheck(app: CatalogApp): SafeReinstall.Recheck = KeptRecheck.forLauncher(
         app = app,
+        client = client(),
+        downloads = File(context.cacheDir, "downloads"),
         offline = { staged ->
             when (val r = ApkVerifier.checkSigningCert(context, staged.file)) {
                 is ApkVerifier.Result.Failed -> throw IllegalStateException(r.reason)
@@ -729,26 +723,9 @@ class LauncherRepository private constructor(private val context: Context) {
             }
             checkPackage(app, staged.file, strict = true)
         },
-        feed = client()?.let { client -> keptFeed(client, app) },
-        devChannel = { settings.devChannel },
         publicKey = verificationKey(),
         log = { line -> log.log(line) },
     )
-
-    /** The release feed as [KeptRecheck] reads it: [app]'s releases, and a small asset's bytes held to [max]. */
-    private fun keptFeed(client: GitHubClient, app: CatalogApp) = object : KeptRecheck.Feed {
-        override fun releasesPage(page: Int) = client.releasesPage(app.owner, app.repo, page)
-        override fun fetch(asset: com.jamesbreedon.jbtheatretools.net.ReleaseAsset, max: Long): ByteArray {
-            val dir = File(context.cacheDir, "downloads").apply { mkdirs() }
-            val file = File(dir, "${app.id}-recheck-${java.util.UUID.randomUUID()}-${PathSafe.component(asset.name)}")
-            try {
-                client.downloadAsset(app.owner, app.repo, asset.id, file, maxBytes = max, name = asset.name)
-                return DownloadLimits.readBytes(file, asset.name, max)
-            } finally {
-                file.delete()
-            }
-        }
-    }
 
     /**
      * The release a setup file's held [tag] names, by version equality (so "1.2.0" finds "v1.2.0"); a development
@@ -987,9 +964,10 @@ class LauncherRepository private constructor(private val context: Context) {
         val cache = File(context.cacheDir, "downloads")
         val sumsAsset = release.assets.firstOrNull { it.name == "SHA256SUMS" }
         val sigAsset = release.assets.firstOrNull { it.name == "SHA256SUMS.minisig" }
-        if (lenient && (sumsAsset == null || sigAsset == null)) {
-            // A hand-picked older version that predates the signed checksum list: still only the suite's own build
+        if (ListRule.mayGoWithoutList(lenient, release.tagName) && (sumsAsset == null || sigAsset == null)) {
+            // A hand-picked older full release that predates the signed checksum list: still only the suite's own build
             // installs — its signing certificate must be the suite's (and the package id the catalog's, checked after).
+            // A development build never goes without its list (a retry of a kept one asks the same: [KeptRecheck]).
             when (val r = ApkVerifier.checkSigningCert(context, apk)) {
                 is ApkVerifier.Result.Failed -> throw IllegalStateException(r.reason)
                 else -> Unit

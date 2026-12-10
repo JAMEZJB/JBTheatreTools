@@ -203,7 +203,7 @@ public sealed class ReleaseDownloadTests : IDisposable
         var stage = Path.Combine(dir, ".download-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Path.Combine(stage, ".previous"));
         foreach (var name in setAside) File.WriteAllText(Path.Combine(stage, ".previous", name), "earlier " + name);
-        foreach (var name in unplaced) File.WriteAllText(Path.Combine(stage, name), "new " + name);
+        foreach (var name in unplaced) File.WriteAllText(Path.Combine(stage, name), New(name));
         if (journal) File.WriteAllText(Path.Combine(stage, ".placing"), Journal(Asset, "SHA256SUMS", "SHA256SUMS.minisig"));
         if (marker) File.WriteAllText(Path.Combine(stage, ".in-use"), "");   // left behind, held by nobody
         return stage;
@@ -211,9 +211,14 @@ public sealed class ReleaseDownloadTests : IDisposable
 
     private string Read(string name) => File.ReadAllText(Path.Combine(dir, name));
 
-    /// <summary>A journal as a run writes it, for files whose content is "new &lt;name&gt;" (as LeftoverStage makes them).</summary>
+    /// <summary>A journal as a run writes it, for files whose content is <see cref="New"/> (as LeftoverStage makes them).</summary>
     private static string Journal(params string[] names) =>
-        string.Concat(names.Select(n => $"{Hex(Encoding.UTF8.GetBytes("new " + n))}  {n}\n"));
+        string.Concat(names.Select(n => $"{Hex(Encoding.UTF8.GetBytes(New(n)))}  {n}\n"));
+
+    /// <summary>A killed run's new file: "new &lt;name&gt;", but its SHA256SUMS lists the asset ("new &lt;asset&gt;") as a
+    /// real one does, so a journal naming that asset is the release's own.</summary>
+    private static string New(string name) =>
+        name == "SHA256SUMS" ? $"{Hex(Encoding.UTF8.GetBytes("new " + Asset))}  {Asset}\n" : "new " + name;
 
     /// <summary>Every file under the folder (staging folders too) with its content: what "nothing changed" compares.</summary>
     private SortedDictionary<string, string> Snapshot()
@@ -248,10 +253,10 @@ public sealed class ReleaseDownloadTests : IDisposable
     {
         Directory.CreateDirectory(dir);
         LeftoverStage(new[] { Asset, "SHA256SUMS", "SHA256SUMS.minisig" }, Array.Empty<string>());
-        foreach (var name in new[] { Asset, "SHA256SUMS", "SHA256SUMS.minisig" }) File.WriteAllText(Path.Combine(dir, name), "new " + name);
+        foreach (var name in new[] { Asset, "SHA256SUMS", "SHA256SUMS.minisig" }) File.WriteAllText(Path.Combine(dir, name), New(name));
         ReleaseDownload.Recover(dir);
         Assert.Equal(new[] { "Demo-Windows-x64.exe", "SHA256SUMS", "SHA256SUMS.minisig" }, FolderNames());
-        Assert.Equal("new SHA256SUMS", Read("SHA256SUMS"));
+        Assert.Equal(New("SHA256SUMS"), Read("SHA256SUMS"));
     }
 
     [Fact]
@@ -273,7 +278,7 @@ public sealed class ReleaseDownloadTests : IDisposable
         Directory.CreateDirectory(dir);
         LeftoverStage(Array.Empty<string>(), new[] { "SHA256SUMS.minisig" });
         File.WriteAllText(Path.Combine(dir, Asset), "new " + Asset);          // placed before the kill
-        File.WriteAllText(Path.Combine(dir, "SHA256SUMS"), "new SHA256SUMS");
+        File.WriteAllText(Path.Combine(dir, "SHA256SUMS"), New("SHA256SUMS"));
         ReleaseDownload.Recover(dir);
         Assert.Empty(FolderNames());
     }
@@ -468,12 +473,25 @@ public sealed class ReleaseDownloadTests : IDisposable
     [InlineData("SHA256SUMS")]
     [InlineData("SHA256SUMS.minisig")]
     [InlineData("two words.exe")]
+    [InlineData("sha256sums")]
+    [InlineData("SHA256SUMS.txt")]
+    [InlineData("Sha256Sums.minisig")]
+    [InlineData("NUL")]
+    [InlineData("con.exe")]
+    [InlineData("COM1.zip")]
+    [InlineData("lpt9")]
+    [InlineData("Aux.tar.gz")]
+    [InlineData("Demo.exe.")]
     public void AssetNameMustBeAPlainFileName(string bad) => Assert.False(ReleaseDownload.IsPlainAssetName(bad));
 
     [Theory]
     [InlineData("ShowDashboard-Windows-x64.exe")]
     [InlineData("Stagehand-macOS.zip")]
     [InlineData("PDFTools-Full-Windows-arm64.exe")]
+    [InlineData("Console-Windows-x64.exe")]
+    [InlineData("COMPANION.exe")]
+    [InlineData("COM10.exe")]
+    [InlineData("Nullable.zip")]
     public void PlainAssetNamesPass(string good) => Assert.True(ReleaseDownload.IsPlainAssetName(good));
 
     // ---- An earlier run that can't be tidied up: nothing is placed (its journal could later undo this run) ----
@@ -496,6 +514,9 @@ public sealed class ReleaseDownloadTests : IDisposable
         var error = await Assert.ThrowsAsync<ReleaseDownload.EarlierRunNotTidiedException>(() => RunNoFetch());
         Assert.StartsWith($"An earlier interrupted download in {Path.GetFullPath(dir)} couldn't be tidied up: ", error.Message);
         Assert.Contains(stage, error.Message);
+        // …and says what to do with the earlier copy it set aside.
+        Assert.EndsWith($". Nothing was downloaded. The earlier copy of the files is in {Path.Combine(stage, ".previous")}: " +
+                        $"move them back by hand, or delete {stage} to discard them.", error.Message);
         Assert.Equal(before, Snapshot());
         Assert.Equal(Cli.ExitCode.Failed, Cli.CodeFor(error, downloading: true));   // non-zero, and not "worth a retry" (5)
         Assert.Empty(ReleaseDownload.Recover(dir));
@@ -517,6 +538,7 @@ public sealed class ReleaseDownloadTests : IDisposable
         {
             var error = await Assert.ThrowsAsync<ReleaseDownload.EarlierRunNotTidiedException>(() => RunNoFetch());
             Assert.Contains($"{stage} is still in use", error.Message);
+            Assert.DoesNotContain("delete", error.Message);                  // never "delete" a folder a run is using
             Assert.Equal("new " + Asset, Read(Asset));
             Assert.True(File.Exists(Path.Combine(stage, ".placing")));
         }
@@ -630,9 +652,9 @@ public sealed class ReleaseDownloadTests : IDisposable
         AssertEarlierBundleIntact();
     }
 
-    /// <summary>A crafted journal can't remove another file in the folder: a name other than the asset's where a
-    /// SHA256SUMS file belongs makes it untrusted (even with that file's own SHA-256), and a file is removed only when it
-    /// is still byte for byte what the journal says was placed.</summary>
+    /// <summary>A crafted journal can't remove another file in the folder, even with that file's own SHA-256 (so only the
+    /// name is wrong): in a SHA256SUMS file's place the name makes it untrusted, and in the asset's place it is refused
+    /// because the SHA256SUMS the journal names doesn't list it.</summary>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -642,7 +664,7 @@ public sealed class ReleaseDownloadTests : IDisposable
         const string notes = "placeholder, someone's notes";
         File.WriteAllText(Path.Combine(dir, "notes.txt"), notes);
         var stage = LeftoverStage(Array.Empty<string>(), new[] { "SHA256SUMS", "SHA256SUMS.minisig", Asset }, journal: false);
-        var notesLine = $"{Hex(Encoding.UTF8.GetBytes(inTheSumsPlace ? notes : "placeholder, other bytes"))}  notes.txt\n";
+        var notesLine = $"{Hex(Encoding.UTF8.GetBytes(notes))}  notes.txt\n";
         File.WriteAllText(Path.Combine(stage, ".placing"), inTheSumsPlace
             ? Journal(Asset) + notesLine + Journal("SHA256SUMS.minisig")
             : notesLine + Journal("SHA256SUMS", "SHA256SUMS.minisig"));
@@ -727,5 +749,136 @@ public sealed class ReleaseDownloadTests : IDisposable
         Assert.NotNull(tried);
         Assert.False(Directory.Exists(tried));
         AssertEarlierBundleIntact();
+    }
+
+    // ---- A failed placement whose new file can't be taken back ----
+
+    /// <summary>A delete that leaves the files named in <paramref name="keep"/> (by file name) where they are.</summary>
+    private static Action<string> DeleteExcept(params string[] keep) =>
+        p => { if (!keep.Contains(Path.GetFileName(p))) InstallManager.TryDelete(p); };
+
+    /// <summary>The second placing move fails and the new asset placed before it can't be removed: the journal stays, the
+    /// earlier copy stays set aside in the staging folder (an earlier file put back beside the journal would read as a
+    /// changed new one and block for ever), and the error says where it is and what to do. The next pass removes the new
+    /// asset and puts the earlier copy back, so the folder never ends as the new asset beside the earlier SHA256SUMS.</summary>
+    [Fact]
+    public async Task ANewFileThatCantBeRemovedKeepsItsJournalAndTheNextPassUndoesIt()
+    {
+        SeedEarlierBundle();
+        var error = await Assert.ThrowsAnyAsync<IOException>(() => ReleaseDownload.RunAsync(dir, Asset, payload.Length, "Demo", "v1.2.0",
+            (name, dest) => { File.WriteAllBytes(dest, Release()[name]); return Task.CompletedTask; }, PublicKey,
+            move: FailingMove(5), delete: DeleteExcept(Asset)));
+        var stage = Directory.GetDirectories(dir, ".download-*").Single();
+        var previous = Path.Combine(stage, ".previous");
+        Assert.True(File.Exists(Path.Combine(stage, ".placing")));
+        Assert.Equal(Three, Directory.GetFiles(previous).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+        Assert.Equal(payload, File.ReadAllBytes(Path.Combine(dir, Asset)));            // the new asset, alone
+        Assert.False(File.Exists(Path.Combine(dir, "SHA256SUMS")));
+        Assert.Contains($"nor remove the new {Asset} it had placed", error.Message);
+        Assert.EndsWith($"The earlier copy of the files is in {previous}: move them back by hand, or delete {stage} to discard them.", error.Message);
+        Assert.Equal(new[] { stage }, ReleaseDownload.Recover(dir));
+        AssertEarlierBundleIntact();
+    }
+
+    /// <summary>The same when only the journal can't be deleted (nothing new is placed any more): nothing set aside goes
+    /// back beside it, and the next pass puts the earlier copy back.</summary>
+    [Fact]
+    public async Task AJournalThatCantBeDeletedKeepsTheEarlierCopySetAside()
+    {
+        SeedEarlierBundle();
+        var error = await Assert.ThrowsAnyAsync<IOException>(() => ReleaseDownload.RunAsync(dir, Asset, payload.Length, "Demo", "v1.2.0",
+            (name, dest) => { File.WriteAllBytes(dest, Release()[name]); return Task.CompletedTask; }, PublicKey,
+            move: FailingMove(5), delete: DeleteExcept(".placing")));
+        var stage = Directory.GetDirectories(dir, ".download-*").Single();
+        Assert.True(File.Exists(Path.Combine(stage, ".placing")));
+        Assert.DoesNotContain(FolderNames(), n => !n.StartsWith('.'));
+        Assert.Contains("nor remove its record of what it was placing", error.Message);
+        Assert.Equal(new[] { stage }, ReleaseDownload.Recover(dir));
+        AssertEarlierBundleIntact();
+    }
+
+    /// <summary>A killed run whose asset and SHA256SUMS were both placed: its journal is checked against the SHA256SUMS
+    /// in the folder (it is the one it placed, unchanged), and the earlier copy goes back.</summary>
+    [Fact]
+    public void AKilledRunWhoseSha256SumsWasPlacedIsCheckedAgainstThatCopy()
+    {
+        Directory.CreateDirectory(dir);
+        LeftoverStage(Three, new[] { "SHA256SUMS.minisig" });
+        File.WriteAllText(Path.Combine(dir, Asset), New(Asset));
+        File.WriteAllText(Path.Combine(dir, "SHA256SUMS"), New("SHA256SUMS"));
+        Assert.Single(ReleaseDownload.Recover(dir));
+        Assert.Equal("earlier " + Asset, Read(Asset));
+        Assert.Equal("earlier SHA256SUMS", Read("SHA256SUMS"));
+    }
+
+    /// <summary>A journal's first name must be an asset of its own release: a name that is SHA256SUMS in other clothes, a
+    /// device name, or an asset its SHA256SUMS lists with another SHA-256 (or not at all) is untrusted. Nothing it names is
+    /// touched and the next run refuses.</summary>
+    [Theory]
+    [InlineData("sha256sums")]
+    [InlineData("SHA256SUMS.txt")]
+    [InlineData("NUL.exe")]
+    [InlineData("Demo.exe.")]
+    [InlineData("listed with another hash")]
+    [InlineData("not listed")]
+    [InlineData("listed in a changed SHA256SUMS")]
+    public async Task AJournalsFirstNameMustBeItsReleasesAsset(string kind)
+    {
+        Directory.CreateDirectory(dir);
+        var stage = LeftoverStage(Three, new[] { "SHA256SUMS", "SHA256SUMS.minisig" });
+        var name = kind switch
+        {
+            "listed with another hash" => Asset, "not listed" => "Demo-macOS.zip", "listed in a changed SHA256SUMS" => "notes.txt", _ => kind,
+        };
+        const string placed = "placeholder, a placed file";
+        File.WriteAllText(Path.Combine(dir, name), placed);
+        if (kind == "listed with another hash") Assert.NotEqual(Hex(Encoding.UTF8.GetBytes(placed)), Hex(Encoding.UTF8.GetBytes(New(Asset))));
+        File.WriteAllText(Path.Combine(stage, ".placing"),
+            $"{Hex(Encoding.UTF8.GetBytes(placed))}  {name}\n" + Journal("SHA256SUMS", "SHA256SUMS.minisig"));
+        // The staging folder's SHA256SUMS swapped for one that lists the file: not the one the journal names.
+        if (kind == "listed in a changed SHA256SUMS")
+            File.WriteAllText(Path.Combine(stage, "SHA256SUMS"), $"{Hex(Encoding.UTF8.GetBytes(placed))}  {name}\n");
+        var before = Snapshot();
+        Assert.Empty(ReleaseDownload.Recover(dir));
+        Assert.Equal(before, Snapshot());
+        Assert.True(Assert.Single(ReleaseDownload.Tidy(dir).Kept).Blocks);
+        await Assert.ThrowsAsync<ReleaseDownload.EarlierRunNotTidiedException>(() => RunNoFetch());
+        Assert.Equal(before, Snapshot());
+    }
+
+    // ---- The folder's lock ----
+
+    /// <summary>A lock that is there but can't be opened (a folder of that name, a file this account can't change) is not
+    /// another download: it gets its own message, naming it, and exit 1, not "busy" (8) for ever.</summary>
+    [Theory]
+    [InlineData("a folder")]
+    [InlineData("a read-only file")]
+    public async Task ALockThatCantBeOpenedIsNotABusyFolder(string kind)
+    {
+        Directory.CreateDirectory(dir);
+        var lockPath = Path.Combine(Path.GetFullPath(dir), ".download.lock");
+        if (kind == "a folder") Directory.CreateDirectory(lockPath);
+        else { File.WriteAllText(lockPath, ""); File.SetAttributes(lockPath, FileAttributes.ReadOnly); }
+        try
+        {
+            var error = await Assert.ThrowsAsync<ReleaseDownload.FolderLockUnusableException>(() => RunNoFetch(TimeSpan.FromMilliseconds(300)));
+            Assert.StartsWith($"Couldn't open {lockPath}, which keeps two downloads out of {Path.GetFullPath(dir)} at once (", error.Message);
+            Assert.EndsWith("No other download is using it: remove it, or make it an ordinary file you can change, then try again. Nothing was downloaded.", error.Message);
+            Assert.Equal(Cli.ExitCode.Failed, Cli.CodeFor(error, downloading: true));
+            Assert.Equal(Cli.ExitCode.Failed, Cli.CodeFor(error));
+        }
+        finally { if (File.Exists(lockPath)) File.SetAttributes(lockPath, FileAttributes.Normal); }
+    }
+
+    /// <summary>The OS's "in use by another process" answer is what tells a busy folder apart: the handle another run holds.</summary>
+    [Fact]
+    public void ALockHeldByAnotherHandleIsASharingViolation()
+    {
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, ".download.lock");
+        using var held = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+        var error = Assert.ThrowsAny<IOException>(() => new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose));
+        Assert.True(ReleaseDownload.IsSharingViolation(error), $"0x{error.HResult:X8} {error.Message}");
+        Assert.False(ReleaseDownload.IsSharingViolation(new IOException("placeholder")));
     }
 }

@@ -99,7 +99,7 @@ final class SharedShowLockTests: XCTestCase {
         XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true)
         let d = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
         XCTAssertEqual(d["enabled"] as? Bool, true)                              // unrelated settings kept
-        XCTAssertTrue(ClaudeSettingsFile.appShowLocks(at: file).contains("placeholder-app"))
+        XCTAssertTrue(ClaudeSettingsFile.appShowLocks(at: file)?.contains("placeholder-app") == true)
         XCTAssertEqual(retried(l), .inStep)                                       // nothing waiting: nothing written
         XCTAssertEqual(writes, 2)
     }
@@ -466,7 +466,7 @@ final class SharedShowLockTests: XCTestCase {
         XCTAssertEqual(l.warning, SharedShowLock.onFailed)
         XCTAssertEqual(retried(l), .inStep)
         XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true)
-        XCTAssertTrue(ClaudeSettingsFile.appShowLocks(at: file).contains("placeholder-app"), "the rest of the file is kept")
+        XCTAssertTrue(ClaudeSettingsFile.appShowLocks(at: file)?.contains("placeholder-app") == true, "the rest of the file is kept")
     }
 
     func testTheHiddenCopySaysADamagedFileAsSuch() {
@@ -498,7 +498,7 @@ final class SharedShowLockTests: XCTestCase {
         wait(for: [done], timeout: 20)
         XCTAssertEqual(setReturnedFirst, true, "written off the main thread")
         XCTAssertEqual(w.failed, ["placeholder-new": true])
-        XCTAssertEqual(w.effective(ClaudeSettingsFile.appShowLocks(at: file)), ["placeholder-app", "placeholder-new"],
+        XCTAssertEqual(w.effective(ClaudeSettingsFile.appShowLocks(at: file) ?? []), ["placeholder-app", "placeholder-new"],
                        "a lock-on that didn't land still counts as on")
         XCTAssertEqual(w.warning { $0 == "placeholder-new" ? "Placeholder App" : $0 },
                        "Couldn't turn on show lock for Placeholder App.")
@@ -507,7 +507,7 @@ final class SharedShowLockTests: XCTestCase {
         let off = expectation(description: "off")
         w.set("placeholder-app", false) { XCTAssertFalse($0); off.fulfill() }
         wait(for: [off], timeout: 10)
-        XCTAssertTrue(w.effective(ClaudeSettingsFile.appShowLocks(at: file)).contains("placeholder-app"))
+        XCTAssertTrue(w.effective(ClaudeSettingsFile.appShowLocks(at: file) ?? []).contains("placeholder-app"))
         XCTAssertEqual(w.warning { $0 }, "Couldn't change show lock for 2 apps.")
         // Retry once the holder has let go.
         SettingsFileLock.release(held)
@@ -531,5 +531,22 @@ final class SharedShowLockTests: XCTestCase {
         w.reconcile(["placeholder-app"])      // turned on elsewhere: nothing left to write
         XCTAssertEqual(w.failed, [:])
         ok = true
+    }
+
+    /// The window's "Replace Damaged File" reads the launcher's show lock only after the person has answered (a web
+    /// trigger press can turn it on while the alert is open), names no lock state in the question, and writes that
+    /// value. Read with comments taken out, so a read that is only commented out fails.
+    func testReplaceDamagedReadsTheLaunchersLockAfterTheAlert() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/JBTheatreTools").standardizedFileURL
+        let code = BackupInterruptTests.code(try String(contentsOf: sources.appendingPathComponent("AppState.swift"), encoding: .utf8))
+        let start = try XCTUnwrap(code.range(of: "func replaceDamagedClaudeFile() {"))
+        let end = try XCTUnwrap(code.range(of: "\n    }\n", range: start.upperBound..<code.endIndex))
+        let body = String(code[start.upperBound..<end.lowerBound])
+        let ask = try XCTUnwrap(body.range(of: "alert.runModal()")).lowerBound
+        let read = try XCTUnwrap(body.range(of: "let on = showLock")).lowerBound
+        let write = try XCTUnwrap(body.range(of: "sharedLock.replaceDamaged(on)")).lowerBound
+        XCTAssertTrue(ask < read && read < write)
+        XCTAssertEqual(body.components(separatedBy: "showLock").count - 1, 1, "the launcher's lock is read once, after the alert")
     }
 }

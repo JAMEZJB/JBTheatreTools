@@ -133,6 +133,7 @@ public sealed class AppRowControl : UserControl
     /// <summary>"Show lock on": Claude can't control live equipment or undo-proof actions in this app (every-app or its own lock).</summary>
     private readonly PillLabel _lockPill = new() { Text = "Show lock on", Visible = false };
     private bool _appLocked;
+    private string? _appLockNote;
     private bool _compact;
     private bool _suppressVariantEvent;
     // House buttons, compact (the mac row's .controlSize(.small)): Install/Update/Retry and Launch are the accent-filled
@@ -765,11 +766,13 @@ public sealed class AppRowControl : UserControl
         UpdateVisual();
     }
 
-    /// <summary>This app's own Show lock (claude.json): the row shows "Show lock on", as under the every-app lock.</summary>
-    public void SetAppLocked(bool on)
+    /// <summary>This app's own Show lock (claude.json): the row shows "Show lock on", as under the every-app lock.
+    /// <paramref name="note"/>: why it counts as locked when it isn't its own switch (claude.json is damaged).</summary>
+    public void SetAppLocked(bool on, string? note = null)
     {
-        if (_appLocked == on) return;
+        if (_appLocked == on && _appLockNote == note) return;
         _appLocked = on;
+        _appLockNote = note;
         UpdateVisual();
     }
 
@@ -1189,7 +1192,8 @@ public sealed class AppRowControl : UserControl
         if (_lockPill.Visible != lockPill) { _lockPill.Visible = lockPill; if (!_compact) LayoutControls(); }
         _lockPill.ForeColor = Theme.Warn;
         _lockPill.PillBack = Color.FromArgb(38, Theme.Warn);
-        _tip.SetToolTip(_lockPill, _locked ? "Show lock is on for every app" : "Show lock is on for this app");
+        // The note (claude.json is damaged) says why when that, not the launcher's show lock, is what locks every row.
+        _tip.SetToolTip(_lockPill, _locked ? _appLockNote ?? "Show lock is on for every app" : _appLockNote ?? "Show lock is on for this app");
         _tip.SetToolTip(_badge, heldUpdate && Latest != null
             ? $"{VersionCompare.Display(Latest)} is available — held at {VersionCompare.Display(Installed!)}"
             : Status == RowStatus.Error ? ErrorNote : null);

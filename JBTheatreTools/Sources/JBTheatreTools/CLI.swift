@@ -144,11 +144,11 @@ enum CLI {
         atexit { AppLog.shared.flush() }   // the command ends with exit(): get every queued line onto disk first
         AppLog.shared.writeStartHeader(mode: "command line", detail: AppLog.maskedArguments(args))
         // Show lock (set in the app) pauses installs, updates and uninstalls — the command line honours it too, and
-        // refuses before touching the Keychain.
-        if UserDefaults.standard.bool(forKey: AppState.showLockKey) || ClaudeSettingsFile.suiteShowLock() == true,
-           cmd == "--install" || cmd == "--uninstall" || cmd == "--restore-all" {
-            fputs("error: show lock is on — installs, updates, uninstalls and restores are paused. Turn it off in JB Theatre Tools (⌘L) first.\n", stderr)
-            exit(1)
+        // refuses before touching the Keychain. A damaged claude.json counts as show lock on (fail closed).
+        if let why = showLockRefusal(cmd, launcherLock: UserDefaults.standard.bool(forKey: AppState.showLockKey)) {
+            AppLog.shared.log("cli: \(cmd) refused: \(why)")
+            fputs("error: \(why)\n", stderr)
+            exit(ExitCode.showLock)
         }
 
         var token = ProcessInfo.processInfo.environment["GITHUB_TOKEN"]
@@ -502,6 +502,34 @@ enum CLI {
         static let download: Int32 = 5, rejected: Int32 = 6
         /// The app is open: the command line never installs over or removes it (the window asks first; nobody can here).
         static let appOpen: Int32 = 9
+        /// Show lock is on, or claude.json is damaged (which counts as show lock on): 1, as show lock has always exited
+        /// here (`showLockRefusal`).
+        static let showLock: Int32 = 1
+    }
+
+    /// The verbs show lock pauses: they install, update or remove an app, update this launcher, or restore settings.
+    static let showLockedVerbs: Set<String> = ["--install", "--uninstall", "--restore-all", "--self-update"]
+
+    /// The refusal while claude.json is damaged (docs/settings-file-lock.md, "Reading claude.json"): every app's show
+    /// lock counts as on, so every show-locked verb is refused for every app until the file is replaced.
+    static let damagedSettingsRefusal = "Claude's settings file is damaged, so show lock is treated as on. Open the launcher and use Replace Damaged File."
+
+    /// Why `cmd` is refused under show lock (exit `ExitCode.showLock`), or nil when it may go ahead: the launcher's own
+    /// lock (`launcherLock`), the suite-wide one in claude.json, or a damaged claude.json (fail closed). An app's own show
+    /// lock doesn't stop the command line, as it doesn't stop that app's row in the window: it only leaves the app out of
+    /// Update All and automatic updates, which the command line doesn't have. Other verbs are never refused here.
+    static func showLockRefusal(_ cmd: String, launcherLock: Bool, claude: URL = ClaudeSettingsFile.url) -> String? {
+        guard showLockedVerbs.contains(cmd) else { return nil }
+        let suite: Bool
+        switch ClaudeSettingsFile.load(at: claude) {
+        case .unreadable: return damagedSettingsRefusal
+        case .missing: suite = false
+        case .document(let d): suite = ClaudeSettingsFile.showLockOn(d["showLock"])
+        }
+        guard launcherLock || suite else { return nil }
+        // The launcher's own update keeps the words it has always had.
+        if cmd == "--self-update" { return "show lock is on — turn it off in JB Theatre Tools (⌘L) first." }
+        return "show lock is on — installs, updates, uninstalls and restores are paused. Turn it off in JB Theatre Tools (⌘L) first."
     }
 
     /// The command line never installs over or removes an app that's open (the window asks first; nobody can be asked
@@ -695,10 +723,8 @@ enum CLI {
     /// verified like every download; no restart (the next start runs the new version and bins the old copy).
     private static func selfUpdate(catalog: Catalog, token: String?) {
         guard let s = catalog.selfInfo else { fputs("error: no `self` entry in catalog.\n", stderr); exit(1) }
-        // The launcher's own show lock, or the suite-wide one set from Stagehand or an app (claude.json).
-        if UserDefaults.standard.bool(forKey: AppState.showLockKey) || ClaudeSettingsFile.suiteShowLock() == true {
-            fputs("error: show lock is on — turn it off in JB Theatre Tools (⌘L) first.\n", stderr); exit(1)
-        }
+        // The launcher's own show lock, the suite-wide one set from Stagehand or an app, or a damaged claude.json: `run`
+        // has already refused (`showLockRefusal`).
         let current = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
         let bundle = Bundle.main.bundleURL.resolvingSymlinksInPath()   // a symlinked install: replace the real bundle
         guard bundle.pathExtension == "app" else { fputs("error: run this from inside the JB Theatre Tools app.\n", stderr); exit(1) }

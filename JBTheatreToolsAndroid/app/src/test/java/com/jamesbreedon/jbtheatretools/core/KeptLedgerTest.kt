@@ -162,8 +162,11 @@ class KeptLedgerTest {
         assertEquals("the install was cancelled", l.all().single().reason)
         assertFalse(l.all().single().awaitingRemoval)
 
+        // An unanswered removal always follows the record written before it was asked: that record takes the reason.
+        assertTrue(l.beforeRemoval(plan, "PICKED", staged))
         l.afterOutcome(plan, "PICKED", SafeReinstall.Outcome.Unanswered(staged, "Android hasn't answered yet"))
         assertTrue(l.all().single().awaitingRemoval)
+        assertEquals("Android hasn't answered yet", l.all().single().reason)
 
         // Installed / Kept / Lost write nothing (the discard already dropped the record).
         l.drop(staged.file.name)
@@ -307,5 +310,67 @@ class KeptLedgerTest {
         assertNull("the app is gone: the retry is offered instead", KeptLedger.waitingHint(record, installed = false, listening = false, now = now))
         assertNull("expired", KeptLedger.waitingHint(record, installed = true, listening = false, now = now + KeptBuild.AWAITING_EXPIRES_MS))
         assertNull("a retry isn't waiting on Android", KeptLedger.waitingHint(record.copy(awaitingRemoval = false), installed = true, listening = false, now = now))
+    }
+
+    // ── a late "not removed" racing the unanswered outcome's record ──────────
+
+    /**
+     * Android's late "not removed" (the dialog cancelled, the app still there) drops the record before the unanswered
+     * outcome's own write: that write must not put the record back, or a second downgrade is refused and Update all
+     * skips the app for a week, waiting on an answer that has come, for a build that's gone.
+     */
+    @Test fun aLateNotRemovedBeforeTheUnansweredRecordIsWrittenLeavesNothingWaiting() {
+        val dir = tmp.newFolder("staged")
+        val staged = build(dir)
+        val l = ledger(KeptBuildStore(dir))
+        assertTrue(l.beforeRemoval(plan, "PICKED", staged))
+        l.dropAwaiting("dmx", staged.file.name)   // the late answer
+        l.afterOutcome(plan, "PICKED", SafeReinstall.Outcome.Unanswered(staged, "Android hasn't answered yet (placeholder)"))
+        assertNull("nothing waits", l.awaitingFor("dmx"))
+        assertTrue(l.all().isEmpty())
+        assertFalse("the build went with the record", staged.file.exists())
+    }
+
+    @Test fun theUnansweredRecordStillTakesItsReasonWhenNoAnswerHasCome() {
+        val dir = tmp.newFolder("staged")
+        val staged = build(dir)
+        val l = ledger(KeptBuildStore(dir))
+        assertTrue(l.beforeRemoval(plan, "PICKED", staged))
+        now += 1_000
+        l.afterOutcome(plan, "PICKED", SafeReinstall.Outcome.Unanswered(staged, "Android hasn't answered yet (placeholder)"))
+        val record = l.awaitingFor("dmx")!!
+        assertEquals("Android hasn't answered yet (placeholder)", record.reason)
+        assertEquals(now, record.savedAt)
+        // …and a late "not removed" after it still drops it.
+        l.dropAwaiting("dmx", staged.file.name)
+        assertNull(l.awaitingFor("dmx"))
+        assertFalse(staged.file.exists())
+    }
+
+    /** The two can't interleave: a late answer arriving while the unanswered record is being written waits for it. */
+    @Test fun aLateAnswerDuringTheUnansweredWriteWaitsForItThenDrops() {
+        val dir = tmp.newFolder("staged")
+        val staged = build(dir)
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val store = object : KeptLedger.Store by KeptBuildStore(dir) {
+            val real = KeptBuildStore(dir)
+            override fun save(record: KeptBuild) {
+                if (record.reason.contains("placeholder")) { entered.countDown(); release.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+                real.save(record)
+            }
+        }
+        val l = ledger(store)
+        assertTrue(l.beforeRemoval(plan, "PICKED", staged))
+        val writer = Thread { l.afterOutcome(plan, "PICKED", SafeReinstall.Outcome.Unanswered(staged, "not yet (placeholder)")) }.apply { start() }
+        assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        val late = Thread { l.dropAwaiting("dmx", staged.file.name) }.apply { start() }
+        late.join(300)
+        assertTrue("the late drop waits for the write", late.isAlive)
+        release.countDown()
+        writer.join(5_000)
+        late.join(5_000)
+        assertNull("then drops the record the write left", l.awaitingFor("dmx"))
+        assertFalse(staged.file.exists())
     }
 }
