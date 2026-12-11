@@ -1,5 +1,104 @@
 namespace JBTheatreTools;
 
+/// <summary>The window's installs, updates, uninstalls, roll backs, setup imports, restores and its own update, refused as
+/// show lock refuses them while claude.json is damaged: the same set the command line refuses
+/// (<c>Cli.ShowLockRefusal</c>), so a damaged file stops them however they are asked for. The file is read again at each
+/// action, so a file mended or replaced elsewhere (Stagehand) lets them go ahead at once.</summary>
+public static class InstallLock
+{
+    public const string DamagedReason = "Claude's settings file is damaged, so show lock is treated as on. Use Replace Damaged File.";
+
+    /// <summary>The refusal while claude.json couldn't be read just now (another program or an antivirus scan had it):
+    /// not damaged, but nobody can tell what it says, so show lock counts as on (fail closed) until it can be read.</summary>
+    public const string BusyReason = "Couldn't read Claude's settings file right now, so show lock is treated as on. Try again in a moment.";
+
+    /// <summary><c>Busy</c>: claude.json couldn't be read just now (<see cref="ClaudeSettingsFile.State.Busy"/>).</summary>
+    public enum Reason { None, ShowLock, Damaged, Busy }
+
+    /// <summary>Why such an action is refused now: the launcher's own show lock, else claude.json damaged or busy, read
+    /// afresh.</summary>
+    public static Reason Check(bool launcherLock, string? claudePath = null) =>
+        launcherLock ? Reason.ShowLock : ClaudeSettingsFile.Load(claudePath).State switch
+        {
+            ClaudeSettingsFile.State.Unreadable => Reason.Damaged,
+            ClaudeSettingsFile.State.Busy => Reason.Busy,
+            _ => Reason.None,
+        };
+
+    /// <summary>The refusal's words: the caller's own show lock words, the damaged-file or busy reason, or null.</summary>
+    public static string? Message(Reason reason, string showLockWords) => reason switch
+    {
+        Reason.ShowLock => showLockWords,
+        Reason.Damaged => DamagedReason,
+        Reason.Busy => BusyReason,
+        _ => null,
+    };
+}
+
+/// <summary>The steps between a verified download and the install itself, in the order that keeps show lock and a
+/// damaged (or busy) claude.json fail-closed: the lock is read afresh (<c>blocked</c>) before the "close it first?"
+/// question is raised, again once it is answered and before anything is closed, and again right before the install, so
+/// a lock turned on or a file damaged during the check or while the question is open closes nothing and installs
+/// nothing.</summary>
+public static class InstallSteps
+{
+    public enum Outcome
+    {
+        /// <summary>Install it now.</summary>
+        Install,
+        /// <summary>Show lock is on, or claude.json is damaged or busy: nothing is closed or installed.</summary>
+        Blocked,
+        /// <summary>An automatic update and the app is open: left for the next check.</summary>
+        LeftForLater,
+        /// <summary>The person said not now.</summary>
+        Postponed,
+        /// <summary>The app didn't close when asked.</summary>
+        StillRunning,
+    }
+
+    /// <param name="blocked">Reads the lock afresh (the window's <c>BlockedByLock</c>).</param>
+    /// <param name="appOpen">The app is open now.</param>
+    /// <param name="ask">Raises the question; true = close it.</param>
+    /// <param name="close">Closes it and waits; true = it closed. May throw (cancelled).</param>
+    public static async Task<Outcome> AfterVerifyAsync(Func<bool> blocked, bool appOpen, bool unattended, Func<bool> ask,
+                                                       Func<Task<bool>> close)
+    {
+        if (blocked()) return Outcome.Blocked;
+        if (appOpen)
+        {
+            if (unattended) return Outcome.LeftForLater;
+            bool yes = ask();
+            if (blocked()) return Outcome.Blocked;
+            if (!yes) return Outcome.Postponed;
+            if (!await close()) return Outcome.StillRunning;
+        }
+        return blocked() ? Outcome.Blocked : Outcome.Install;
+    }
+}
+
+/// <summary>"Turn Off Show Lock?" asks a person, and a lock-on can arrive while it is open (the web trigger, Stagehand):
+/// the answer is applied to the lock as it is after the question, never as it was before, so a lock-on asked for
+/// meanwhile stands. Every lock-on request counts (<see cref="LockOnAsked"/>), even one that finds the lock already on.
+/// Belongs to the window's thread.</summary>
+public sealed class ShowLockOffQuestion
+{
+    private int _lockOns;
+
+    /// <summary>A lock-on was asked for (by anyone, whether or not the lock was already on).</summary>
+    public void LockOnAsked() => _lockOns++;
+
+    /// <summary>Asks (<paramref name="confirm"/>, true = turn it off) while <paramref name="locked"/> is on. True when the
+    /// lock should be turned off now: the person said so, it is still on, and no lock-on was asked for while the
+    /// question was open.</summary>
+    public bool Ask(Func<bool> locked, Func<bool> confirm)
+    {
+        if (!locked()) return false;
+        int before = _lockOns;
+        if (!confirm()) return false;
+        return locked() && _lockOns == before;
+    }
+}
+
 /// <summary>Keeps the launcher's own show lock and the suite-wide one in claude.json (what Stagehand and every app read)
 /// in step, and remembers a write that didn't land. The launcher's own lock always takes effect at once; the write to
 /// claude.json never holds up the UI thread for more than one quick try (it may wait up to 2 s for another writer, off
@@ -10,30 +109,6 @@ namespace JBTheatreTools;
 /// While claude.json is damaged (it exists but can't be read) the warning says so and the window offers to replace it
 /// (<see cref="ReplaceDamagedAsync"/>); a waiting unlock keeps waiting then, because every reader takes a damaged file as
 /// show lock on.</summary>
-/// <summary>The window's installs, updates, uninstalls, roll backs, setup imports, restores and its own update, refused as
-/// show lock refuses them while claude.json is damaged: the same set the command line refuses
-/// (<c>Cli.ShowLockRefusal</c>), so a damaged file stops them however they are asked for. The file is read again at each
-/// action, so a file mended or replaced elsewhere (Stagehand) lets them go ahead at once.</summary>
-public static class InstallLock
-{
-    public const string DamagedReason = "Claude's settings file is damaged, so show lock is treated as on. Use Replace Damaged File.";
-
-    public enum Reason { None, ShowLock, Damaged }
-
-    /// <summary>Why such an action is refused now: the launcher's own show lock, else a damaged claude.json, read
-    /// afresh.</summary>
-    public static Reason Check(bool launcherLock, string? claudePath = null) =>
-        launcherLock ? Reason.ShowLock : ClaudeSettingsFile.IsDamaged(claudePath) ? Reason.Damaged : Reason.None;
-
-    /// <summary>The refusal's words: the caller's own show lock words, the damaged-file reason, or null.</summary>
-    public static string? Message(Reason reason, string showLockWords) => reason switch
-    {
-        Reason.ShowLock => showLockWords,
-        Reason.Damaged => DamagedReason,
-        _ => null,
-    };
-}
-
 public sealed class SharedShowLock
 {
     public const string OnFailed = "Launcher locked. Couldn't turn on show lock for apps.";
@@ -63,7 +138,7 @@ public sealed class SharedShowLock
     private readonly Func<string> _stamp;
     private readonly Func<bool, string?, bool>? _writeOnce;
     private readonly Func<bool> _isDamaged;
-    private readonly Func<bool, (ClaudeSettingsFile.DamagedReplace Result, string? KeptAs)>? _replace;
+    private readonly Func<(ClaudeSettingsFile.DamagedReplace Result, string? KeptAs)>? _replace;
 
     /// <summary>One write at a time: a background write and a quick one never cross.</summary>
     private readonly object _gate = new();
@@ -88,11 +163,11 @@ public sealed class SharedShowLock
     /// <param name="writeOnce">A single quick try (about 60 ms at most), for the UI thread; null = none (every write
     /// then goes to the background, and activation uses <paramref name="write"/>).</param>
     /// <param name="isDamaged">claude.json exists but can't be read; null = never.</param>
-    /// <param name="replace">Replaces a damaged claude.json with a fresh one holding this show lock
+    /// <param name="replace">Replaces a damaged claude.json with a fresh one, show lock on
     /// (<see cref="ClaudeSettingsFile.ReplaceDamaged"/>); null = not offered.</param>
     public SharedShowLock(Func<bool, string?, bool> write, Func<bool?> read, Func<string>? stamp = null,
                           Func<bool, string?, bool>? writeOnce = null, Func<bool>? isDamaged = null,
-                          Func<bool, (ClaudeSettingsFile.DamagedReplace, string?)>? replace = null)
+                          Func<(ClaudeSettingsFile.DamagedReplace, string?)>? replace = null)
     {
         _write = write;
         _read = read;
@@ -110,7 +185,7 @@ public sealed class SharedShowLock
         () => ClaudeSettingsFile.Stamp(path),
         (on, stamp) => ClaudeSettingsFile.SetSuiteShowLock(on, path, quick: true, onlyIfStamp: stamp, clock: clock),
         () => ClaudeSettingsFile.IsDamaged(path),
-        on => ClaudeSettingsFile.ReplaceDamaged(on, path));
+        () => ClaudeSettingsFile.ReplaceDamaged(path));
 
     /// <summary>The value the launcher holds that the apps don't see yet (a failed write), or null when in step.</summary>
     public bool? Pending
@@ -323,21 +398,22 @@ public sealed class SharedShowLock
     }
 
     /// <summary>The banner's "Replace Damaged File", after the person has confirmed it: replaces the damaged claude.json
-    /// with a fresh one holding <paramref name="on"/> (the launcher's own show lock), off the caller's thread. Replaced =
-    /// nothing waits any more; NotDamaged = the file can be read now, so a Retry writes the waiting value as usual;
+    /// with a fresh one off the caller's thread, show lock on for apps whatever the launcher's own lock is (the state the
+    /// damaged file had: every reader took it as locked). Replaced = nothing waits any more, and the file says on (the
+    /// window's lock follows it); NotDamaged = the file can be read now, so a Retry writes the waiting value as usual;
     /// Failed = nothing changed, still waiting. The state is recorded on the caller's context unless a newer switch came
     /// first; the result is returned either way (the person asked for it).</summary>
-    public async Task<(ClaudeSettingsFile.DamagedReplace Result, string? KeptAs)> ReplaceDamagedAsync(bool on)
+    public async Task<(ClaudeSettingsFile.DamagedReplace Result, string? KeptAs)> ReplaceDamagedAsync()
     {
         if (_replace == null) return (ClaudeSettingsFile.DamagedReplace.Failed, null);
         int generation = Interlocked.Increment(ref _generation);
-        Writing = on;
+        Writing = true;
         var result = await Task.Run(() =>
         {
             lock (_gate)
             {
                 (ClaudeSettingsFile.DamagedReplace, string?) r;
-                try { r = _replace(on); }
+                try { r = _replace(); }
                 catch (Exception) { r = (ClaudeSettingsFile.DamagedReplace.Failed, null); }
                 if (r.Item1 == ClaudeSettingsFile.DamagedReplace.Replaced) Landed();
                 return r;
@@ -532,21 +608,21 @@ public sealed class AppShowLockWrites(Func<string, bool, bool> write)
 
     /// <summary>Which apps count as show-locked: those whose own lock is on (or waits to be written on), or every app
     /// while claude.json can't be read (<c>EveryApp</c>: fail closed, as every app takes it).</summary>
-    public sealed record Locks(IReadOnlySet<string> Apps, bool EveryApp)
+    public sealed record Locks(IReadOnlySet<string> Apps, bool EveryApp, bool Busy = false)
     {
         public static readonly Locks None = new(new HashSet<string>(StringComparer.Ordinal), false);
         public bool Contains(string id) => EveryApp || Apps.Contains(id);
         /// <summary>Why every app counts as locked, for its row; null when each app's own switch decides.</summary>
-        public string? Note => EveryApp ? ClaudeSettingsFile.DamagedAppLock : null;
-        public bool SameAs(Locks other) => EveryApp == other.EveryApp && Apps.SetEquals(other.Apps);
+        public string? Note => EveryApp ? (Busy ? ClaudeSettingsFile.BusyAppLock : ClaudeSettingsFile.DamagedAppLock) : null;
+        public bool SameAs(Locks other) => EveryApp == other.EveryApp && Busy == other.Busy && Apps.SetEquals(other.Apps);
     }
 
     /// <summary>From claude.json as read (<see cref="ClaudeSettingsFile.AppShowLocks"/>; null = damaged) and the writes
     /// here: reconciled, then <see cref="Effective"/>. A damaged file reconciles nothing and counts every app as
     /// locked.</summary>
-    public Locks LocksFrom(HashSet<string>? file)
+    public Locks LocksFrom(HashSet<string>? file, bool busy = false)
     {
-        if (file == null) return new Locks(Effective(Array.Empty<string>()), true);
+        if (file == null) return new Locks(Effective(Array.Empty<string>()), true, busy);
         Reconcile(file);
         return new Locks(Effective(file), false);
     }

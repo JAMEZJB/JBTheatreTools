@@ -166,12 +166,17 @@ public static class LauncherActions
     }
 }
 
-/// <summary>The launcher's web trigger: the listener, one run at a time, and every action run on the window's thread
-/// through <paramref name="onWindow"/> (the window marshals it; a test passes <c>f =&gt; f()</c>).</summary>
+/// <summary>The launcher's web trigger: the listener, one run at a time, and every action run on the window's thread.
+/// Two forms: <paramref name="onWindow"/> runs the action and answers (the hidden copy, which has no window; a test passes
+/// <c>f =&gt; f()</c>), or the window's form, which queues each action on the window's thread and waits a while for it
+/// (<see cref="WindowCall"/>: an action that timed out while still queued never runs afterwards).</summary>
 public sealed class LauncherTrigger
 {
     private readonly ILauncherActionHost _host;
-    private readonly Func<Func<(int, JsonObject)>, (int, JsonObject)> _onWindow;
+    private readonly Func<Func<(int, JsonObject)>, (int, JsonObject)>? _onWindow;
+    private readonly Func<Action, bool>? _post;
+    private readonly TimeSpan _wait;
+    private readonly Action<string> _log;
     private readonly OneAtATime _gate = new();
 
     public WebTriggerServer Server { get; }
@@ -181,21 +186,94 @@ public sealed class LauncherTrigger
     {
         _host = host;
         _onWindow = onWindow;
+        _log = log ?? (_ => { });
         Server = new WebTriggerServer(Run, Listing, token, log);
     }
+
+    /// <param name="post">Queues a callback on the window's thread; false when it can't (the window is closing or gone),
+    /// and the callback then never runs.</param>
+    /// <param name="wait">How long a press waits for the window to take its action.</param>
+    public LauncherTrigger(ILauncherActionHost host, Func<Action, bool> post, TimeSpan wait,
+                           Func<string> token, Action<string>? log = null)
+    {
+        _host = host;
+        _post = post;
+        _wait = wait;
+        _log = log ?? (_ => { });
+        Server = new WebTriggerServer(Run, Listing, token, log);
+    }
+
+    /// <summary>The window didn't take the action in time: it was called off, so it never runs (pressing again is safe).</summary>
+    public static (int, JsonObject) NoAnswer() => (502, new JsonObject
+    {
+        ["ok"] = false, ["error"] = "JB Theatre Tools didn't answer in time, so nothing was done.",
+        ["summary"] = "the launcher didn't answer in time",
+    });
+
+    /// <summary>The action had started but not finished when its time was up: it may still finish, and the next press
+    /// waits (409) until it has.</summary>
+    public static (int, JsonObject) StillRunning() => (502, new JsonObject
+    {
+        ["ok"] = false, ["error"] = "JB Theatre Tools is still working on it and may yet finish. Check before you press again.",
+        ["summary"] = "the launcher is still working on it",
+    });
 
     private (int, JsonObject) Run(string id, string source)
     {
         if (!_gate.TryEnter()) return WebTriggerContract.Busy();
-        try { return _onWindow(() => LauncherActions.Run(_host, id, source, DateTimeOffset.UtcNow)); }
-        finally { _gate.Exit(); }
+        // Released here unless the action is still running on the window: then when it has finished, never before.
+        bool release = true;
+        try
+        {
+            (int, JsonObject) Work() => LauncherActions.Run(_host, id, source, DateTimeOffset.UtcNow);
+            if (_onWindow != null) return _onWindow(Work);
+            var (outcome, reply) = Dispatch(Work, () =>
+            {
+                _gate.Exit();
+                _log($"web trigger: {id} finished after its reply had gone");
+            });
+            if (outcome == WindowCall.Outcome.StillRunning)
+            {
+                release = false;
+                _log($"web trigger: {id} was still running after {_wait.TotalSeconds:0} s; the next press waits until it finishes");
+            }
+            else if (outcome == WindowCall.Outcome.CalledOff)
+                _log($"web trigger: the window didn't take {id} in time; called off, it won't run");
+            return reply;
+        }
+        finally { if (release) _gate.Exit(); }
     }
 
-    private IReadOnlyList<(string Id, string Name)> Listing()
+    /// <summary>Hands <paramref name="work"/> to the window and waits for it (the window's form only).</summary>
+    private (WindowCall.Outcome, (int, JsonObject)) Dispatch(Func<(int, JsonObject)> work, Action whenFinished)
+    {
+        var call = new WindowCall(work);
+        bool queued;
+        try { queued = _post!(call.Execute); }
+        catch (Exception) { queued = false; }
+        if (!queued)
+        {
+            call.CallOff();   // whatever happened to it, it never runs now
+            return (WindowCall.Outcome.CalledOff, NoAnswer());
+        }
+        var outcome = call.Wait(_wait, whenFinished);
+        return outcome switch
+        {
+            WindowCall.Outcome.Answered => (outcome, call.Result),
+            WindowCall.Outcome.CalledOff => (outcome, NoAnswer()),
+            _ => (outcome, StillRunning()),
+        };
+    }
+
+    /// <summary>GET /actions. Null (the listener answers 502 "launcher busy") when the window didn't list them: never an
+    /// empty list that looks like "no actions".</summary>
+    private IReadOnlyList<(string Id, string Name)>? Listing()
     {
         List<(string, string)>? list = null;
-        _onWindow(() => { list = LauncherActions.Listing(_host); return (200, new JsonObject()); });
-        return list ?? new List<(string, string)>();
+        (int, JsonObject) Work() { list = LauncherActions.Listing(_host); return (200, new JsonObject()); }
+        if (_onWindow != null) { _onWindow(Work); return list; }
+        var (outcome, _) = Dispatch(Work, () => { });
+        return outcome == WindowCall.Outcome.Answered ? list : null;
     }
 
     /// <summary>The Settings status line: "Off", where it listens and an example address, waiting for a taken port, or why
@@ -232,6 +310,81 @@ public sealed class LauncherTrigger
     /// <summary>Settings: what keeps the buttons working with the window closed.</summary>
     public const string BackgroundNote =
         "Dashboard buttons keep working when JB Theatre Tools is closed: Stagehand keeps a hidden copy running for them.";
+}
+
+/// <summary>One action handed to the window's thread. The window runs it only if it claims it (pending → running) before
+/// the caller stops waiting; a caller whose time is up calls it off (pending → called off) if it can. So an action that
+/// timed out while still queued never runs later, where a retry would make it run twice; one that had already started
+/// can't be called back, and the caller is told when it has finished.</summary>
+public sealed class WindowCall
+{
+    public enum Outcome
+    {
+        /// <summary>It ran and finished: <see cref="Result"/> has its answer.</summary>
+        Answered,
+        /// <summary>It never ran and never will.</summary>
+        CalledOff,
+        /// <summary>It started but hadn't finished: the caller's whenFinished runs once it has.</summary>
+        StillRunning,
+    }
+
+    private const int Pending = 0, Running = 1, Finished = 2, Off = 3;
+    private readonly Func<(int, JsonObject)> _work;
+    private readonly ManualResetEventSlim _done = new(false);
+    private readonly object _sync = new();
+    private int _state;
+    private (int, JsonObject) _result;
+    private Exception? _failure;
+    private Action? _whenFinished;
+
+    public WindowCall(Func<(int, JsonObject)> work) => _work = work;
+
+    /// <summary>What the window's thread runs. Does nothing once the call is off.</summary>
+    public void Execute()
+    {
+        if (Interlocked.CompareExchange(ref _state, Running, Pending) != Pending) return;
+        try { _result = _work(); }
+        catch (Exception ex) { _failure = ex; }
+        Action? then;
+        lock (_sync)
+        {
+            Volatile.Write(ref _state, Finished);
+            then = _whenFinished;
+            _whenFinished = null;
+        }
+        _done.Set();
+        then?.Invoke();
+    }
+
+    /// <summary>Calls it off if it hasn't started. True = it never runs.</summary>
+    public bool CallOff() => Interlocked.CompareExchange(ref _state, Off, Pending) is Pending or Off;
+
+    /// <summary>Waits up to <paramref name="timeout"/>; then calls it off if it hasn't started. When it has started but not
+    /// finished, <paramref name="whenFinished"/> runs (on the thread that ran it) as soon as it finishes.</summary>
+    public Outcome Wait(TimeSpan timeout, Action whenFinished) => _done.Wait(timeout) ? Outcome.Answered : TimeUp(whenFinished);
+
+    /// <summary>What <see cref="Wait"/> does once the time is up: called off if it hasn't started; answered if it has
+    /// finished meanwhile; otherwise <paramref name="whenFinished"/> is kept for when it does.</summary>
+    public Outcome TimeUp(Action whenFinished)
+    {
+        if (CallOff()) return Outcome.CalledOff;
+        lock (_sync)
+        {
+            if (Volatile.Read(ref _state) == Finished) return Outcome.Answered;   // it finished just now
+            _whenFinished = whenFinished;
+            return Outcome.StillRunning;
+        }
+    }
+
+    /// <summary>The answer (Answered only). An exception the action threw is thrown again here.</summary>
+    public (int, JsonObject) Result
+    {
+        get
+        {
+            if (_failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(_failure);
+            return _result;
+        }
+    }
 }
 
 /// <summary>The short guide behind "How it works…" in Settings (the same words on macOS).</summary>

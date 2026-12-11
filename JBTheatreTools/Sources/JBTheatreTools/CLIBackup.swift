@@ -73,38 +73,18 @@ extension CLI {
             let interrupt = BackupInterrupt(folder: scratch)
             interrupt.install()
             defer { interrupt.finish() }
-            let total = targets.count + (noLauncher ? 0 : 1)
             var stoppedMessage: String?
             runBlockingBackup {
-                var chosen: [(target: BackupTarget, slot: BackupSlot)] = []
-                var lines: [SuiteBackupLine] = []
-                do {
-                    for (index, t) in targets.enumerated() {
-                        if interrupt.flag.isCancelled {
-                            throw BackupStopped(lines: BackupInterrupt.notReached(targets.dropFirst(index).map { ($0.id, $0.name) },
-                                                                                  launcher: !noLauncher),
-                                                exported: 0)
-                        }
-                        let (slot, probe) = await SuiteBackup.probe(t, child: interrupt.child)
-                        if let slot { chosen.append((t, slot)); continue }
-                        switch probe {
-                        case .failed(let m): lines.append(SuiteBackupLine(id: t.id, name: t.name, state: .failed, detail: [m]))
-                        default: lines.append(SuiteBackupLine(id: t.id, name: t.name, state: .unsupported,
-                                                              detail: [SettingsCLIClassify.unsupportedMessage]))
-                        }
-                    }
-                    lines += try await SuiteBackup.backUpAll(chosen, includeLauncher: !noLauncher, prefs: prefs, secrets: secrets,
-                                                             launcherVersion: version, includeSecrets: includeSecrets,
-                                                             passphrase: pass, dest: url, interrupt: interrupt)
-                    print("Saved \(url.path)")
-                } catch let stop as BackupStopped {
-                    lines += stop.lines   // after the apps that couldn't take part: those reached, then those not
-                    stoppedMessage = BackupInterrupt.stoppedMessage(done: stop.exported, total: total)
-                } catch {
-                    fputs("error: \(error.localizedDescription)\n", stderr)
-                    code = 1
-                }
-                show(lines)
+                // The steps are SuiteBackup.backUpAllCLI's (tested with stand-ins).
+                let run = await SuiteBackup.backUpAllCLI(targets, includeLauncher: !noLauncher, interrupt: interrupt,
+                    probe: { t in await SuiteBackup.probe(t, child: interrupt.child) },
+                    backUp: { chosen in try await SuiteBackup.backUpAll(chosen, includeLauncher: !noLauncher, prefs: prefs, secrets: secrets,
+                                                                         launcherVersion: version, includeSecrets: includeSecrets,
+                                                                         passphrase: pass, dest: url, interrupt: interrupt) })
+                if let error = run.error { fputs("error: \(error)\n", stderr); code = 1 }
+                else if run.stopped == nil { print("Saved \(url.path)") }
+                stoppedMessage = run.stopped
+                show(run.lines)
             }
             if let stoppedMessage {
                 fputs("\(stoppedMessage)\n", stderr)
@@ -124,19 +104,11 @@ extension CLI {
         let interrupt = RestoreInterrupt(folder: scratch)
         interrupt.install()
         defer { interrupt.finish() }
-        let opened: SuiteBundle.Opened
         // A second Ctrl+C while opening waits for the opening to stop before it removes the folder.
-        interrupt.beginOpening()
-        do {
-            defer { interrupt.endOpening() }
-            opened = try SuiteBundle.open(url, scratchRoot: scratch, isCancelled: { interrupt.flag.isCancelled })
-        } catch {
-            if error is CancellationError || interrupt.flag.isCancelled {
-                fputs("\(RestoreInterrupt.nothingChanged)\n", stderr)
-                return RestoreInterrupt.exitCode
-            }
-            fputs("error: \(error.localizedDescription)\n", stderr)
-            return 4
+        let opened: SuiteBundle.Opened
+        switch interrupt.open({ try SuiteBundle.open(url, scratchRoot: scratch, isCancelled: { interrupt.flag.isCancelled }) }) {
+        case .opened(let o): opened = o
+        case .ended(let exitCode, let message): fputs("\(message)\n", stderr); return exitCode
         }
         let m = opened.manifest
         print("Backup from \(m.source["machine"] ?? "another computer") (\(m.source["os"] ?? "?")), \(m.created)")
@@ -418,15 +390,21 @@ class CommandInterrupt: @unchecked Sendable {
         lock.lock(); extra.append(url); lock.unlock()
     }
 
+    /// One Ctrl+C, whole: decided (`press`), said (`say`: stderr on the command line) and done (`act`). True: the command
+    /// must now exit with `exitCode`. The same on Windows (`CommandInterrupt.Handle`).
+    func handle(say: (String) -> Void) -> Bool {
+        let action = press()
+        say(notice(action))
+        return act(action)
+    }
+
     /// Catches SIGINT from now on.
     func install() {
         previous = signal(SIGINT, SIG_IGN)
         let s = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global(qos: .userInitiated))
         s.setEventHandler { [weak self] in
             guard let self else { return }
-            let action = self.press()
-            fputs("\n\(self.notice(action))\n", stderr)
-            if self.act(action) { exit(Self.exitCode) }
+            if self.handle(say: { fputs("\n\($0)\n", stderr) }) { exit(Self.exitCode) }
         }
         s.resume()
         source = s
@@ -492,6 +470,31 @@ final class RestoreInterrupt: CommandInterrupt, @unchecked Sendable {
         guard opening else { return }
         opening = false
         notOpening.signal()
+    }
+
+    /// The backup is being opened now (between `beginOpening()` and `endOpening()`).
+    var isOpening: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return opening
+    }
+
+    /// What opening the backup came to: the opened backup, or the code the command ends with and what it says on stderr.
+    enum OpenResult {
+        case opened(SuiteBundle.Opened)
+        case ended(exitCode: Int32, message: String)
+    }
+
+    /// Opens the backup (`open`) with a second Ctrl+C waiting for the opening to stop before it removes the folder.
+    /// Stopped by a Ctrl+C: 130, "Stopped. Nothing was changed."; any other failure: 4 and the error. The same on
+    /// Windows (`RestoreInterrupt.Open`).
+    func open(_ open: () throws -> SuiteBundle.Opened) -> OpenResult {
+        beginOpening()
+        defer { endOpening() }
+        do { return .opened(try open()) }
+        catch {
+            if error is CancellationError || flag.isCancelled { return .ended(exitCode: Self.exitCode, message: Self.nothingChanged) }
+            return .ended(exitCode: 4, message: "error: \(error.localizedDescription)")
+        }
     }
 
     /// A second Ctrl+C while opening: the opening, already told to stop, stops at its next step and removes what it
@@ -563,6 +566,52 @@ final class BackupInterrupt: CommandInterrupt, @unchecked Sendable {
         switch action {
         case .exitNow: return "Stopped. The unfinished backup was removed; no backup file was written."
         default: return "Stopping after the app being backed up now\u{2026} (Ctrl+C again to stop at once)"
+        }
+    }
+}
+
+extension SuiteBackup {
+    /// What `--backup-all` came to: its lines, and either the stop's message (a Ctrl+C: it ends with 130), the error
+    /// that stopped it, or neither (the file was written).
+    struct CLIBackupResult {
+        var lines: [SuiteBackupLine]
+        var stopped: String?
+        var error: String?
+    }
+
+    /// `--backup-all`'s steps: asks each of `targets` what it would save (`probe`), then backs up those that can take
+    /// part (`backUp`). A Ctrl+C (`interrupt`) while the apps are asked stops before anything is backed up, and every
+    /// part not backed up is listed (those already asked, those not asked yet, the launcher's own settings); one during
+    /// the backup is `backUp`'s to stop. The same steps as Windows (`SuiteBackup.BackUpAllCliAsync`).
+    static func backUpAllCLI(_ targets: [BackupTarget], includeLauncher: Bool, interrupt: BackupInterrupt,
+                             probe: (BackupTarget) async -> (slot: BackupSlot?, probe: AppBackupProbe),
+                             backUp: ([(target: BackupTarget, slot: BackupSlot)]) async throws -> [SuiteBackupLine]) async -> CLIBackupResult {
+        let total = targets.count + (includeLauncher ? 1 : 0)
+        var chosen: [(target: BackupTarget, slot: BackupSlot)] = []
+        var lines: [SuiteBackupLine] = []
+        do {
+            for (index, t) in targets.enumerated() {
+                if interrupt.flag.isCancelled {
+                    throw BackupStopped(lines: BackupInterrupt.notReached(chosen.map { ($0.target.id, $0.target.name) }
+                                                                              + targets.dropFirst(index).map { ($0.id, $0.name) },
+                                                                          launcher: includeLauncher),
+                                        exported: 0)
+                }
+                let (slot, result) = await probe(t)
+                if let slot { chosen.append((t, slot)); continue }
+                switch result {
+                case .failed(let m): lines.append(SuiteBackupLine(id: t.id, name: t.name, state: .failed, detail: [m]))
+                default: lines.append(SuiteBackupLine(id: t.id, name: t.name, state: .unsupported,
+                                                      detail: [SettingsCLIClassify.unsupportedMessage]))
+                }
+            }
+            lines += try await backUp(chosen)
+            return CLIBackupResult(lines: lines)
+        } catch let stop as BackupStopped {
+            lines += stop.lines   // after the apps that couldn't take part: those reached, then those not
+            return CLIBackupResult(lines: lines, stopped: BackupInterrupt.stoppedMessage(done: stop.exported, total: total))
+        } catch {
+            return CLIBackupResult(lines: lines, error: error.localizedDescription)
         }
     }
 }

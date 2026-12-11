@@ -21,19 +21,33 @@ enum ClaudeSettingsFile {
         case document([String: Any])
     }
 
+    /// Every reader's rules (docs/settings-file-lock.md, "Reading claude.json"). Nothing at the path is missing; a link
+    /// to something that isn't there is damaged (fail closed), as is anything that breaks a rule.
     static func load(at url: URL = url) -> Contents {
         let data: Data
         do { data = try Data(contentsOf: url) }
         catch {
             var st = stat()
             if lstat(url.path, &st) != 0 && errno == ENOENT { return .missing }
+            if (st.st_mode & S_IFMT) == S_IFLNK { return .unreadable("it is a link to something that isn't there") }
             return .unreadable(error.localizedDescription)
         }
         if let why = notPlainUTF8(data) { return .unreadable(why) }
         guard let d = SuiteBackup.jsonObject(data) else { return .unreadable("it isn't a JSON object") }
+        if let why = StrictJSON.problem(Array(data)) { return .unreadable(why) }
         guard isSchemaOne(d["schema"]) else { return .unreadable("its schema isn't 1") }
+        if let apps = d["apps"] {
+            guard let entries = apps as? [String: Any] else { return .unreadable("its apps isn't a JSON object") }
+            if let id = entries.first(where: { !($0.value is [String: Any]) })?.key {
+                return .unreadable("its entry for \(id) under apps isn't a JSON object")
+            }
+        }
         return .document(d)
     }
+
+    /// The deepest nesting of objects and arrays any reader takes, the top-level object counting as 1 (.NET's
+    /// `JsonDocumentOptions.MaxDepth` default; Python's limit comes from its stack, so the reference checks it).
+    static let maxDepth = 64
 
     /// Every reader takes only plain UTF-8 without a byte order mark (docs/settings-file-lock.md): the text is decoded
     /// strictly before it is parsed, so the launcher, Stagehand and the apps read one file the same way. Why not, or nil.
@@ -165,6 +179,7 @@ enum ClaudeSettingsFile {
                              clock: SettingsFileLock.Clock = .real, what: String,
                              warn: (String) -> Void, _ change: (inout [String: Any]) -> Bool) -> Bool {
         let done = SettingsFileLock.withLock(url, wait: lockWait, clock: clock, warn: warn) { () -> Bool in
+            removeStaleTemporaryFiles(beside: url)
             if let expected = onlyIfStamp, stamp(at: url) != expected {
                 // Written by someone else since: never written over, but a file that already says it needs nothing.
                 if case .document(var now) = load(at: url), !change(&now) { return true }
@@ -193,6 +208,28 @@ enum ClaudeSettingsFile {
             }
         }
         return done ?? false
+    }
+
+    /// How old a writer's temporary file must be before another writer removes it: one that is still being written is
+    /// never that old.
+    static let staleTemporaryAge: TimeInterval = 24 * 60 * 60
+
+    /// Under claude.json.lock: removes the temporary files a writer that crashed or lost power left beside claude.json
+    /// (docs/settings-file-lock.md, step 3): names that start with `claude.json.` or `.claude.json.` and end with `.tmp`,
+    /// plain files only (never a link or a folder), last changed more than `staleTemporaryAge` before `now`. Never the
+    /// lock file or a kept damaged copy (neither ends with `.tmp`). What is removed is logged.
+    static func removeStaleTemporaryFiles(beside url: URL, now: Date = Date()) {
+        let dir = url.deletingLastPathComponent()
+        let name = url.lastPathComponent
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+        for n in names where (n.hasPrefix(name + ".") || n.hasPrefix("." + name + ".")) && n.hasSuffix(".tmp") {
+            let path = dir.appendingPathComponent(n).path
+            var st = stat()
+            guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+            let changed = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
+            guard now.timeIntervalSince(changed) > staleTemporaryAge else { continue }
+            if unlink(path) == 0 { AppLog.shared.log("claude.json: removed \(n), a temporary file left by a writer that stopped part way") }
+        }
     }
 
     /// Atomic, readable by this user only: a new temporary file in the same folder (0600), written and flushed to disk,
@@ -295,6 +332,19 @@ enum ClaudeSettingsFile {
         case failed
     }
 
+    /// The question before a damaged file is replaced (both launchers ask it). It names no state that could change while
+    /// it is open: the fresh file always has show lock on.
+    static let replaceQuestion = "Claude's settings file can't be read, so show lock can't be shared with apps. A new file "
+        + "will have show lock on for apps and Claude switched off. Every app's own show lock is turned off and its Claude "
+        + "permissions go back to their defaults. A copy of the damaged file is kept beside it."
+
+    /// What the person is told once a damaged file is replaced (both launchers say it).
+    static func replacedMessage(keptAs: String) -> String {
+        "Show lock is on for apps, as it was while the file was damaged. Turn it off in the launcher when you're ready. "
+            + "Every app's own show lock is off and its Claude permissions are back to their defaults, and Claude is "
+            + "switched off until you turn it on in Stagehand. A copy of the damaged file is kept beside it as \(keptAs)."
+    }
+
     /// The name the damaged copy is kept under: claude.json.damaged-<UTC time>, e.g. claude.json.damaged-20261209T155221Z.
     static func damagedName(for url: URL, at date: Date) -> String {
         let f = DateFormatter()
@@ -306,24 +356,32 @@ enum ClaudeSettingsFile {
 
     /// A person asked to replace a damaged claude.json (docs/settings-file-lock.md, "Replacing a damaged file"). Under
     /// claude.json.lock, if the file still can't be read: (1) a fresh schema 1 file is written to a temporary file and
-    /// flushed to disk: Claude off (`enabled: false`), the suite show lock `showLock`, no app entries (every app's
-    /// permissions and own show lock back to their defaults); (2) a copy of the damaged file is kept as
+    /// flushed to disk: Claude off (`enabled: false`), show lock on (`showLock: true`, what every reader took the damaged
+    /// file to mean, whatever the launcher's own lock is), no app entries (every app's permissions and own show lock back
+    /// to their defaults); (2) a copy of the damaged file is kept as
     /// claude.json.damaged-<UTC time> (-2, -3… when that name is taken; never over a file, never deleted); (3) the
     /// temporary file is renamed over claude.json. claude.json is never missing on the way, and if any step fails it is
-    /// left as it was. `link` and `moveIntoPlace` are tests' stand-ins.
-    static func replaceDamaged(showLock: Bool, at url: URL = url, now: Date = Date(), clock: SettingsFileLock.Clock = .real,
+    /// left as it was. A link at claude.json (to nothing, or to a file elsewhere) is left as it is: the person removes it.
+    /// `link` and `moveIntoPlace` are tests' stand-ins.
+    static func replaceDamaged(at url: URL = url, now: Date = Date(), clock: SettingsFileLock.Clock = .real,
                                link: @escaping (String, String) -> Int32 = { Darwin.link($0, $1) },
                                moveIntoPlace: @escaping (String, String) -> Int32 = { rename($0, $1) },
                                warn: (String) -> Void = { AppLog.shared.warn("claude", $0) }) -> DamagedReplace {
         let result = SettingsFileLock.withLock(url, clock: clock, warn: warn) { () -> DamagedReplace in
+            removeStaleTemporaryFiles(beside: url)
             guard case .unreadable(let why) = load(at: url) else { return .notDamaged }
+            var st = stat()
+            if lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+                warn("\(url.path) is a link, so it is left as it is: remove the link (or put back the file it points to) and try again")
+                return .failed
+            }
             var isFolder: ObjCBool = false
             if FileManager.default.fileExists(atPath: url.path, isDirectory: &isFolder), isFolder.boolValue {
                 warn("\(url.path) is a folder, so no copy of it can be kept: it is left as it is")
                 return .failed
             }
             // 1. The fresh file, on disk before anything else changes.
-            let fresh: [String: Any] = ["schema": 1, "enabled": false, "showLock": showLock, "apps": [String: Any]()]
+            let fresh: [String: Any] = ["schema": 1, "enabled": false, "showLock": true, "apps": [String: Any]()]
             let tmp: URL
             do { tmp = try writeTemporary(try SuiteBackup.jsonData(fresh), beside: url) }
             catch {
@@ -357,10 +415,138 @@ enum ClaudeSettingsFile {
                 warn("couldn't put the fresh claude.json in place (\(reason)): \(url.path) is left as it is (a copy is also kept as \(kept.lastPathComponent))")
                 return .failed
             }
-            AppLog.shared.log("claude.json couldn't be read (\(why)): a copy is kept as \(kept.lastPathComponent) and it is replaced with a fresh file (Claude off, show lock \(showLock ? "on" : "off"), every app's settings at their defaults)")
+            AppLog.shared.log("claude.json couldn't be read (\(why)): a copy is kept as \(kept.lastPathComponent) and it is replaced with a fresh file (Claude off, show lock on, every app's settings at their defaults)")
             return .replaced(keptAs: kept.lastPathComponent)
         }
         return result ?? .failed
+    }
+}
+
+/// The rules of "Reading claude.json" (docs/settings-file-lock.md) that JSONSerialization doesn't keep by itself, checked
+/// on text it has already parsed, so the launcher, Stagehand and the apps take one file the same way:
+/// - no object or array nested more than `ClaudeSettingsFile.maxDepth` deep (the top-level object is 1);
+/// - no name twice in one object, compared once escapes are decoded, as Unicode text (é and e + ◌́ are one name: a Swift
+///   dictionary can hold only one of them);
+/// - no `\u` escape that is half of a surrogate pair;
+/// - no number too large for a 64-bit float (it would read as infinity); NaN and Infinity aren't JSON at all.
+enum StrictJSON {
+    private struct Refused: Error { let why: String }
+
+    /// Why the text breaks one of these rules, or nil.
+    static func problem(_ bytes: [UInt8]) -> String? {
+        var r = Reader(b: bytes)
+        do {
+            try r.value(depth: 0)
+            return nil
+        } catch let refused as Refused {
+            return refused.why
+        } catch {
+            return "it isn't JSON"
+        }
+    }
+
+    private struct Reader {
+        let b: [UInt8]
+        var i = 0
+
+        private func at(_ k: Int) -> UInt8? { k < b.count ? b[k] : nil }
+
+        mutating func skipSpace() {
+            while let c = at(i), c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D { i += 1 }
+        }
+
+        mutating func expect(_ c: UInt8) throws {
+            skipSpace()
+            guard at(i) == c else { throw Refused(why: "it isn't JSON") }
+            i += 1
+        }
+
+        /// One value whose containers sit `depth` deep (the top-level value: 0).
+        mutating func value(depth: Int) throws {
+            skipSpace()
+            guard let c = at(i) else { throw Refused(why: "it isn't JSON") }
+            switch c {
+            case UInt8(ascii: "{"), UInt8(ascii: "["):
+                guard depth < ClaudeSettingsFile.maxDepth else {
+                    throw Refused(why: "it is nested more than \(ClaudeSettingsFile.maxDepth) deep")
+                }
+                let object = c == UInt8(ascii: "{")
+                let close = object ? UInt8(ascii: "}") : UInt8(ascii: "]")
+                i += 1
+                skipSpace()
+                if at(i) == close { i += 1; return }
+                var names = Set<String>()
+                while true {
+                    if object {
+                        skipSpace()
+                        let name = try string()
+                        guard names.insert(name).inserted else { throw Refused(why: "a name appears twice in one object") }
+                        try expect(UInt8(ascii: ":"))
+                    }
+                    try value(depth: depth + 1)
+                    skipSpace()
+                    if at(i) == UInt8(ascii: ",") { i += 1; continue }
+                    try expect(close)
+                    return
+                }
+            case UInt8(ascii: "\""):
+                _ = try string()
+            case UInt8(ascii: "-"), UInt8(ascii: "0")...UInt8(ascii: "9"):
+                let start = i
+                while let d = at(i), d == UInt8(ascii: "-") || d == UInt8(ascii: "+") || d == UInt8(ascii: ".")
+                        || d == UInt8(ascii: "e") || d == UInt8(ascii: "E") || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(d) {
+                    i += 1
+                }
+                guard let n = Double(String(decoding: b[start..<i], as: UTF8.self)), n.isFinite else {
+                    throw Refused(why: "it has a number too large to read")
+                }
+            default:
+                // true, false or null (anything else has already been refused by the parser).
+                while let d = at(i), (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(d) { i += 1 }
+            }
+        }
+
+        /// A string at `i`, escapes decoded. A `\u` escape that is half of a surrogate pair is refused.
+        mutating func string() throws -> String {
+            guard at(i) == UInt8(ascii: "\"") else { throw Refused(why: "it isn't JSON") }
+            i += 1
+            var out = [UInt8]()
+            func hex4(_ k: Int) -> UInt32? {
+                guard k + 4 <= b.count, let v = UInt32(String(decoding: b[k..<k + 4], as: UTF8.self), radix: 16) else { return nil }
+                return v
+            }
+            while let c = at(i) {
+                i += 1
+                if c == UInt8(ascii: "\"") { return String(decoding: out, as: UTF8.self) }
+                guard c == UInt8(ascii: "\\") else { out.append(c); continue }
+                guard let e = at(i) else { break }
+                i += 1
+                switch e {
+                case UInt8(ascii: "b"): out.append(0x08)
+                case UInt8(ascii: "f"): out.append(0x0C)
+                case UInt8(ascii: "n"): out.append(0x0A)
+                case UInt8(ascii: "r"): out.append(0x0D)
+                case UInt8(ascii: "t"): out.append(0x09)
+                case UInt8(ascii: "u"):
+                    guard var v = hex4(i) else { throw Refused(why: "it isn't JSON") }
+                    i += 4
+                    if (0xD800...0xDBFF).contains(v) {
+                        guard at(i) == UInt8(ascii: "\\"), at(i + 1) == UInt8(ascii: "u"), let low = hex4(i + 2),
+                              (0xDC00...0xDFFF).contains(low) else {
+                            throw Refused(why: "it has half of a surrogate pair in a \\u escape")
+                        }
+                        i += 6
+                        v = 0x10000 + ((v - 0xD800) << 10) + (low - 0xDC00)
+                    } else if (0xDC00...0xDFFF).contains(v) {
+                        throw Refused(why: "it has half of a surrogate pair in a \\u escape")
+                    }
+                    guard let scalar = Unicode.Scalar(v) else { throw Refused(why: "it isn't JSON") }
+                    out.append(contentsOf: Array(String(Character(scalar)).utf8))
+                default: out.append(e)   // \" \\ \/
+                }
+            }
+            throw Refused(why: "it isn't JSON")
+        }
     }
 }
 
@@ -394,8 +580,8 @@ final class SharedShowLock: @unchecked Sendable {
     /// Writes the suite-wide lock; false (or a throw) = not saved. The stamp, when given: write only while claude.json is
     /// still that copy (`ClaudeSettingsFile.stamp`), or when it already says `on`.
     typealias Writer = (_ on: Bool, _ onlyIfStamp: String?) throws -> Bool
-    /// Replaces a damaged claude.json with a fresh one holding this show lock (`ClaudeSettingsFile.replaceDamaged`).
-    typealias Replacer = (_ showLock: Bool) -> ClaudeSettingsFile.DamagedReplace
+    /// Replaces a damaged claude.json with a fresh one, show lock on (`ClaudeSettingsFile.replaceDamaged`).
+    typealias Replacer = () -> ClaudeSettingsFile.DamagedReplace
 
     /// What a write (a switch, or a Retry) came to.
     enum RetryOutcome: Equatable {
@@ -459,7 +645,7 @@ final class SharedShowLock: @unchecked Sendable {
                                                                         lockWait: SettingsFileLock.quickWait, onlyIfStamp: $1,
                                                                         clock: clock) },
                        isDamaged: { ClaudeSettingsFile.isDamaged(at: url ?? ClaudeSettingsFile.url) },
-                       replace: { ClaudeSettingsFile.replaceDamaged(showLock: $0, at: url ?? ClaudeSettingsFile.url) })
+                       replace: { ClaudeSettingsFile.replaceDamaged(at: url ?? ClaudeSettingsFile.url) })
     }
 
     /// The one-line warning for the window, or nil when the apps see what the launcher does.
@@ -660,16 +846,17 @@ final class SharedShowLock: @unchecked Sendable {
     }
 
     /// The banner's "Replace damaged file", after the person has confirmed it: replaces the damaged claude.json with a
-    /// fresh one holding `on` (the launcher's own show lock) off the caller's thread. `done` gets the result on the
-    /// callback queue: `replaced` = nothing waits any more; `notDamaged` = the file can be read now, so a Retry writes
-    /// the waiting value as usual; `failed` = nothing changed, still waiting.
-    func replaceDamaged(_ on: Bool, done: @escaping (ClaudeSettingsFile.DamagedReplace) -> Void) {
+    /// fresh one off the caller's thread, show lock on for apps whatever the launcher's own lock is (the state the damaged
+    /// file had: every reader took it as locked). `done` gets the result on the callback queue: `replaced` = nothing waits
+    /// any more, and the file says on (the launcher takes it: `AppState.replaceDamagedClaudeFile`); `notDamaged` = the
+    /// file can be read now, so a Retry writes the waiting value as usual; `failed` = nothing changed, still waiting.
+    func replaceDamaged(done: @escaping (ClaudeSettingsFile.DamagedReplace) -> Void) {
         guard let replace else { return done(.failed) }
         let generation = bump()
-        writing = on
+        writing = true
         writes.async { [self] in
             gate.lock()
-            let result = replace(on)
+            let result = replace()
             if case .replaced = result { landed() }
             gate.unlock()
             callbacks.async { [self] in
@@ -889,6 +1076,61 @@ enum InstallLock {
     /// The refusal's words: the caller's own show lock words, or the damaged-file reason.
     static func message(_ reason: Reason, showLock words: String) -> String {
         reason == .showLock ? words : damagedReason
+    }
+}
+
+/// The steps between a verified download and the install itself, in the order that keeps show lock and a damaged
+/// claude.json fail-closed: the lock is read afresh (`blocked`) before the "quit it first?" question is raised, again
+/// once it is answered and before anything is quit, and again right before the install, so a lock turned on or a file
+/// damaged during the check or while the question is open quits nothing and installs nothing.
+enum InstallSteps {
+    enum Outcome: Equatable {
+        /// Install it now.
+        case install
+        /// Show lock is on, or claude.json is damaged: nothing is quit or installed.
+        case blocked
+        /// An automatic update and the app is open: left for the next check.
+        case leftForLater
+        /// The person said not now.
+        case postponed
+        /// The app didn't quit when asked.
+        case stillRunning
+    }
+
+    /// `blocked` reads the lock afresh (AppState's `blockedByLock`); `appOpen` is whether the app is open now; `ask` raises
+    /// the question (true = quit it); `quit` quits it and waits (true = it quit).
+    @MainActor
+    static func afterVerify(blocked: () -> Bool, appOpen: Bool, unattended: Bool,
+                            ask: () async -> Bool, quit: () async -> Bool) async -> Outcome {
+        if blocked() { return .blocked }
+        if appOpen {
+            if unattended { return .leftForLater }
+            let yes = await ask()
+            if blocked() { return .blocked }
+            guard yes else { return .postponed }
+            guard await quit() else { return .stillRunning }
+        }
+        return blocked() ? .blocked : .install
+    }
+}
+
+/// "Turn Off Show Lock?" asks a person, and a lock-on can arrive while it is open (the web trigger, Stagehand, ⌘L in
+/// another window): the answer is applied to the lock as it is after the question, never as it was before, so a lock-on
+/// asked for meanwhile stands. Every lock-on request counts (`lockOnAsked`), even one that finds the lock already on.
+/// Belongs to the main thread.
+final class ShowLockOffQuestion {
+    private var lockOns = 0
+
+    /// A lock-on was asked for (by anyone, whether or not the lock was already on).
+    func lockOnAsked() { lockOns += 1 }
+
+    /// Asks (`confirm`, true = turn it off) while `locked()` is on. True when the lock should be turned off now: the
+    /// person said so, it is still on, and no lock-on was asked for while the question was open.
+    func ask(locked: () -> Bool, confirm: () -> Bool) -> Bool {
+        guard locked() else { return false }
+        let before = lockOns
+        guard confirm() else { return false }
+        return locked() && lockOns == before
     }
 }
 

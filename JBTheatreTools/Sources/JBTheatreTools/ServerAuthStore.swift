@@ -42,7 +42,8 @@ enum ServerAuthStore {
     }
 
     /// Reads the secret (the cached copy once it has been read): may raise the macOS prompt. A saved item that macOS
-    /// wouldn't hand over (the person denied the prompt, or the read failed) is `.denied`, never "none saved".
+    /// wouldn't hand over (the person denied the prompt, or the read failed), or that holds no usable passphrase, is
+    /// `.denied`, never "none saved" (see `PassphraseRead.decode`).
     static func read() -> PassphraseRead {
         if let cached = cachedPassphrase { return .passphrase(cached) }
         var query = baseQuery
@@ -50,11 +51,9 @@ enum ServerAuthStore {
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecItemNotFound { return .none }
-        guard status == errSecSuccess else { return .denied(status) }
-        guard let data = item as? Data, let pass = String(data: data, encoding: .utf8), !pass.isEmpty else { return .none }
-        cachedPassphrase = pass
-        return .passphrase(pass)
+        let read = PassphraseRead.decode(status: status, item: item)
+        if case .passphrase(let pass) = read { cachedPassphrase = pass }
+        return read
     }
 
     @discardableResult
@@ -86,6 +85,16 @@ enum PassphraseRead: Equatable {
     case none
     /// One is saved, but macOS didn't hand it over: the person denied the Keychain prompt (or the read failed).
     case denied(OSStatus)
+
+    /// What the Keychain's answer comes to. Only "no such item" is none saved. A saved item whose data is empty, isn't
+    /// UTF-8 or isn't data at all can't be read as a passphrase: unreadable (`errSecDecode`), like one macOS wouldn't
+    /// hand over, so a backup says it left it out instead of leaving it out without a word.
+    static func decode(status: OSStatus, item: CFTypeRef?) -> PassphraseRead {
+        if status == errSecItemNotFound { return .none }
+        guard status == errSecSuccess else { return .denied(status) }
+        guard let data = item as? Data, let pass = String(data: data, encoding: .utf8), !pass.isEmpty else { return .denied(errSecDecode) }
+        return .passphrase(pass)
+    }
 }
 
 /// Where the window's passphrase comes from: the Keychain, or a test's stand-in (tests never touch the Keychain).

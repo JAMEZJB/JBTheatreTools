@@ -902,17 +902,11 @@ public sealed class MainForm : Form
     // --- Row ordering (per-machine, persisted in settings.json) ---
 
     /// <summary>Reorders the rows to the saved order: saved ids first (in saved order), then apps the
-    /// saved list doesn't know (added since) in catalog order. Empty saved list = catalog order.</summary>
+    /// saved list doesn't know (added since) in catalog order. Empty saved list = catalog order, rebuilt from the catalog
+    /// and not from where the rows are now (Reset App Order used to leave moved rows where they were).</summary>
     private void ApplyRowOrder()
     {
-        var ordered = new List<AppRowControl>();
-        foreach (var id in _settings.AppOrder)
-        {
-            var row = _rows.FirstOrDefault(r => r.App.Id == id);
-            if (row != null && !ordered.Contains(row)) ordered.Add(row);
-        }
-        foreach (var row in _rows)
-            if (!ordered.Contains(row)) ordered.Add(row);
+        var ordered = RowOrder.Arrange(_settings.AppOrder, _catalog.Apps.Select(a => a.Id), _rows.ToList(), r => r.App.Id);
         _rows.Clear();
         _rows.AddRange(ordered);
         // Reflect pin state + refresh installed-eligibility (may have changed in Settings — e.g. "Show all
@@ -1248,13 +1242,24 @@ public sealed class MainForm : Form
     /// installs and automatic updates.</summary>
     private void RequestShowLock(bool on)
     {
+        if (on) _offQuestion.LockOnAsked();
         if (on == Locked) return;
-        if (!on && !DialogKit.ConfirmTurnOffShowLock(this)) return;
+        // The lock as it is once the question is answered: a lock-on asked for while it was open (the web trigger,
+        // Stagehand) stands (ShowLockOffQuestion).
+        if (!on && !_offQuestion.Ask(() => Locked, () => DialogKit.ConfirmTurnOffShowLock(this)))
+        {
+            if (Locked) Log.Write("show lock: kept on (not turned off, or turned on again while the question was open)");
+            return;
+        }
         SetShowLock(on);
     }
 
+    /// <summary>Every lock-on request, counted for "Turn Off Show Lock?" (<see cref="RequestShowLock"/>).</summary>
+    private readonly ShowLockOffQuestion _offQuestion = new();
+
     private void SetShowLock(bool on, bool fromClaudeFile = false, string? by = null)
     {
+        if (on) _offQuestion.LockOnAsked();
         if (_settings.ShowLock == on) return;
         _settings.ShowLock = on;
         _settings.Save();
@@ -1338,32 +1343,27 @@ public sealed class MainForm : Form
         RefreshLockedApps(apply: false);   // the file as it is now: it may have been replaced or mended elsewhere
         if (!ClaudeFileDamaged) { ApplyLock(); return; }
         // Cancel is the default (Enter) and what Esc or the close box answer: replacing the file takes a deliberate click.
-        // The dialog names no lock state: a web trigger press can turn show lock on while it is open.
-        if (HouseMessage.Ask(this, "Replace Claude's Damaged Settings File?",
-                "Claude's settings file can't be read, so show lock can't be shared with apps. A new file will have the "
-                + "launcher's show lock and Claude switched off. Every app's own show lock is turned off and its Claude "
-                + "permissions go back to their defaults. A copy of the damaged file is kept beside it.",
+        if (HouseMessage.Ask(this, "Replace Claude's Damaged Settings File?", ClaudeSettingsFile.ReplaceQuestion,
                 new[] { ("Cancel", DialogResult.Cancel), ("Replace", DialogResult.OK) },
                 defaultResult: DialogResult.Cancel, cancelResult: DialogResult.Cancel, MessageBoxIcon.Warning,
                 primaryResult: DialogResult.OK) != DialogResult.OK) return;
         if (IsDisposed) return;
         RefreshLockedApps(apply: false);
         if (!ClaudeFileDamaged) { ApplyLock(); return; }   // replaced, or readable again, while the dialog was open
-        bool on = _settings.ShowLock;   // as it is now, after the dialog (the Mac reads it there too)
         _replaceDamagedBtn.Enabled = false;
         _retryLockBtn.Enabled = false;
         try
         {
-            var (result, kept) = await _sharedLock.ReplaceDamagedAsync(on);
+            var (result, kept) = await _sharedLock.ReplaceDamagedAsync();
             if (IsDisposed) return;
             switch (result)
             {
                 case ClaudeSettingsFile.DamagedReplace.Replaced:
-                    Log.Write($"show lock: damaged claude.json replaced (kept as {kept}); show lock {(on ? "on" : "off")} for the apps");
+                    Log.Write($"show lock: damaged claude.json replaced (kept as {kept}); show lock on for the apps");
+                    // The fresh file says on: the launcher's own lock follows, so it is turned off here, with the usual question.
+                    if (!Locked) SetShowLock(true, fromClaudeFile: true, by: "Replace Damaged File");
                     RefreshLockedApps();
-                    HouseMessage.Show(this, $"Show lock is {(on ? "on" : "off")} for apps again. Every app's own show lock "
-                        + "is off and its Claude permissions are back to their defaults, and Claude is switched off until you "
-                        + $"turn it on in Stagehand. A copy of the damaged file is kept beside it as {kept}.", "Settings File Replaced",
+                    HouseMessage.Show(this, ClaudeSettingsFile.ReplacedMessage(kept ?? "claude.json.damaged"), "Settings File Replaced",
                         MessageBoxButtons.OK, MessageBoxIcon.Information);
                     break;
                 case ClaudeSettingsFile.DamagedReplace.NotDamaged:
@@ -1409,7 +1409,8 @@ public sealed class MainForm : Form
     /// banner, rows and Download All follow unless <paramref name="apply"/> is false.</summary>
     private void RefreshLockedApps(bool apply = true)
     {
-        var locks = _appLockWrites.LocksFrom(ClaudeSettingsFile.AppShowLocks());
+        var file = ClaudeSettingsFile.AppShowLocks();
+        var locks = _appLockWrites.LocksFrom(file, busy: file == null && ClaudeSettingsFile.IsBusy());
         if (locks.EveryApp && !_lockedApps.EveryApp)
             Log.Warn("show-lock", "claude.json can't be read: every app counts as show-locked (no automatic updates, left out of Update All)");
         if (!locks.SameAs(_lockedApps)) _lockedApps = locks;
@@ -1493,6 +1494,7 @@ public sealed class MainForm : Form
         {
             case InstallLock.Reason.ShowLock: Log.Write($"{what}: blocked by show lock"); return true;
             case InstallLock.Reason.Damaged: Log.Write($"{what}: blocked — {InstallLock.DamagedReason}"); return true;
+            case InstallLock.Reason.Busy: Log.Write($"{what}: blocked — {InstallLock.BusyReason}"); return true;
             default: return false;
         }
     }
@@ -1502,7 +1504,7 @@ public sealed class MainForm : Form
     private InstallLock.Reason InstallLockReason()
     {
         var reason = InstallLock.Check(Locked);
-        if (reason != InstallLock.Reason.ShowLock && (reason == InstallLock.Reason.Damaged) != _lockedApps.EveryApp) RefreshLockedApps();
+        if (reason != InstallLock.Reason.ShowLock && (reason is InstallLock.Reason.Damaged or InstallLock.Reason.Busy) != _lockedApps.EveryApp) RefreshLockedApps();
         return reason;
     }
 
@@ -2505,72 +2507,63 @@ public sealed class MainForm : Form
                 Log.Write($"install {row.App.Id} {rel.TagName}: BLOCKED (strict) — {reason}");
                 throw new Exception($"Couldn't verify the download — {reason}. Install aborted for safety.");
             }
-            // Show lock turned on while this downloaded or verified: install nothing, and never raise the "close it
-            // first?" question below (it brings the launcher to the front, over the show).
-            if (BlockedByLock($"install {row.App.Id} {rel.TagName}"))
-            {
-                row.SetPhase(null);
-                _ = Task.Run(() => InstallManager.TryDelete(cache));
-                return null;
-            }
-            // The app is open: ASK instead of failing with "file in use". Yes → close it (it may prompt to
-            // save) and wait for it to exit; No → skip quietly, the row keeps its Update button.
+            // The app is open: ASK instead of failing with "file in use". Yes → close it (it may prompt to save) and wait
+            // for it to exit; No → skip quietly, the row keeps its Update button. Show lock, or claude.json damaged or
+            // busy (read afresh each time), before the question is raised (it brings the launcher to the front, over the
+            // show), once it is answered and before anything is closed, and right before anything on disk changes:
+            // close nothing, install nothing (InstallSteps).
             var running = InstallManager.Shared.RunningInstances(row.App.InstallKey(variantId));
-            if (running.Length > 0 && d.Unattended)
+            var name = row.App.Name + row.App.VariantSuffix(variantId);
+            var what = $"install {row.App.Id} {rel.TagName}";
+            InstallSteps.Outcome step;
+            try
             {
-                // An automatic update never interrupts an open app: leave it for the next check.
-                foreach (var p in running) p.Dispose();
-                row.SetPhase(null);
-                _ = Task.Run(() => InstallManager.TryDelete(cache));
-                Log.Write($"install {row.App.Id} {rel.TagName}: left for later — it's open (automatic update)");
-                return null;
+                step = await InstallSteps.AfterVerifyAsync(() => BlockedByLock(what), running.Length > 0, d.Unattended,
+                    ask: () =>
+                    {
+                        row.SetPhase("Waiting…", indeterminate: true, cancellable: true);
+                        return HouseMessage.Show(this,
+                            $"{name} is open. Close it to install the update?\n\nIf it has unsaved work it will ask you first.",
+                            $"{name} is open", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+                    },
+                    close: async () =>
+                    {
+                        // Cancelled while the question was up: close nothing (it ends as cancelled, below).
+                        verifyCts.Token.ThrowIfCancellationRequested();
+                        var closing = Task.Run(() =>
+                        {
+                            foreach (var p in running) { try { p.CloseMainWindow(); } catch { } }
+                            return running.All(p => { try { return p.WaitForExit(15_000); } catch { return true; } });
+                        });
+                        // Cancel during the wait for it to close counts at once, and ends as cancelled — never "Install
+                        // failed" (the close already asked for still goes ahead; nothing is installed).
+                        bool closed = await closing.WaitAsync(verifyCts.Token);
+                        if (!closed) verifyCts.Token.ThrowIfCancellationRequested();
+                        return closed;
+                    });
             }
-            if (running.Length > 0)
+            finally { foreach (var p in running) p.Dispose(); }
+            switch (step)
             {
-                var name = row.App.Name + row.App.VariantSuffix(variantId);
-                row.SetPhase("Waiting…", indeterminate: true, cancellable: true);
-                var answer = HouseMessage.Show(this,
-                    $"{name} is open. Close it to install the update?\n\nIf it has unsaved work it will ask you first.",
-                    $"{name} is open", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                // Show lock came on while the question was up: close nothing and install nothing, whatever the answer.
-                if (Locked)
-                {
-                    foreach (var p in running) p.Dispose();
+                case InstallSteps.Outcome.Blocked:
                     row.SetPhase(null);
                     _ = Task.Run(() => InstallManager.TryDelete(cache));
-                    Log.Write($"install {row.App.Id} {rel.TagName}: not installed — show lock is on");
+                    Log.Write($"{what}: not installed");
                     return null;
-                }
-                if (answer != DialogResult.Yes)
-                {
+                case InstallSteps.Outcome.LeftForLater:
+                    // An automatic update never interrupts an open app: leave it for the next check.
                     row.SetPhase(null);
                     _ = Task.Run(() => InstallManager.TryDelete(cache));
-                    Log.Write($"install {row.App.Id} {rel.TagName}: postponed — {name} is open");
+                    Log.Write($"{what}: left for later — it's open (automatic update)");
                     return null;
-                }
-                // Cancelled while the question was up: close nothing (it ends as cancelled, below).
-                verifyCts.Token.ThrowIfCancellationRequested();
-                var closing = Task.Run(() =>
-                {
-                    foreach (var p in running) { try { p.CloseMainWindow(); } catch { } }
-                    return running.All(p => { try { return p.WaitForExit(15_000); } catch { return true; } });
-                });
-                // Cancel during the wait for it to close counts at once, and ends as cancelled — never "Install failed"
-                // (the close already asked for still goes ahead; nothing is installed).
-                bool closed = await closing.WaitAsync(verifyCts.Token);
-                if (!closed)
-                {
-                    verifyCts.Token.ThrowIfCancellationRequested();
+                case InstallSteps.Outcome.Postponed:
+                    row.SetPhase(null);
+                    _ = Task.Run(() => InstallManager.TryDelete(cache));
+                    Log.Write($"{what}: postponed — {name} is open");
+                    return null;
+                case InstallSteps.Outcome.StillRunning:
                     _ = Task.Run(() => InstallManager.TryDelete(cache));
                     throw new Exception($"{name} didn't close — close it, then try again.");
-                }
-            }
-            // …and again after the "close it first?" wait, immediately before anything on disk changes.
-            if (BlockedByLock($"install {row.App.Id} {rel.TagName}"))
-            {
-                row.SetPhase(null);
-                _ = Task.Run(() => InstallManager.TryDelete(cache));
-                return null;
             }
             // The last moment Cancel counts: from here the install runs to its end (it commits as one step, or not at all).
             verifyCts.Token.ThrowIfCancellationRequested();
@@ -2983,6 +2976,15 @@ public sealed class MainForm : Form
             var progress = new Progress<double>(p => button.Text = $"Downloading… {Math.Clamp(p, 0, 1) * 100:0}%");
             var staged = await LauncherUpdate.DownloadAsync(_catalog.Self, AuthClient.SelfUpdate(_settings, _catalog.DownloadServer),
                                                             CurrentVersion(), progress);
+            // Read again after the download, right before the swap: show lock turned on, or claude.json damaged, while it
+            // downloaded swaps nothing.
+            if (InstallLock.Message(InstallLockReason(), "Show lock is on — turn it off to update JB Theatre Tools.") is { } refusedNow)
+            {
+                _ = Task.Run(() => InstallManager.TryDelete(staged.Path));
+                Log.Write($"self-update: {staged.Tag} downloaded but not installed — {refusedNow}");
+                HouseMessage.Show(this, refusedNow, "Update JB Theatre Tools", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             button.Text = "Installing…";
             string old;
             try { old = await Task.Run(() => LauncherUpdate.Install(staged)); }
@@ -3090,14 +3092,18 @@ public sealed class MainForm : Form
             WebTriggerHasToken: () => _triggerToken.Length > 0,
             WebTriggerTokenChanged: ReloadTriggerToken,
             PublishShowLock: on => _ = PublishSharedLockAsync(on),
-            ClaudeSettingsDamaged: () => InstallLock.Check(false) == InstallLock.Reason.Damaged));
+            ClaudeSettingsDamaged: () => InstallLock.Check(false) is InstallLock.Reason.Damaged or InstallLock.Reason.Busy));
         dlg.ApplyTheme(Theme.IsDark(_settings.Appearance));
         // Settings has no Cancel: every control edits the live settings object as it changes (as the mac sheet does), so
         // closing it with its X is the same as Done. (Only Done used to apply and save them: after the X the window
         // kept its old appearance, order and hidden apps while the edits sat unsaved in memory until some later save.)
         dlg.ShowDialog(this);
         Versions.DevChannel = _settings.DevChannel;
-        _settings.Save();   // the command line reads show lock and holds from disk
+        // The command line reads show lock and holds from disk, and the hidden copy the web trigger: a refusal is said.
+        if (_settings.Save() is { Committed: false } notSaved)
+            HouseMessage.Show(this, $"Couldn't save the settings ({notSaved.Reason}). They apply now, but show lock, held " +
+                "apps and the web trigger may be back as they were after a restart.", "Settings Not Saved",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
         ApplyTheme();
         ApplyRowOrder();   // covers "Reset App Order" and "Show Hidden Apps" (and is a cheap no-op otherwise)
         if (_settings.InstallToApplications != prevInstallLoc)
@@ -3350,10 +3356,10 @@ public sealed class MainForm : Form
     private bool RestoreAll(IWin32Window owner)
     {
         if (BlockedByLock("restore all")) return false;
-        Directory.CreateDirectory(BackupResults.DocumentsFolder);
+        // Documents\JB Theatre Tools is only where the picker starts: when it can't be made, the picker opens anyway.
         using var pick = new OpenFileDialog
         {
-            Title = "Restore All Apps", InitialDirectory = BackupResults.DocumentsFolder,
+            Title = "Restore All Apps", InitialDirectory = PickerFolder.Hint(BackupResults.DocumentsFolder) ?? "",
             Filter = "JB Theatre Tools backup (*.jbtt-backup)|*.jbtt-backup", CheckFileExists = true,
         };
         if (pick.ShowDialog(owner) != DialogResult.OK) return false;
@@ -3417,7 +3423,10 @@ public sealed class MainForm : Form
     /// <summary>The trigger's token from Credential Manager ('' = none), read at start and after every change.</summary>
     private string _triggerToken = "";
 
-    private LauncherTrigger Trigger => _webTrigger ??= new LauncherTrigger(new TriggerHost(this), OnWindow, () => _triggerToken, Log.Write);
+    // A press waits at most 10 s for this window, so a window stuck behind something can't hold the dashboard's request for
+    // ever; an action that is still queued then is called off and never runs (LauncherTrigger / WindowCall).
+    private LauncherTrigger Trigger => _webTrigger ??=
+        new LauncherTrigger(new TriggerHost(this), PostToWindow, TimeSpan.FromSeconds(10), () => _triggerToken, Log.Write);
     private WebTriggerOwner? _triggerOwner;
     /// <summary>Keeps the listener on its port: a taken port is retried every 3 s until it's free or the trigger is off.</summary>
     private WebTriggerOwner TriggerOwner => _triggerOwner ??= new WebTriggerOwner(Trigger.Server, log: Log.Write);
@@ -3502,34 +3511,17 @@ public sealed class MainForm : Form
                                  a.SlotsFullFirst().Any(s => InstallManager.Shared.InstalledVersion(s.Key) != null))
             .Select(a => (a.Id, a.Name)).ToList();
 
-    /// <summary>Runs an action on this window's thread (where every button's work runs) and waits for its answer — at
-    /// most 10 s, so a window stuck behind something can't hold the dashboard's request for ever.</summary>
-    private (int, JsonObject) OnWindow(Func<(int, JsonObject)> work)
+    /// <summary>Queues a trigger action on this window's thread (where every button's work runs). False when the window is
+    /// closing or gone: the action then never runs.</summary>
+    private bool PostToWindow(Action callback)
     {
-        static (int, JsonObject) NoAnswer() => (502, new JsonObject
-        {
-            ["ok"] = false, ["error"] = "JB Theatre Tools didn't answer in time.", ["summary"] = "the launcher didn't answer in time",
-        });
-        if (IsDisposed || Disposing || !IsHandleCreated) return NoAnswer();
-        if (!InvokeRequired) return work();
-        Exception? failure = null;
-        (int, JsonObject) result;
-        try
-        {
-            var pending = BeginInvoke(new Func<(int, JsonObject)>(() =>
-            {
-                try { return work(); }
-                catch (Exception ex) { failure = ex; return default; }
-            }));
-            if (!pending.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(10))) return NoAnswer();
-            result = ((int, JsonObject))EndInvoke(pending)!;
-        }
-        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException) { return NoAnswer(); }
-        if (failure != null) ExceptionDispatchInfo.Throw(failure);   // the listener answers 502 and logs it
-        return result;
+        if (IsDisposed || Disposing || !IsHandleCreated) return false;
+        if (!InvokeRequired) { callback(); return true; }
+        try { BeginInvoke(callback); return true; }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException) { return false; }
     }
 
-    /// <summary>What the trigger's actions see of this window — always called on the window's thread (OnWindow).</summary>
+    /// <summary>What the trigger's actions see of this window — always called on the window's thread (PostToWindow).</summary>
     private sealed class TriggerHost(MainForm f) : ILauncherActionHost
     {
         public bool ShowLock => f._settings.ShowLock;
@@ -3544,6 +3536,7 @@ public sealed class MainForm : Form
             int downloads = f._rowCts.Values.Sum(active => active.Count);
             if (f._settings.ShowLock)
             {
+                f._offQuestion.LockOnAsked();   // stands against a "Turn Off Show Lock?" that is open now
                 // One quick try, answered at once (this runs on the window's thread); the banner's Retry keeps trying longer.
                 var waiting = f._sharedLock.Pending;
                 if (waiting != null && f._sharedLock.RetryOnce()) JBTheatreTools.Log.Write($"show lock {(waiting == true ? "on" : "off")} now written for the apps ({source})");
@@ -3614,7 +3607,7 @@ public sealed class MainForm : Form
         menu.Items.Add(import);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Copy diagnostics", null, (_, _) => CopyDiagnostics(this));
-        menu.Items.Add("Open Log", null, (_, _) => Log.Open());
+        menu.Items.Add("Open Log", null, (_, _) => OpenLogAction.Run(this));
         HouseMenu.Apply(menu, DeviceDpi);
         menu.Show(_moreBtn, new Point(0, _moreBtn.Height + S(4)));
     }

@@ -5,7 +5,8 @@ namespace JBTheatreTools;
 /// <summary>What Enter and closing do in Settings' typed fields (SettingsDialog.cs asks here; the tests run these
 /// decisions without a window). The two secret fields and the web trigger's token save when Enter is pressed with
 /// something typed, and are Done otherwise. The web trigger's Listen on and Port fields always save their section on
-/// Enter, so Enter can never close Settings with an address or port edit unsaved; closing with one unsaved asks first.
+/// Enter, so Enter can never close Settings with an address or port edit unsaved; closing with one unsaved, or with a
+/// new token typed but not saved, asks first.
 /// Nothing here sees or passes on what a field holds beyond whether it is empty or matches what is saved.</summary>
 public static class SettingsFields
 {
@@ -31,11 +32,13 @@ public static class SettingsFields
         _ => Enter.Done,
     };
 
-    /// <summary>Whether the Listen on and Port fields hold something other than what is saved, read as Save would read
-    /// them (spaces trimmed, an empty address = <see cref="WebTriggerContract.DefaultBind"/>, the port as a number).</summary>
-    public static bool TriggerUnsaved(string bindText, string portText, string? savedBind, int savedPort)
+    /// <summary>Whether the web trigger section holds something Save hasn't stored: a new token typed (it is stored only
+    /// by Save, never by the on/off box), or Listen on and Port other than what is saved, read as Save would read them
+    /// (spaces trimmed, an empty address = <see cref="WebTriggerContract.DefaultBind"/>, the port as a number).</summary>
+    public static bool TriggerUnsaved(string bindText, string portText, string tokenText, string? savedBind, int savedPort)
     {
         static string Bind(string? s) => (s ?? "").Trim() is { Length: > 0 } t ? t : WebTriggerContract.DefaultBind;
+        if ((tokenText ?? "").Trim().Length > 0) return true;
         if (!string.Equals(Bind(bindText), Bind(savedBind), StringComparison.Ordinal)) return true;
         return !(int.TryParse((portText ?? "").Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var port) && port == savedPort);
     }

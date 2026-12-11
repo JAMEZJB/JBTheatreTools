@@ -16,17 +16,24 @@ public static class TokenStore
 
     public static string? Load() => LoadFrom(Target);
     public static bool Save(string token) => SaveTo(Target, "github-pat", token);
-    public static void Clear() => CredDeleteW(Target, CRED_TYPE.GENERIC, 0);
+    public static bool Clear() => DeleteFrom(Target);
 
     /// <summary>Download-server suite passphrase (server auth mode).</summary>
     public static string? LoadServerPass() => LoadFrom(ServerTarget);
     public static bool SaveServerPass(string pass) => SaveTo(ServerTarget, "server-pass", pass);
-    public static void ClearServerPass() => CredDeleteW(ServerTarget, CRED_TYPE.GENERIC, 0);
+    public static bool ClearServerPass() => DeleteFrom(ServerTarget);
 
     /// <summary>The Dashboard web trigger's shared word (a button must send it when one is set). Never shown back.</summary>
     public static string? LoadTriggerToken() => LoadFrom(TriggerTarget);
     public static bool SaveTriggerToken(string word) => SaveTo(TriggerTarget, "web-trigger", word);
-    public static void ClearTriggerToken() => CredDeleteW(TriggerTarget, CRED_TYPE.GENERIC, 0);
+    public static bool ClearTriggerToken() => DeleteFrom(TriggerTarget);
+
+    private const int ErrorNotFound = 1168;
+
+    /// <summary>True when it was removed, or there was none to remove; false when Credential Manager refused (it is
+    /// still there). Save and the Clear calls answer the same way, so Settings never says it changed what it didn't.</summary>
+    private static bool DeleteFrom(string target) =>
+        CredDeleteW(target, CRED_TYPE.GENERIC, 0) || Marshal.GetLastWin32Error() == ErrorNotFound;
 
     private static string? LoadFrom(string target)
     {

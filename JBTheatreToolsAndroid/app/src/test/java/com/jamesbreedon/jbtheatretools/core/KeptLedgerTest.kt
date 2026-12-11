@@ -87,7 +87,8 @@ class KeptLedgerTest {
         // The person had said OK: the app is gone → the retry is offered.
         val gone = KeptLedger.review(records, isInstalled = { false }, isInstalling = { false })
         assertEquals(records, gone.nowRemoved)
-        val retry = restarted.nowRemoved(gone.nowRemoved.single())
+        val retry = restarted.settle(isInstalled = { false }, isInstalling = { false }).review.nowRemoved.single()
+        assertEquals(records.single().fileName, retry.fileName)
         assertFalse(retry.awaitingRemoval)
         assertTrue(SafeReinstall.intact(retry.staged(dir)))
         assertFalse(KeptBuildStore(dir).load().single().awaitingRemoval)
@@ -372,5 +373,45 @@ class KeptLedgerTest {
         late.join(5_000)
         assertNull("then drops the record the write left", l.awaitingFor("dmx"))
         assertFalse(staged.file.exists())
+    }
+
+    /**
+     * One lock for every writer: a re-read ([KeptLedger.settle]) has read the records and not yet written when the
+     * warning's Delete ([KeptLedger.discardIfAwaiting]) comes in on another thread, the app still installed. Then
+     * Android's dialog is answered OK. The Delete waits for the re-read, which turns the record into a retry, and then
+     * finds nothing awaiting to delete. (Without the one lock the Delete would delete the build in between, and the
+     * re-read would then write a retry for a build that's gone.)
+     */
+    @Test fun theWarningsDeleteWaitsForAReReadThatHasReadButNotWritten() {
+        val dir = tmp.newFolder("staged")
+        val staged = build(dir)
+        val read = java.util.concurrent.CountDownLatch(1)
+        val goOn = java.util.concurrent.CountDownLatch(1)
+        val store = object : KeptLedger.Store by KeptBuildStore(dir) {
+            val real = KeptBuildStore(dir)
+            @Volatile var pauseOnce = false
+            override fun load(): List<KeptBuild> = real.load().also {
+                if (pauseOnce) { pauseOnce = false; read.countDown(); goOn.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+            }
+        }
+        val l = ledger(store)
+        assertTrue(l.beforeRemoval(plan, "PICKED", staged))
+        val record = l.all().single()
+        val installed = java.util.concurrent.atomic.AtomicBoolean(true)
+        store.pauseOnce = true
+        val reread = Thread { l.settle({ installed.get() }, { false }) }.apply { start() }
+        assertTrue(read.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        val deleted = java.util.concurrent.atomic.AtomicBoolean(false)
+        val delete = Thread { deleted.set(l.discardIfAwaiting(record) { installed.get() }) }.apply { start() }
+        delete.join(300)
+        assertTrue("the Delete waits for the re-read", delete.isAlive)
+        installed.set(false)                     // OK on Android's dialog
+        goOn.countDown()
+        reread.join(5_000)
+        delete.join(5_000)
+        assertFalse("nothing awaiting was left to delete", deleted.get())
+        val left = KeptBuildStore(dir).load().single()
+        assertFalse("a retry now", left.awaitingRemoval)
+        assertTrue("…for a build that's still there", staged.file.isFile)
     }
 }

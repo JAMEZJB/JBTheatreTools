@@ -146,30 +146,58 @@ public sealed class RestoreParityTests : IDisposable
 
     private static string ThisFile([CallerFilePath] string path = "") => path;
 
-    /// <summary>The command unpacks under its own scratch folder (so a second Ctrl+C during Open removes what Open
-    /// unpacked, once Open has stopped writing), decides Ctrl+C with <see cref="RestoreInterrupt.Press"/>, exits 130
-    /// itself, and restores through <see cref="SuiteBackup.RestorePartsAsync"/>. Read with comments taken out
-    /// (<see cref="CSharpSource"/>), so a step that is only commented out fails.</summary>
+    /// <summary>Opening the backup: a second Ctrl+C waits for it while it goes (<see cref="RestoreInterrupt.Opening"/>),
+    /// whatever it comes to; a stop says nothing was changed and ends with 130, any other failure ends with 4 and says
+    /// why.</summary>
+    [Theory]
+    [InlineData("opened")]
+    [InlineData("cancelled")]
+    [InlineData("failed after a Ctrl+C")]
+    [InlineData("failed")]
+    public void OpeningTheBackupIsWaitedForAndSaysWhatItCameTo(string kind)
+    {
+        using var i = new RestoreInterrupt(_scratch);
+        bool openingWhileItRan = false;
+        var opened = new SuiteBundle.Opened(_scratch, new BundleManifest("", new(), "1.0.0", new(), null), new Dictionary<string, string>());
+        var result = i.Open(() =>
+        {
+            openingWhileItRan = i.Opening;
+            if (kind != "opened" && kind != "failed") i.Press();
+            return kind switch
+            {
+                "cancelled" => throw new OperationCanceledException(i.Token),
+                "failed after a Ctrl+C" or "failed" => throw new InvalidDataException("placeholder: not a backup"),
+                _ => opened,
+            };
+        });
+        Assert.True(openingWhileItRan);
+        Assert.False(i.Opening);
+        switch (kind)
+        {
+            case "opened": Assert.Equal((opened, 0, (string?)null), (result.Opened, result.Exit, result.Message)); break;
+            case "failed": Assert.Equal(((SuiteBundle.Opened?)null, 4, "error: placeholder: not a backup"), (result.Opened, result.Exit, result.Message)); break;
+            default: Assert.Equal(((SuiteBundle.Opened?)null, 130, RestoreInterrupt.NothingChanged), (result.Opened, result.Exit, result.Message)); break;
+        }
+    }
+
+    /// <summary>The command's one-line hookups (each step tested by behaviour), read with comments taken out
+    /// (<see cref="CSharpSource"/>): Ctrl+C is the command's while it runs, the backup is opened through
+    /// <see cref="RestoreInterrupt.Open"/> under its own scratch folder, and apps are restored only after
+    /// <see cref="RestoreInterrupt.BeginRestoring"/>.</summary>
     [Fact]
-    public void TheCommandIsWiredToTheseSteps()
+    public void TheCommandIsHookedToTheseSteps()
     {
         var win = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
         var cli = CSharpSource.Read(Path.Combine(win, "CliBackup.cs"));
         var command = cli.Member("private static async Task<int> BackupCommandAsync(string cmd, Catalog catalog, string[] args)")!;
-        // Ctrl+C is the command's from the moment the interrupt exists until the command ends.
-        Assert.True(command.Contains("using var interrupt = new RestoreInterrupt(scratch); var onCancel = CtrlC(interrupt); Console.CancelKeyPress += onCancel; " +
-                                     "try { return await RestoreFromAsync(); } finally { Console.CancelKeyPress -= onCancel; interrupt.CleanUp(); }"));
+        Assert.True(command.Contains("using var interrupt = new RestoreInterrupt(scratch); var onCancel = CtrlC(interrupt); " +
+                                     "return await interrupt.RunAsync(RestoreFromAsync, () => Console.CancelKeyPress += onCancel, () => Console.CancelKeyPress -= onCancel);"));
         var restore = cli.Member("async Task<int> RestoreFromAsync()")!;
-        Assert.True(restore.Contains("interrupt.BeginOpening(); try { opened = SuiteBundle.Open(file, scratchRoot: scratch, token: interrupt.Token); }"));
-        Assert.True(restore.Contains("finally { interrupt.EndOpening(); }"));
+        Assert.True(restore.Contains("var opening = interrupt.Open(() => SuiteBundle.Open(file, scratchRoot: scratch, token: interrupt.Token)); " +
+                                     "if (opening.Opened is not { } opened) { Console.Error.WriteLine(opening.Message); return opening.Exit; }"));
         int begin = restore.IndexOf("if (!interrupt.BeginRestoring())");
         int parts = restore.IndexOf("SuiteBackup.RestorePartsAsync(");
         Assert.True(begin >= 0 && parts > begin, "apps are restored only after BeginRestoring");
-        var ctrlC = cli.Member("private static ConsoleCancelEventHandler CtrlC(CommandInterrupt interrupt)")!;
-        Assert.True(ctrlC.Contains("e.Cancel = true; var action = interrupt.Press();"));
-        Assert.True(ctrlC.Contains("if (interrupt.Act(action)) Environment.Exit(RestoreInterrupt.ExitCode);"));
-        var core = CSharpSource.Read(Path.Combine(win, "Core", "SuiteBackup.cs"));
-        Assert.True(core.Contains("protected override void BeforeExit() => _notOpening.Wait(OpeningStops);"));
     }
 
     /// <summary>A second Ctrl+C while opening removes the folder only once the opening has stopped writing into it.</summary>

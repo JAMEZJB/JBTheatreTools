@@ -355,6 +355,14 @@ public static partial class Cli
         {
             // Credentials given on the command line (a relay-only network, or GitHub's anonymous rate limit) are used.
             var staged = await LauncherUpdate.DownloadAsync(s, HasAuth(token) ? MakeClient(token) : new GitHubClient((string?)null), current);
+            // Read again after the download, right before the swap: show lock turned on, or claude.json damaged, while it
+            // downloaded swaps nothing (the same refusal and exit code as before it started).
+            if (ShowLockRefusal("--self-update", AppSettings.Load().ShowLock) is { } refused)
+            {
+                Log.Write($"cli: --self-update {staged.Tag} downloaded but not installed: {refused.Message}");
+                InstallManager.TryDelete(staged.Path);
+                return Fail(refused.Code, refused.Message);
+            }
             LauncherUpdate.Install(staged);
             // CONTRACT: Stagehand updates a PC's launcher with --self-update and parses this line and the "is up to date."
             // one below (and exit 7 = show lock). Change their wording only together with Stagehand.

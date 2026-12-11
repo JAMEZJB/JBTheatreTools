@@ -396,6 +396,14 @@ public sealed class AppRowControl : UserControl
         LayoutControls();
     }
 
+    /// <summary>Shown again (a filter cleared, a section unfolded, a hidden app shown): every child is laid out now, for
+    /// the row's current state and width, without waiting for a resize.</summary>
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (Visible) LayoutControls();
+    }
+
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
@@ -810,27 +818,35 @@ public sealed class AppRowControl : UserControl
         Height = Math.Max(S(HasWhatsNew ? 100 : 82), bottom + S(15));
 
         // Right cluster, right to left: ⋯ · Cancel · Launch · Install/Update · Light/Full · status pill, all on one
-        // centre line. AutoSize buttons are sized here too (a button made visible this pass hasn't been measured yet).
-        int bh = _launch.GetPreferredSize(Size.Empty).Height, cy = S(28) + bh / 2, rx = Width - S(14);
-        int Place(Control c, int spacing)
+        // centre line (RowPlacement). What shows comes from the row's state, never from a child's Visible: while the row
+        // is hidden (filtered out, its section folded) every child reads Visible = false, and a layout made then used to
+        // skip Launch / Install / Cancel and put the badge over them. AutoSize buttons are measured here too.
+        bool showCancel = CanCancel, showLaunch = Installed != null, showInstall = _installOffered;
+        bool showLock = _locked || _appLocked;
+        _cancel.Visible = showCancel;
+        _launch.Visible = showLaunch;
+        _install.Visible = showInstall;
+        _lockPill.Visible = showLock;
+        _more.Visible = true;
+        _variant.Visible = App.HasVariants;
+        Size Measured(Control c)
         {
             if (c is HouseButton { AutoSize: true } b) b.Size = b.GetPreferredSize(Size.Empty);
-            c.Location = new Point(rx - c.Width, cy - c.Height / 2);
-            return c.Left - spacing;
+            return c.Size;
         }
-        rx = Place(_more, S(6));
-        _cancel.Visible = CanCancel;
-        if (_cancel.Visible) rx = Place(_cancel, S(8));
-        if (_launch.Visible) rx = Place(_launch, S(8));
-        if (_install.Visible) rx = Place(_install, S(8));
-        if (App.HasVariants) rx = Place(_variant, S(10));
         _badge.Size = _badge.GetPreferredSize(Size.Empty);
-        rx = Place(_badge, S(8));
-        if (_lockPill.Visible)
-        {
-            _lockPill.Size = _lockPill.GetPreferredSize(Size.Empty);
-            rx = Place(_lockPill, S(6));
-        }
+        if (showLock) _lockPill.Size = _lockPill.GetPreferredSize(Size.Empty);
+        var place = RowPlacement.List(Width, DeviceDpi, _launch.GetPreferredSize(Size.Empty).Height, Measured(_more),
+            showCancel ? Measured(_cancel) : null, showLaunch ? Measured(_launch) : null, showInstall ? Measured(_install) : null,
+            App.HasVariants ? _variant.Size : null, _badge.Size, showLock ? _lockPill.Size : null);
+        _more.Bounds = place.More;
+        if (place.Cancel is { } cancelAt) _cancel.Bounds = cancelAt;
+        if (place.Launch is { } launchAt) _launch.Bounds = launchAt;
+        if (place.Install is { } installAt) _install.Bounds = installAt;
+        if (place.Variant is { } variantAt) _variant.Bounds = variantAt;
+        _badge.Bounds = place.Badge;
+        if (place.LockPill is { } lockAt) _lockPill.Bounds = lockAt;
+        int rx = place.Left - S(showLock ? 6 : 8);
         _blurb.Width = Math.Max(S(40), Math.Min(blurbSize.Width + S(2), rx - x));
         // Along the bottom edge under the text column (the row's height varies with the what's-new line), clear of the
         // last text line and the hairline.
@@ -856,6 +872,7 @@ public sealed class AppRowControl : UserControl
         _progress.Width = w - S(24);
         _blurb.Visible = _version.Visible = _whatsNew.Visible = false;
         _install.Visible = _launch.Visible = _cancel.Visible = false;   // tile: the ⋯ menu (or a right-click) has them
+        _lockPill.Visible = false;   // a tile has no room for it (its row shows it)
         // ⋯ in the top-left corner (the pin marker has the top-right): the tile's keyboard route to Launch / Install,
         // Details and, while a download can be stopped, Cancel.
         _more.Visible = true;
@@ -1188,8 +1205,7 @@ public sealed class AppRowControl : UserControl
         };
         if (heldUpdate) (text, color) = ("Held", Theme.Selector);
         if (_phase != null) ApplyBadge(_phase, Theme.Sub(_dark)); else ApplyBadge(text, color);   // a live phase wins
-        bool lockPill = !_compact && (_locked || _appLocked);
-        if (_lockPill.Visible != lockPill) { _lockPill.Visible = lockPill; if (!_compact) LayoutControls(); }
+        // Shown or not by the layout below, from _locked / _appLocked (the pill's Visible reads false while the row is hidden).
         _lockPill.ForeColor = Theme.Warn;
         _lockPill.PillBack = Color.FromArgb(38, Theme.Warn);
         // The note (claude.json is damaged) says why when that, not the launcher's show lock, is what locks every row.

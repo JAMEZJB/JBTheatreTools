@@ -315,6 +315,47 @@ public static class SuiteBackup
         return (lines, tally);
     }
 
+    /// <summary>What <c>--backup-all</c> came to: its lines, and either the stop's message (a Ctrl+C: it ends with 130),
+    /// the error that stopped it, or neither (the file was written).</summary>
+    public sealed record CliBackupResult(List<BackupLine> Lines, string? Stopped, string? Error);
+
+    /// <summary><c>--backup-all</c>'s steps: asks each of <paramref name="targets"/> what it would save
+    /// (<paramref name="probe"/>), then backs up those that can take part (<paramref name="backUp"/>). A Ctrl+C
+    /// (<paramref name="interrupt"/>) while the apps are asked stops before anything is backed up, and every part not
+    /// backed up is listed (those already asked, those not asked yet, the launcher's own settings); one during the
+    /// backup is <paramref name="backUp"/>'s to stop. The same steps as the Mac (<c>CLI.backUpAllParts</c>).</summary>
+    public static async Task<CliBackupResult> BackUpAllCliAsync(IReadOnlyList<BackupTarget> targets, bool includeLauncher,
+        BackupInterrupt interrupt, Func<BackupTarget, Task<(BackupSlot? Slot, AppProbe Probe)>> probe,
+        Func<IReadOnlyList<(BackupTarget Target, BackupSlot Slot)>, Task<List<BackupLine>>> backUp)
+    {
+        var total = targets.Count + (includeLauncher ? 1 : 0);
+        var lines = new List<BackupLine>();
+        var chosen = new List<(BackupTarget Target, BackupSlot Slot)>();
+        try
+        {
+            for (int index = 0; index < targets.Count; index++)
+            {
+                var t = targets[index];
+                if (interrupt.IsCancelled)
+                    throw new BackupStoppedException(BackupInterrupt.NotReachedLines(
+                        chosen.Select(c => (c.Target.Id, c.Target.Name)).Concat(targets.Skip(index).Select(x => (x.Id, x.Name))), includeLauncher).ToList(), 0);
+                var (slot, p) = await probe(t).ConfigureAwait(false);
+                if (slot != null) { chosen.Add((t, slot)); continue; }
+                lines.Add(p.State == AppProbeState.Failed
+                    ? new BackupLine(t.Id, t.Name, LineState.Failed, new() { p.Message ?? "It couldn't be checked." })
+                    : new BackupLine(t.Id, t.Name, LineState.Unsupported, new() { UnsupportedMessage }));
+            }
+            lines.AddRange(await backUp(chosen).ConfigureAwait(false));
+            return new CliBackupResult(lines, null, null);
+        }
+        catch (BackupStoppedException stop)
+        {
+            lines.AddRange(stop.Lines);   // after the apps that couldn't take part: those reached, then those not
+            return new CliBackupResult(lines, BackupInterrupt.StoppedMessage(stop.Exported, total), null);
+        }
+        catch (Exception ex) { return new CliBackupResult(lines, null, ex.Message); }
+    }
+
     /// <summary>The combined-result line for one app's restore.</summary>
     public static BackupLine Line(string id, string name, ImportOutcome o) => o.State switch
     {
@@ -517,6 +558,28 @@ public abstract class CommandInterrupt : IDisposable
     /// must stop writing into the folder first.</summary>
     protected virtual void BeforeExit() { }
 
+    /// <summary>One Ctrl+C, whole: decided (<see cref="Press"/>), said (<paramref name="say"/>: stderr on the command
+    /// line) and done (<see cref="Act"/>). True: the command must now exit with <see cref="ExitCode"/>.</summary>
+    public bool Handle(System.Action<string> say)
+    {
+        var action = Press();
+        say(Notice(action));
+        return Act(action);
+    }
+
+    /// <summary>Runs a command's <paramref name="body"/> with Ctrl+C its own: <paramref name="attach"/> before it starts,
+    /// then <paramref name="detach"/> and <see cref="CleanUp"/> once it has ended, whatever it came to.</summary>
+    public async Task<T> RunAsync<T>(Func<Task<T>> body, System.Action attach, System.Action detach)
+    {
+        attach();
+        try { return await body().ConfigureAwait(false); }
+        finally
+        {
+            detach();
+            CleanUp();
+        }
+    }
+
     /// <summary>The finished file takes its name (<paramref name="place"/>, one rename), or not at all: false, and
     /// nothing is placed, once a Ctrl+C has come. Once it has begun a Ctrl+C waits for it, so the file is never left
     /// half-placed, and the notice that follows says the file was written (<see cref="Placed"/>).</summary>
@@ -596,6 +659,25 @@ public sealed class RestoreInterrupt : CommandInterrupt
 
     /// <summary>The opening has stopped: it writes nothing more into the folder.</summary>
     public void EndOpening() => _notOpening.Set();
+
+    /// <summary>The backup is being opened now (between <see cref="BeginOpening"/> and <see cref="EndOpening"/>).</summary>
+    public bool Opening => !_notOpening.IsSet;
+
+    /// <summary>What opening the backup came to: <see cref="Opened"/>, or the code the command ends with and what it
+    /// says on stderr.</summary>
+    public sealed record OpenResult(SuiteBundle.Opened? Opened, int Exit, string? Message);
+
+    /// <summary>Opens the backup (<paramref name="open"/>) with a second Ctrl+C waiting for the opening to stop before it
+    /// removes the folder. Stopped by a Ctrl+C: 130, "Stopped. Nothing was changed."; any other failure: 4 and the
+    /// error.</summary>
+    public OpenResult Open(Func<SuiteBundle.Opened> open)
+    {
+        BeginOpening();
+        try { return new OpenResult(open(), 0, null); }
+        catch (OperationCanceledException) { return new OpenResult(null, ExitCode, NothingChanged); }
+        catch (Exception ex) { return IsCancelled ? new OpenResult(null, ExitCode, NothingChanged) : new OpenResult(null, 4, $"error: {ex.Message}"); }
+        finally { EndOpening(); }
+    }
 
     /// <summary>A second Ctrl+C while opening: the opening, already told to stop, stops at its next step and removes what
     /// it unpacked; the folder goes only after that, so nothing it was still writing is left behind.</summary>
@@ -1764,6 +1846,15 @@ public sealed class RestoreAllRun
     }
 
     private readonly HashSet<string> _finished = new(StringComparer.Ordinal);
+    /// <summary>Apps that answered "passphrase" although their part of the backup says its passwords aren't protected:
+    /// from then on they need one like a protected part.</summary>
+    private readonly HashSet<string> _askedForPassphrase = new(StringComparer.Ordinal);
+
+    /// <summary>The line of an app whose restore a passphrase stopped (nothing of it changed), and of every part a run
+    /// stopped that way didn't reach. All are tried again by Try Again.</summary>
+    public const string WrongPassphraseLine = "Not restored: wrong passphrase.";
+    public const string PassphraseNeededLine = "Not restored: it needs the passphrase.";
+    public const string StoppedLine = "Not restored: stopped.";
 
     public RestoreAllRun(IEnumerable<Part> parts, LauncherSettings.Info? launcherInfo)
     {
@@ -1797,9 +1888,11 @@ public sealed class RestoreAllRun
     public bool LauncherPending => LauncherChosen && LauncherInfo != null && !_finished.Contains(SuiteBackup.LauncherId);
 
     /// <summary>The next run will open passwords locked with the passphrase: an app it will really restore, or the
-    /// launcher's own settings while they are still to do, with saved passwords restored.</summary>
-    public bool NeedsPassphrase => RestoreSecrets &&
-        (Parts.Any(p => Restores(p) && p.Info.Protected) || (LauncherPending && LauncherInfo?.Protected == true));
+    /// launcher's own settings while they are still to do, with saved passwords restored; or it will restore an app that
+    /// has already asked for the passphrase (whatever its part of the backup says).</summary>
+    public bool NeedsPassphrase =>
+        (RestoreSecrets && (Parts.Any(p => Restores(p) && p.Info.Protected) || (LauncherPending && LauncherInfo?.Protected == true)))
+        || Parts.Any(p => Restores(p) && _askedForPassphrase.Contains(p.Id));
 
     public bool HasSecrets => Parts.Any(p => p.Chosen && p.Info.HasSecrets) || (LauncherChosen && LauncherInfo?.HasSecrets == true);
 
@@ -1810,6 +1903,30 @@ public sealed class RestoreAllRun
     public bool AsksPassphraseAgain => CanTryAgain && (NeedsPassphrase || PassError != null);
     /// <summary>Restore (or Try Again) can be pressed, show lock aside.</summary>
     public bool Ready(string typed) => (LauncherChosen || Parts.Any(p => p.Chosen)) && (!NeedsPassphrase || typed.Length > 0);
+
+    /// <summary>What the window shows, on the review (<paramref name="results"/> false) or the results.</summary>
+    /// <param name="Passphrase">The passphrase field.</param>
+    /// <param name="Action">Restore (Try Again on the results) is there.</param>
+    /// <param name="ActionEnabled">It can be pressed.</param>
+    /// <param name="CheckAgain">Check Again is there (it reads the open apps and the reason to wait afresh).</param>
+    /// <param name="Error">Why it waits now, then the refused passphrase's message; "" for none.</param>
+    public sealed record Screen(bool Passphrase, bool Action, bool ActionEnabled, bool CheckAgain, string Error);
+
+    /// <summary>The window's state with <paramref name="typed"/> in the field and <paramref name="waitWhy"/> (show lock,
+    /// or a damaged claude.json, read afresh; null: nothing to wait for). The reason is shown on the results too, with
+    /// Check Again, so a Try Again that waits says why and can be checked again; it goes as soon as it no longer holds,
+    /// and a refused passphrase's message stays until the next run.</summary>
+    public Screen Present(bool results, string typed, string? waitWhy)
+    {
+        bool action = !results || CanTryAgain;
+        var error = string.Join("\n", new[] { waitWhy, PassError }.Where(e => !string.IsNullOrEmpty(e)));
+        return new Screen(
+            Passphrase: results ? AsksPassphraseAgain : NeedsPassphrase,
+            Action: action,
+            ActionEnabled: action && waitWhy == null && Ready(typed),
+            CheckAgain: waitWhy != null || (!results && Parts.Any(p => p.Open)),
+            Error: error);
+    }
 
     private void SetLine(BackupLine line)
     {
@@ -1868,9 +1985,17 @@ public sealed class RestoreAllRun
             var outcome = await fx.RestoreApp(p, target, pass, secrets);
             if (outcome.State == ImportState.Passphrase)
             {
-                // Nothing changed for this app: the error shows under the field.
+                // Nothing changed for this app: the error shows under the field, which it needs from now on.
+                _askedForPassphrase.Add(p.Id);
                 PassError = outcome.Message ?? "That passphrase doesn't open this backup.";
-                return Lines.Count > 0 ? Result.Stopped : Result.Refused;
+                if (Lines.Count == 0) return Result.Refused;
+                // The results say what became of it and of every part not reached: each waits for Try Again.
+                SetLine(new BackupLine(p.Id, p.Name, LineState.Retry, new() { pass == null ? PassphraseNeededLine : WrongPassphraseLine }));
+                foreach (var rest in Parts.SkipWhile(x => x != p).Skip(1).Where(x => StepOf(x) is not (Step.Finished or Step.NotChosen)))
+                    SetLine(new BackupLine(rest.Id, rest.Name, LineState.Retry, new() { StoppedLine }));
+                if (LauncherPending)
+                    SetLine(new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName, LineState.Retry, new() { StoppedLine }));
+                return Result.Stopped;
             }
             fx.Log($"restore {p.Id}: {outcome.State}");
             if (outcome.State == ImportState.AppOpen)

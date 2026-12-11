@@ -77,7 +77,7 @@ final class BackupPassphraseReadTests: XCTestCase {
     func testWhatTheWindowReadIsUsedWithoutASecondRead() {
         var reads = 0
         let keychain: () -> PassphraseRead = { reads += 1; return .passphrase("placeholder-other") }
-        let others = { ["githubToken": "placeholder-token"] }
+        let others = { (values: ["githubToken": "placeholder-token"], unread: [String]()) }
         let denied = KeychainLauncherSecrets.readAll(download: .denied(errSecAuthFailed), keychain: keychain, others: others)
         XCTAssertEqual(denied.values, ["githubToken": "placeholder-token"])
         XCTAssertEqual(denied.unread, [KeychainLauncherSecrets.passphraseUnread])
@@ -127,15 +127,103 @@ final class BackupPassphraseReadTests: XCTestCase {
         XCTAssertEqual(none, [])
     }
 
-    /// The window's backup reads through its own `PassphraseAccess`, never the store's own load on its own.
-    func testTheWindowReadsThroughItsOwnAccess() throws {
+    /// The window's backup reads the download passphrase through the window's own `PassphraseAccess` (one read, none
+    /// after a refusal), and only when it carries passwords and the launcher's own settings.
+    @MainActor
+    func testTheWindowsBackupReadsThroughItsOwnAccess() {
+        for (secrets, launcher) in [(true, true), (true, false), (false, true), (false, false)] {
+            let keychain = Store(.denied(errSecUserCanceled))
+            let access = PassphraseAccess(store: keychain.store, log: { _ in })
+            var asked = 0
+            let read = BackupAllModel.launcherSecrets(includeSecrets: secrets, includeLauncher: launcher, access: access,
+                                                      saved: { asked += 1; return true })
+            if secrets && launcher {
+                XCTAssertEqual(read.download, .denied(errSecAuthFailed))
+                XCTAssertEqual(keychain.reads, 1)
+                XCTAssertTrue(access.denied, "the window's own access took the refusal")
+                // A second backup this session asks nothing more.
+                _ = BackupAllModel.launcherSecrets(includeSecrets: true, includeLauncher: true, access: access, saved: { true })
+                XCTAssertEqual(keychain.reads, 1)
+            } else {
+                XCTAssertNil(read.download, "\(secrets) \(launcher)")
+                XCTAssertEqual(keychain.reads, 0)
+                XCTAssertEqual(asked, 0)
+            }
+        }
+    }
+
+    /// The window's backup writes the launcher's part with the passwords it is given and says what couldn't be read.
+    @MainActor
+    func testTheWindowsBackupUsesTheSecretsItIsGiven() async throws {
+        let model = BackupAllModel(targets: [], launcherSecrets: 2)
+        model.includeSecrets = true
+        model.passphrase = "placeholder-passphrase"
+        model.confirm = "placeholder-passphrase"
+        let dest = dir.appendingPathComponent("window.jbtt-backup")
+        await model.backUp(to: dest, version: "1.42.1", prefs: FilePrefs(url: dir.appendingPathComponent("prefs.json")),
+                           secrets: PartlyRead())
+        guard case .done(let lines, let file) = model.phase else { return XCTFail("no result: \(model.phase)") }
+        XCTAssertEqual(file, dest)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dest.path))
+        let launcher = try XCTUnwrap(lines.first { $0.id == SuiteBackup.launcherId })
+        XCTAssertEqual(launcher.detail, ["1 saved password, locked with the passphrase", KeychainLauncherSecrets.passphraseUnread])
+        XCTAssertEqual(model.passphrase, "", "cleared once written")
+    }
+
+    /// A saved GitHub or web trigger token macOS wouldn't hand over (or that holds nothing usable) is said in the
+    /// backup's result, never left out without a word; one that isn't saved isn't read at all.
+    func testAnUnreadableTokenIsSaid() {
+        var loads: [String] = []
+        func item(_ name: String, saved: Bool, value: String?) -> KeychainLauncherSecrets.SavedSecret {
+            KeychainLauncherSecrets.SavedSecret(name: name, unread: "placeholder: \(name) unread", exists: { saved },
+                                                load: { loads.append(name); return value })
+        }
+        let got = KeychainLauncherSecrets.saved([item("read", saved: true, value: "placeholder-token"),
+                                                 item("refused", saved: true, value: nil),
+                                                 item("empty", saved: true, value: ""),
+                                                 item("none", saved: false, value: "placeholder-never")])
+        XCTAssertEqual(got.values, ["read": "placeholder-token"])
+        XCTAssertEqual(got.unread, ["placeholder: refused unread", "placeholder: empty unread"])
+        XCTAssertEqual(loads, ["read", "refused", "empty"], "one not saved isn't read")
+        // With the passphrase's own line, in the backup's result.
+        let all = KeychainLauncherSecrets.readAll(download: .denied(errSecAuthFailed), keychain: { .none },
+                                                  others: { got })
+        XCTAssertEqual(all.unread, [KeychainLauncherSecrets.passphraseUnread, "placeholder: refused unread", "placeholder: empty unread"])
+        XCTAssertEqual(KeychainLauncherSecrets.tokenUnread, "The launcher's saved GitHub token couldn't be read, so it isn't in this backup.")
+        XCTAssertEqual(KeychainLauncherSecrets.webTriggerUnread,
+                       "The launcher's saved web trigger token couldn't be read, so it isn't in this backup.")
+    }
+
+    /// A saved passphrase item that holds nothing usable (empty, not UTF-8, not data) is unreadable, as one macOS
+    /// wouldn't hand over, never "none saved": so a backup says it left it out. Only "no such item" is none.
+    func testAKeychainItemThatIsntAPassphraseIsUnreadable() {
+        XCTAssertEqual(PassphraseRead.decode(status: errSecItemNotFound, item: nil), PassphraseRead.none)
+        XCTAssertEqual(PassphraseRead.decode(status: errSecAuthFailed, item: nil), .denied(errSecAuthFailed))
+        XCTAssertEqual(PassphraseRead.decode(status: errSecSuccess, item: Data("placeholder-download".utf8) as CFData),
+                       .passphrase("placeholder-download"))
+        for item: CFTypeRef? in [Data() as CFData, Data([0xFF, 0xFE, 0xC0]) as CFData, "placeholder-download" as CFString, nil] {
+            let read = PassphraseRead.decode(status: errSecSuccess, item: item)
+            XCTAssertEqual(read, .denied(errSecDecode))
+            XCTAssertEqual(KeychainLauncherSecrets.downloadPart(read).unread, [KeychainLauncherSecrets.passphraseUnread])
+        }
+    }
+
+    /// The window's one-line hookups (each step tested above), read with comments taken out.
+    func testTheWindowIsHookedToItsBackup() throws {
         let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../Sources/JBTheatreTools").standardizedFileURL
         let views = BackupInterruptTests.code(try String(contentsOf: sources.appendingPathComponent("BackupViews.swift"), encoding: .utf8))
-        XCTAssertTrue(views.contains("let secrets = includeSecrets && includeLauncher ? KeychainLauncherSecrets.window(access) : KeychainLauncherSecrets()"))
-        XCTAssertTrue(views.contains("prefs: UserDefaults.standard, secrets: secrets,"))
+        XCTAssertTrue(views.contains("await backUp(to: dest, version: version, prefs: UserDefaults.standard,\n"
+                                     + "                     secrets: Self.launcherSecrets(includeSecrets: includeSecrets, "
+                                     + "includeLauncher: includeLauncher, access: access))"))
         XCTAssertTrue(views.contains("model.backUp(version: state.currentVersion, access: state.passphraseAccess)"))
         let backup = BackupInterruptTests.code(try String(contentsOf: sources.appendingPathComponent("SettingsBackup.swift"), encoding: .utf8))
         XCTAssertFalse(backup.contains("ServerAuthStore" + ".load()"))
+        let store = BackupInterruptTests.code(try String(contentsOf: sources.appendingPathComponent("ServerAuthStore" + ".swift"), encoding: .utf8))
+        XCTAssertTrue(store.contains("let read = PassphraseRead.decode(status: status, item: item)"))
+        // The real stores, named in pieces: no test here reaches the Keychain (DownloadServerAccessTests).
+        let token = "Token" + "Store", trigger = "WebTrigger" + "Store"
+        XCTAssertTrue(backup.contains("Self.saved([SavedSecret(name: \"githubToken\", unread: Self.tokenUnread, exists: \(token).exists, load: \(token).load),"))
+        XCTAssertTrue(backup.contains("SavedSecret(name: \"webTriggerToken\", unread: Self.webTriggerUnread,\n                                    exists: \(trigger).exists, load: \(trigger).load)])"))
     }
 }

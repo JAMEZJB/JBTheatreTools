@@ -16,9 +16,18 @@ public sealed class ShowLockBannerTests : IDisposable
     public ShowLockBannerTests() => Directory.CreateDirectory(dir);
     public void Dispose() { try { Directory.Delete(dir, true); } catch { } }
 
+    /// <summary>What the banner says for a damaged file, as MainForm builds it from the file, is what the shared doc says
+    /// it says (Stagehand follows the doc).</summary>
     [Fact]
-    public void TheNoticeWords() =>
-        Assert.Equal("Claude's settings file is damaged, so show lock is treated as on for apps.", SharedShowLock.DamagedNotice);
+    public void ADamagedFilesBannerSaysTheDocsWords()
+    {
+        File.WriteAllBytes(Claude, Encoding.UTF8.GetBytes("{\"schema\": 1, \"showLock\": fal"));
+        var apps = AppShowLockWrites.ClaudeFile(Claude);
+        var b = SharedShowLock.ClaudeFile(Claude).BannerNow(apps.Warning(id => id), apps.LocksFrom(ClaudeSettingsFile.AppShowLocks(Claude)).EveryApp);
+        Assert.NotNull(b.Warning);
+        Assert.Contains("lock banner says \"" + b.Warning + "\"", SettingsFileLockTests.DocText());
+        Assert.True(b.OfferReplace);
+    }
 
     [Fact]
     public void ADamagedFileWithNothingWaitingIsSaidAndOffersReplace()
@@ -75,9 +84,9 @@ public sealed class ShowLockBannerTests : IDisposable
             Assert.Equal(new SharedShowLock.Banner(SharedShowLock.DamagedNotice, true, false), Banner());
         }
         Assert.Null(shared.Pending);   // no write waits
-        var (result, _) = await shared.ReplaceDamagedAsync(false);
+        var (result, _) = await shared.ReplaceDamagedAsync();
         Assert.Equal(ClaudeSettingsFile.DamagedReplace.Replaced, result);
-        Assert.False(ClaudeSettingsFile.SuiteShowLock(Claude));
+        Assert.True(ClaudeSettingsFile.SuiteShowLock(Claude));   // show lock on for apps, as the damaged file was taken
         Assert.Equal(new SharedShowLock.Banner(null, false, false), Banner());
         File.WriteAllText(Claude, "{\"schema\": 1, \"enabled\": false, \"showLock\": true, \"apps\": {}}", new UTF8Encoding(false));
         Assert.Null(Banner().Warning);   // a readable file with show lock on is the lock, not a warning

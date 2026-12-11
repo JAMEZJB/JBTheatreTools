@@ -51,14 +51,25 @@ class ApkInstaller(private val context: Context) {
         }
 
         /**
-         * A removal's status intent, step by step: a new intent from [newIntent], filled by [fillRemovalStatus] through
-         * [fieldsOf], then made a broadcast by [broadcast] with the key's own request code. The launcher passes an
-         * [Intent] and a PendingIntent; the tests a plain record.
+         * A removal's status PendingIntent flags: MUTABLE, so Android can add its status to it (an immutable one would
+         * never carry the answer back), and UPDATE_CURRENT.
          */
-        fun <I, P> removalStatus(key: String, newIntent: () -> I, fieldsOf: (I) -> StatusFields, broadcast: (I, Int) -> P): P {
+        const val REMOVAL_STATUS_FLAGS = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+
+        /**
+         * A removal's status intent, step by step: a new intent from [newIntent], filled by [fillRemovalStatus] through
+         * [fieldsOf], then made a broadcast by [broadcast] with the key's own request code and [REMOVAL_STATUS_FLAGS].
+         * The launcher passes an [Intent] and a PendingIntent; the tests a plain record.
+         */
+        fun <I, P> removalStatus(
+            key: String,
+            newIntent: () -> I,
+            fieldsOf: (I) -> StatusFields,
+            broadcast: (intent: I, requestCode: Int, flags: Int) -> P,
+        ): P {
             val intent = newIntent()
             fillRemovalStatus(key, fieldsOf(intent))
-            return broadcast(intent, key.hashCode())
+            return broadcast(intent, key.hashCode(), REMOVAL_STATUS_FLAGS)
         }
 
         /**
@@ -214,8 +225,8 @@ class ApkInstaller(private val context: Context) {
         key,
         newIntent = { Intent(context, InstallResultReceiver::class.java) },
         fieldsOf = ::IntentFields,
-    ) { intent, requestCode ->
-        PendingIntent.getBroadcast(context, requestCode, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+    ) { intent, requestCode, flags ->
+        PendingIntent.getBroadcast(context, requestCode, intent, flags)
     }
 
     /** [StatusFields] written into a real [Intent]. */

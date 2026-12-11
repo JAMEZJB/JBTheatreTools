@@ -372,9 +372,8 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Kept builds: re-read, Delete and its warning, the refusal of a second downgrade, a batch's skips. */
     private val kept = KeptBuildActions(_state, object : KeptBuildActions.Env {
-        override fun keptBuilds() = repo.keptBuilds()
+        override val ledger get() = repo.keptLedger
         override fun discard(record: KeptBuild) = repo.discardKept(record)
-        override fun nowRemoved(record: KeptBuild) = repo.keptNowRemoved(record)
         override fun isInstalling(appId: String) = repo.isInstalling(appId)
         override fun isInstalled(appId: String) = repo.isInstalled(appId)
         override fun answerPending(appId: String) = repo.answerPending(appId)

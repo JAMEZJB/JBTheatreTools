@@ -41,6 +41,37 @@ object ListRule {
      * and package are its checks. A development build never installs without its list.
      */
     fun mayGoWithoutList(lenient: Boolean, tag: String): Boolean = lenient && !VersionCompare.isDev(tag)
+
+    const val SUMS = "SHA256SUMS"
+    const val SIG = "SHA256SUMS.minisig"
+
+    /** What a release's assets leave a build ([need]). */
+    enum class Need {
+        /** The release publishes its list and the list's signature: the build is checked against them. */
+        LIST,
+        /** It doesn't, and the build may go without ([mayGoWithoutList]): its certificate and package are its checks. */
+        WITHOUT_LIST,
+        /** No list, and the build may not go without one. */
+        NO_SUMS,
+        /** A list with no signature, and the build may not go without one. */
+        NO_SIG,
+    }
+
+    /**
+     * What [release] leaves the build [tag] (hand-picked: [lenient]): asked before the first install of a downgrade
+     * (LauncherRepository's verify) and before a retry ([KeptRecheck]) alike. A published list is always checked,
+     * hand-picked or not.
+     */
+    fun need(lenient: Boolean, tag: String, release: ReleaseInfo): Need {
+        val sums = release.assets.any { it.name == SUMS }
+        val sig = release.assets.any { it.name == SIG }
+        return when {
+            sums && sig -> Need.LIST
+            mayGoWithoutList(lenient, tag) -> Need.WITHOUT_LIST
+            !sums -> Need.NO_SUMS
+            else -> Need.NO_SIG
+        }
+    }
 }
 
 /**
@@ -73,6 +104,8 @@ class KeptRecheck(
      * listed needs. The Development builds switch plays no part (the release is found whatever it says).
      */
     private val listsDevBuilds: () -> Boolean,
+    /** Why there is no [feed] and what helps (another network wouldn't): see [NoFeed.of]. */
+    private val noFeed: NoFeed = NoFeed.of(DownloadAccess.Route.None),
     /** The key the list must be signed with: the suite key (a test passes its throwaway key). */
     private val publicKey: String = Minisign.SUITE_PUBLIC_KEY,
     private val log: (String) -> Unit = {},
@@ -121,7 +154,7 @@ class KeptRecheck(
             return SafeReinstall.Verdict.Keep("couldn't check it against the release's signed list: $why; it's kept, $again")
         }
 
-        val feed = feed ?: return unreached("there's no release feed")
+        val feed = feed ?: return unreached(noFeed.why, noFeed.then)
         val release = try {
             // Whatever the switch says now: a development build kept for a retry is still checked against its list.
             ReleaseLookup.forTag(feed::releasesPage, app.name, staged.tag, allowDev = true)
@@ -132,7 +165,9 @@ class KeptRecheck(
             // change that); with one, the release has gone from the feed.
             val then = when {
                 !dev -> again
-                !listsDevBuilds() -> "development builds are listed only with the suite passphrase: enter it in About, under Download access, then try again"
+                !listsDevBuilds() ->
+                    "development builds are listed only with the suite passphrase or a GitHub token: enter one in About, " +
+                        "under Download access, then try again"
                 else -> "try again once its release is listed again"
             }
             return unreached(e.message ?: "the release isn't listed", then)
@@ -141,9 +176,8 @@ class KeptRecheck(
             // sign-in page in its place) counts as no feed: a full release installs on its other checks, on purpose.
             return unreached("the release feed couldn't be reached (${UserMessage.of(e)})")
         }
-        val sumsAsset = release.assets.firstOrNull { it.name == SUMS }
-        val sigAsset = release.assets.firstOrNull { it.name == SIG }
-        if (sumsAsset == null || sigAsset == null) {
+        val need = ListRule.need(plan.lenient, staged.tag, release)
+        if (need != ListRule.Need.LIST) {
             if (dev) {
                 // Hand-picked or not: a development build never installs without its list.
                 log("reinstall ${app.id}: $tag publishes no signed checksum list; a development build isn't installed without one, so it's kept")
@@ -152,7 +186,7 @@ class KeptRecheck(
                         "development build isn't installed without it; it's kept",
                 )
             }
-            if (ListRule.mayGoWithoutList(plan.lenient, staged.tag)) {
+            if (need == ListRule.Need.WITHOUT_LIST) {
                 // A hand-picked version that predates the list: its certificate and package were its checks the first
                 // time too.
                 log("reinstall ${app.id}: $tag predates the signed checksum list; checked against its record, the suite certificate and the package")
@@ -160,6 +194,8 @@ class KeptRecheck(
             }
             return unread("the release doesn't publish a signed list now")
         }
+        val sumsAsset = release.assets.first { it.name == SUMS }
+        val sigAsset = release.assets.first { it.name == SIG }
         val (sums, sig) = try {
             feed.fetch(sumsAsset, DownloadLimits.SUMS_MAX) to feed.fetch(sigAsset, DownloadLimits.SIGNATURE_MAX)
         } catch (e: DownloadCancelledException) {
@@ -209,19 +245,38 @@ class KeptRecheck(
         }
     }
 
+    /** Why a kept build's recheck has no release feed, and what helps: never another network, which wouldn't. */
+    class NoFeed(val why: String, val then: String) {
+        companion object {
+            /** For the launcher's [route] when its client is null: no download server, or a token that couldn't be read. */
+            fun of(route: DownloadAccess.Route): NoFeed = when (route) {
+                DownloadAccess.Route.Token -> NoFeed(
+                    "there's no release feed (the saved GitHub token couldn't be read)",
+                    "enter the token again in About, under Download access, then try again",
+                )
+                else -> NoFeed(
+                    "there's no release feed (no download server is set)",
+                    "enter a GitHub token in About, under Download access, then try again",
+                )
+            }
+        }
+    }
+
     companion object {
-        const val SUMS = "SHA256SUMS"
-        const val SIG = "SHA256SUMS.minisig"
+        const val SUMS = ListRule.SUMS
+        const val SIG = ListRule.SIG
 
         /**
-         * The second look the launcher gives [app]'s kept build: [client]'s feed (null: there is none), with the
-         * advice for a development build that isn't listed taken from whether [client] sends a passphrase or token.
+         * The second look the launcher gives [app]'s kept build: [client]'s feed (null: there is none, and [route]
+         * says why), with the advice for a development build that isn't listed taken from whether [client] sends a
+         * passphrase or token.
          */
         fun forLauncher(
             app: CatalogApp,
             client: GitHubClient?,
             downloads: File,
             offline: (StagedBuild) -> Unit,
+            route: DownloadAccess.Route = DownloadAccess.Route.None,
             publicKey: String = Minisign.SUITE_PUBLIC_KEY,
             log: (String) -> Unit = {},
         ) = KeptRecheck(
@@ -229,6 +284,7 @@ class KeptRecheck(
             offline = offline,
             feed = client?.let { ClientFeed(it, app, downloads) },
             listsDevBuilds = { client?.sendsCredential == true },
+            noFeed = NoFeed.of(route),
             publicKey = publicKey,
             log = log,
         )

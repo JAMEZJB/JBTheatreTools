@@ -2064,38 +2064,34 @@ final class AppState: ObservableObject {
             let slotKey = app.installKey(variantId: variantId)
             let fromVersion = InstallManager.shared.installedVersion(slotKey)   // for the history line
             // The app is open: ASK (sheet) instead of failing with a log-only "Quit X first". Quit → wait for it
-            // to exit, then install; Not Now → skip quietly (the row keeps its Update button).
-            // Show lock switched on while this downloaded or verified: install nothing, and never raise the
-            // "quit it?" prompt below (it brings the launcher to the front, over the show).
-            if showLock {
+            // to exit, then install; Not Now → skip quietly (the row keeps its Update button). Show lock, or
+            // claude.json damaged (read afresh each time), before the prompt is raised (it brings the launcher to the
+            // front, over the show), once it is answered and before anything is quit, and right before the install:
+            // install nothing, quit nothing (`InstallSteps`).
+            let running = InstallManager.shared.runningInstance(slotKey)
+            let name = app.name + app.variantSuffix(variantId)
+            let what = "install \(app.id) \(rel.tagName)"
+            switch await InstallSteps.afterVerify(blocked: { blockedByLock(what) }, appOpen: running != nil,
+                                                  unattended: d.unattended,
+                                                  ask: { await Self.askToQuit(name) },
+                                                  quit: { await Self.quitAndWait(running) }) {
+            case .install: break
+            case .blocked:
                 Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
-                AppLog.shared.log("install \(app.id) \(rel.tagName): not installed — show lock is on")
+                AppLog.shared.log("\(what): not installed")
                 return
-            }
-            if d.unattended, InstallManager.shared.runningInstance(slotKey) != nil {
+            case .leftForLater:
                 // An automatic update never interrupts an open app: leave it for the next check.
                 Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
-                AppLog.shared.log("install \(app.id) \(rel.tagName): left for later — it's open (automatic update)")
+                AppLog.shared.log("\(what): left for later — it's open (automatic update)")
                 return
-            }
-            if let running = InstallManager.shared.runningInstance(slotKey) {
-                let name = app.name + app.variantSuffix(variantId)
-                switch await Self.askToQuit(name, running, stillWanted: { [weak self] in self?.showLock == false }) {
-                case .quit: break
-                case .declined:
-                    Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
-                    AppLog.shared.log("install \(app.id) \(rel.tagName): postponed — \(name) is open")
-                    return
-                case .stillRunning:
-                    Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
-                    throw InstallError.appRunning(name)
-                }
-            }
-            // Show lock switched on while the "quit it first?" prompt was up: install nothing.
-            if showLock {
+            case .postponed:
                 Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
-                AppLog.shared.log("install \(app.id) \(rel.tagName): not installed — show lock is on")
+                AppLog.shared.log("\(what): postponed — \(name) is open")
                 return
+            case .stillRunning:
+                Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
+                throw InstallError.appRunning(name)
             }
             // The last moment Cancel counts: from here the install runs to its end (it commits as one step, or not at all).
             if check.isCancelled { throw CancellationError() }
@@ -2270,13 +2266,9 @@ final class AppState: ObservableObject {
         bumpRows()   // header counts (Download All) re-derive
     }
 
-    enum QuitAnswer { case quit, declined, stillRunning }
-
-    /// "Repo Radar is open — quit it and update?" as a sheet on the launcher window. On Quit, asks the app
-    /// to quit normally (it may show its own save prompt) and waits up to 15 s for it to exit.
-    /// `stillWanted` is asked again after the answer: if show lock came on while the prompt was up, nothing is quit.
-    static func askToQuit(_ name: String, _ running: NSRunningApplication,
-                          stillWanted: @MainActor () -> Bool) async -> QuitAnswer {
+    /// "Repo Radar is open — quit it and update?" as a sheet on the launcher window. True = Quit and Update. Nothing is
+    /// quit here: `InstallSteps` reads the lock again first, then `quitAndWait`.
+    static func askToQuit(_ name: String) async -> Bool {
         let alert = NSAlert()
         alert.messageText = "\(name) is open"
         alert.informativeText = "Quit \(name) to install the update? If it has unsaved work it will ask you first."
@@ -2291,12 +2283,18 @@ final class AppState: ObservableObject {
         } else {
             answer = alert.runModal()
         }
-        guard answer == .alertFirstButtonReturn, stillWanted() else { return .declined }
+        return answer == .alertFirstButtonReturn
+    }
+
+    /// Asks the app to quit normally (it may show its own save prompt) and waits up to 15 s for it to exit. True when it
+    /// has (or wasn't running).
+    static func quitAndWait(_ running: NSRunningApplication?) async -> Bool {
+        guard let running else { return true }
         running.terminate()
         for _ in 0..<75 where !running.isTerminated {
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
-        return running.isTerminated ? .quit : .stillRunning
+        return running.isTerminated
     }
 
     func uninstall(_ id: String) {
@@ -2429,23 +2427,36 @@ final class AppState: ObservableObject {
     /// From the UI (⌘L, the banner, the More menu, Settings): turning the lock ON is one step; turning it OFF asks,
     /// so a stray keystroke or click mid-show can't re-enable installs and automatic updates.
     func requestShowLock(_ on: Bool) {
+        if on { offQuestion.lockOnAsked() }
         // Asked for again while the apps haven't got it yet: one more try at writing it for them.
         if on, showLock, sharedLock.pending == true { retrySharedShowLock(); return }
         guard on != showLock else { return }
         if on { setShowLock(true); return }
-        let alert = NSAlert()
-        alert.messageText = "Turn Off Show Lock?"
-        alert.informativeText = "Installs, updates and uninstalls can run again, including automatic updates if they're switched on."
-        // Keep On is the default (Return): turning the lock off mid-show takes a deliberate click.
-        alert.addButton(withTitle: "Keep On")
-        let off = alert.addButton(withTitle: "Turn Off")
-        off.keyEquivalent = ""
-        alert.buttons[0].keyEquivalent = "\r"
-        if alert.runModal() == .alertSecondButtonReturn { setShowLock(false) }
-        else { objectWillChange.send() }   // a Settings checkbox switched off by the click shows "on" again
+        // The lock as it is once the question is answered: a lock-on asked for while it was open (the web trigger,
+        // Stagehand) stands (`ShowLockOffQuestion`).
+        let off = offQuestion.ask(locked: { showLock }, confirm: {
+            let alert = NSAlert()
+            alert.messageText = "Turn Off Show Lock?"
+            alert.informativeText = "Installs, updates and uninstalls can run again, including automatic updates if they're switched on."
+            // Keep On is the default (Return): turning the lock off mid-show takes a deliberate click.
+            alert.addButton(withTitle: "Keep On")
+            let turnOff = alert.addButton(withTitle: "Turn Off")
+            turnOff.keyEquivalent = ""
+            alert.buttons[0].keyEquivalent = "\r"
+            return alert.runModal() == .alertSecondButtonReturn
+        })
+        if off { setShowLock(false) }
+        else {
+            if showLock { AppLog.shared.log("show lock: kept on (not turned off, or turned on again while the question was open)") }
+            objectWillChange.send()   // a Settings checkbox switched off by the click shows "on" again
+        }
     }
 
+    /// Every lock-on request, counted for "Turn Off Show Lock?" (`requestShowLock`).
+    private let offQuestion = ShowLockOffQuestion()
+
     func setShowLock(_ on: Bool, fromClaudeFile: Bool = false, by: String? = nil) {
+        if on { offQuestion.lockOnAsked() }
         guard showLock != on else { return }
         showLock = on
         syncChrome()
@@ -2566,34 +2577,31 @@ final class AppState: ObservableObject {
 
     /// The banner's "Replace damaged file": claude.json can't be read, so no show lock write can land and every app takes
     /// it as locked. After the person confirms, the damaged file is kept beside it (claude.json.damaged-<UTC time>) and a
-    /// fresh one is written with Claude off, the launcher's show lock and no app entries (docs/settings-file-lock.md).
+    /// fresh one is written with Claude off, show lock on for apps (as the damaged file was taken) and no app entries
+    /// (docs/settings-file-lock.md); the launcher takes the lock on too, to be turned off here when the person is ready.
     func replaceDamagedClaudeFile() {
         refreshLockedApps()   // the file as it is now: it may have been replaced or mended elsewhere
         guard claudeFileDamaged else { return }
         let alert = NSAlert()
         alert.messageText = "Replace Claude's Damaged Settings File?"
-        // Nothing here names the launcher's lock: a web trigger press can change it while this is open. It is read after.
-        alert.informativeText = "Claude's settings file can't be read, so show lock can't be shared with apps. A new file "
-            + "will have the launcher's show lock and Claude switched off. Every app's own show lock is turned off and "
-            + "its Claude permissions go back to their defaults. A copy of the damaged file is kept beside it."
+        alert.informativeText = ClaudeSettingsFile.replaceQuestion
         // Cancel is the default (Return): replacing the file takes a deliberate click.
         alert.addButton(withTitle: "Cancel")
         let replace = alert.addButton(withTitle: "Replace")
         replace.keyEquivalent = ""
         alert.buttons[0].keyEquivalent = "\r"
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        let on = showLock
-        sharedLock.replaceDamaged(on) { [weak self] result in
+        sharedLock.replaceDamaged { [weak self] result in
             guard let self else { return }
             switch result {
             case .replaced(let kept):
-                AppLog.shared.log("show lock: damaged claude.json replaced (kept as \(kept)); show lock \(on ? "on" : "off") for the apps")
+                AppLog.shared.log("show lock: damaged claude.json replaced (kept as \(kept)); show lock on for the apps")
+                // The fresh file says on: the launcher's own lock follows, so it is turned off here, with the usual question.
+                if !self.showLock { self.setShowLock(true, fromClaudeFile: true, by: "Replace Damaged File") }
                 self.syncShowLockWarning()
                 let done = NSAlert()
                 done.messageText = "Settings File Replaced"
-                done.informativeText = "Show lock is \(on ? "on" : "off") for apps again. Every app's own show lock is off "
-                    + "and its Claude permissions are back to their defaults, and Claude is switched off until you turn it "
-                    + "on in Stagehand. A copy of the damaged file is kept beside it as \(kept)."
+                done.informativeText = ClaudeSettingsFile.replacedMessage(keptAs: kept)
                 done.runModal()
             case .notDamaged:
                 AppLog.shared.log("show lock: claude.json can be read again, so show lock is written as usual")
@@ -3331,6 +3339,14 @@ final class AppState: ObservableObject {
             fallBackToDownloads(SelfUpdate.Failure.translocated.localizedDescription)
             return
         }
+        // Read again after the download, right before the swap: show lock turned on, or claude.json damaged, while it
+        // downloaded swaps nothing.
+        if let reason = installLockReason() {
+            SelfUpdate.discard(staged)
+            launcherDownloadMessage = InstallLock.message(reason, showLock: "Show lock is on — turn it off to update JB Theatre Tools.")
+            AppLog.shared.log("self-update: \(staged.tag) downloaded but not installed — \(launcherDownloadMessage ?? "")")
+            return
+        }
         launcherDownloadMessage = "Installing…"
         let old: URL
         do {
@@ -3594,6 +3610,7 @@ extension AppState {
             turnShowLockOn: { source in
                 let downloads = self.downloadTasks.count
                 if self.showLock {
+                    self.offQuestion.lockOnAsked()   // stands against a "Turn Off Show Lock?" that is open now
                     // Only the launcher has it (claude.json couldn't be written): one quick try for the apps, answered
                     // at once (this runs on the main actor); the banner's Retry keeps trying longer.
                     let waiting = self.sharedLock.pending

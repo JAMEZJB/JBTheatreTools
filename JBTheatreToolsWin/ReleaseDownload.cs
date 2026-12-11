@@ -206,9 +206,10 @@ public static class ReleaseDownload
     /// <c>.previous</c> when one that blocks holds an earlier copy (the refusal then says what to do with it).</summary>
     public sealed record KeptStage(string Stage, string Why, bool Blocks, string? Previous = null);
 
-    /// <summary>What to do with an earlier copy left in a staging folder's <c>.previous</c>.</summary>
+    /// <summary>What to do with an earlier copy left in a staging folder's <c>.previous</c>. The next run tidies up: it
+    /// puts the earlier copy back (and takes one already put back by hand for what it is, see <see cref="Tidy"/>).</summary>
     private static string KeptAdvice(string previous, string stage) =>
-        $"The earlier copy of the files is in {previous}: move them back by hand, or delete {stage} to discard them.";
+        $"The earlier copy of the files is in {previous}. Run the download again (it tidies up), or delete {stage} to discard the earlier copy.";
 
     /// <summary><paramref name="stage"/>'s <c>.previous</c> when it holds anything, otherwise null.</summary>
     private static string? PreviousWithFiles(string stage)
@@ -236,21 +237,27 @@ public static class ReleaseDownload
     /// since or can't be removed (each of those blocks a new run: its journal could later undo that run); and one whose
     /// earlier files can't all go back because a file of the same name is in the folder now (they stay in its
     /// <c>.previous</c>, where an error may have pointed the person, and are tried again next time: reported, not
-    /// blocking). Best effort: never throws.</para></summary>
+    /// blocking). Best effort: never throws.</para>
+    /// <para>A file under a placed name that is byte for byte the earlier copy (someone put it back by hand) is neither a
+    /// new file nor a changed one: it stays where it is, and its copy in <c>.previous</c> goes. An earlier copy goes back
+    /// whole or not at all. Several staging folders are tidied newest first (by when each was made, then by name), so
+    /// each run is undone over the folder as that run left it, whatever order the folder lists them in; once one has to
+    /// stay, the older ones stay as they are too, rather than put their files back beside its.</para></summary>
     public static TidyReport Tidy(string folder)
     {
         var report = new TidyReport(new(), new());
-        string[] stages;
-        try { stages = Directory.GetDirectories(folder, StagePrefix + "*"); }
+        string[] found;
+        try { found = Directory.GetDirectories(folder, StagePrefix + "*"); }
         catch (Exception ex)
         {
             if (Directory.Exists(folder)) report.Kept.Add(new(folder, $"couldn't look for one ({ex.Message})", Blocks: true));
             return report;
         }
+        var stages = found.Where(IsStage).Select(s => (Path: s, Made: MadeUtc(s)))
+                          .OrderByDescending(s => s.Made).ThenBy(s => s.Path, StringComparer.Ordinal).Select(s => s.Path).ToList();
+        string? waitingFor = null;   // a newer staging folder that had to stay
         foreach (var stage in stages)
         {
-            var id = System.IO.Path.GetFileName(stage)[StagePrefix.Length..];
-            if (id.Length != 32 || !id.All(Uri.IsHexDigit)) continue;   // not one of ours
             var journal = System.IO.Path.Combine(stage, PlacingName);
             try
             {
@@ -262,11 +269,21 @@ public static class ReleaseDownload
                     if (File.Exists(journal)) report.Kept.Add(new(stage, $"{stage} is still in use by another download", Blocks: true));
                     continue;
                 }
+                if (waitingFor != null)
+                {
+                    // Its earlier copy goes back only over the folder as it was before the newer run: not yet.
+                    bool blocks = File.Exists(journal);
+                    var why = $"{stage} was left as it is until the newer interrupted download in {waitingFor} has been tidied up";
+                    Log.Write($"download: left {stage}: {why}");
+                    report.Kept.Add(new(stage, why, blocks, blocks ? PreviousWithFiles(stage) : null));
+                    continue;
+                }
                 var kept = RestoreEarlierCopy(folder, stage);
                 if (kept != null)
                 {
                     Log.Write($"download: left {stage}: {kept.Why}");
                     report.Kept.Add(kept.Blocks ? kept with { Previous = PreviousWithFiles(stage) } : kept);
+                    waitingFor = stage;
                     continue;
                 }
                 hold.Dispose();
@@ -279,9 +296,24 @@ public static class ReleaseDownload
                 Log.Write($"download: couldn't tidy up {System.IO.Path.GetFileName(stage)} after an earlier run: {ex.Message}");
                 bool blocks = File.Exists(journal);
                 report.Kept.Add(new(stage, $"{stage} couldn't be tidied up ({ex.Message})", blocks, blocks ? PreviousWithFiles(stage) : null));
+                waitingFor = stage;
             }
         }
         return report;
+    }
+
+    /// <summary>A staging folder of ours: the prefix and exactly 32 hex digits.</summary>
+    private static bool IsStage(string path)
+    {
+        var id = System.IO.Path.GetFileName(path)[StagePrefix.Length..];
+        return id.Length == 32 && id.All(Uri.IsHexDigit);
+    }
+
+    /// <summary>When <paramref name="stage"/> was made (the oldest possible time when that can't be read).</summary>
+    private static DateTime MadeUtc(string stage)
+    {
+        try { return Directory.GetCreationTimeUtc(stage); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return DateTime.MinValue; }
     }
 
     /// <summary>Takes a leftover staging folder for clean-up: its <see cref="InUseName"/>, locked here (it could be, so
@@ -352,16 +384,67 @@ public static class ReleaseDownload
 
     /// <summary>Writes <paramref name="stage"/>'s journal for <paramref name="names"/> (see <see cref="PlacingName"/>):
     /// in full to a temporary file, flushed to disk, then renamed into place.</summary>
-    private static void WriteJournal(string stage, string[] names)
+    private static void WriteJournal(string stage, string[] names) =>
+        WriteWhole(System.IO.Path.Combine(stage, PlacingName),
+                   string.Concat(names.Select(n => $"{InstallManager.Sha256Hex(System.IO.Path.Combine(stage, n))}  {n}\n")));
+
+    /// <summary>Writes <paramref name="text"/> to <paramref name="path"/> in full to a temporary file, flushed to disk,
+    /// then renamed into place, so it is never seen half written.</summary>
+    private static void WriteWhole(string path, string text)
     {
-        var text = string.Concat(names.Select(n => $"{InstallManager.Sha256Hex(System.IO.Path.Combine(stage, n))}  {n}\n"));
-        var tmp = System.IO.Path.Combine(stage, PlacingName + ".tmp");
+        var tmp = path + ".tmp";
         using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
         {
             fs.Write(new UTF8Encoding(false).GetBytes(text));
             fs.Flush(flushToDisk: true);
         }
-        File.Move(tmp, System.IO.Path.Combine(stage, PlacingName));
+        File.Move(tmp, path);
+    }
+
+    /// <summary>Written into the staging folder (before the journal) by a run that is about to set an earlier copy aside:
+    /// one line for each file of it, its SHA-256 and its name, as the journal's lines are. It is how a later pass knows
+    /// an earlier file that was put back by hand (moved out of <c>.previous</c>, so its copy there is gone) for what it
+    /// is. Read leniently: anything else in it counts as nothing recorded.</summary>
+    private const string EarlierName = ".earlier";
+
+    /// <summary>Records the files under <paramref name="names"/> in <paramref name="folder"/> now (see
+    /// <see cref="EarlierName"/>); nothing when there are none.</summary>
+    private static void WriteEarlier(string folder, string stage, string[] names)
+    {
+        var there = names.Where(n => File.Exists(System.IO.Path.Combine(folder, n))).ToList();
+        if (there.Count == 0) return;
+        WriteWhole(System.IO.Path.Combine(stage, EarlierName),
+                   string.Concat(there.Select(n => $"{InstallManager.Sha256Hex(System.IO.Path.Combine(folder, n))}  {n}\n")));
+    }
+
+    /// <summary>What <see cref="WriteEarlier"/> recorded, by name; empty when there is no record or it isn't one.</summary>
+    private static Dictionary<string, string> ReadEarlier(string stage)
+    {
+        var none = new Dictionary<string, string>(StringComparer.Ordinal);
+        try
+        {
+            var path = System.IO.Path.Combine(stage, EarlierName);
+            if (!File.Exists(path) || new FileInfo(path).Length > 4096) return none;
+            var text = new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(File.ReadAllBytes(path));
+            if (!text.EndsWith('\n')) return none;
+            var found = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var line in text[..^1].Split('\n'))
+            {
+                var m = JournalLine.Match(line);
+                if (!m.Success || !found.TryAdd(m.Groups[2].Value, m.Groups[1].Value)) return none;
+            }
+            return found;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DecoderFallbackException) { return none; }
+    }
+
+    /// <summary>A file with SHA-256 <paramref name="sha"/> under <paramref name="name"/> is the earlier copy the run set
+    /// aside: what <c>.previous</c> still holds under that name, or what the run recorded before it set it aside.</summary>
+    private static bool IsEarlierCopy(string previous, Dictionary<string, string> recorded, string name, string sha)
+    {
+        if (recorded.TryGetValue(name, out var was) && was == sha) return true;
+        var kept = System.IO.Path.Combine(previous, name);
+        return File.Exists(kept) && InstallManager.Sha256Hex(kept) == sha;
     }
 
     /// <summary>Puts a leftover's earlier copy back. Null = done (the staging folder can go); otherwise why it must stay.</summary>
@@ -370,6 +453,7 @@ public static class ReleaseDownload
         // No journal: killed before placing began (the folder was never touched), or after a failed placement was undone
         // (only set-aside files can be left, below).
         var journal = System.IO.Path.Combine(stage, PlacingName);
+        var previous = System.IO.Path.Combine(stage, ".previous");
         if (File.Exists(journal))
         {
             var incoming = ReadJournal(journal);
@@ -378,41 +462,66 @@ public static class ReleaseDownload
             // A new file no longer in the staging folder was moved into place (they are only ever moved out to be placed).
             var placed = incoming.Where(e => !File.Exists(System.IO.Path.Combine(stage, e.Name))).ToList();
             if (placed.Count == incoming.Count) return null;   // every new file was placed: the new copy stands
-            // Removed only when each is still exactly the file it placed: one changed since is someone else's now.
-            var changed = placed.Where(e =>
+            // Under each placed name now: the new file it placed (removed below), nothing, the earlier copy put back by
+            // hand (it stays: it is what goes back anyway), or anything else, which is someone else's now (blocks).
+            var recorded = ReadEarlier(stage);
+            var placedThere = new List<(string Sha256, string Name)>();
+            var changed = new List<string>();
+            foreach (var e in placed)
             {
                 var at = System.IO.Path.Combine(folder, e.Name);
-                if (Directory.Exists(at)) return true;
-                return File.Exists(at) && InstallManager.Sha256Hex(at) != e.Sha256;
-            }).Select(e => e.Name).ToList();
+                if (Directory.Exists(at)) { changed.Add(e.Name); continue; }
+                if (!File.Exists(at)) continue;
+                var sha = InstallManager.Sha256Hex(at);
+                if (sha == e.Sha256) placedThere.Add(e);
+                else if (!IsEarlierCopy(previous, recorded, e.Name, sha)) changed.Add(e.Name);
+            }
             if (changed.Count > 0)
                 return new(stage, $"{string.Join(", ", changed)} in {folder} {(changed.Count == 1 ? "isn't" : "aren't")} what it placed any more, so {stage} was left as it is", Blocks: true);
             // Files are removed only for a journal whose first name is the asset of the release it was placing: the
             // SHA256SUMS it names (still in the staging folder, or placed and unchanged) lists that name with that SHA-256.
             // (When none of them is there, nothing is removed and there is nothing to check.)
-            if (placed.Any(e => File.Exists(System.IO.Path.Combine(folder, e.Name))) && !ListedInItsSums(folder, stage, incoming))
+            if (placedThere.Count > 0 && !ListedInItsSums(folder, stage, incoming))
                 return new(stage, $"its record of what it was placing ({journal}) names {incoming[0].Name}, which the SHA256SUMS it was placing doesn't list with that SHA-256, so {stage} was left as it is", Blocks: true);
-            foreach (var e in placed) InstallManager.TryDelete(System.IO.Path.Combine(folder, e.Name));
-            var stuck = placed.Where(e => File.Exists(System.IO.Path.Combine(folder, e.Name))).Select(e => e.Name).ToList();
+            foreach (var e in placedThere) InstallManager.TryDelete(System.IO.Path.Combine(folder, e.Name));
+            var stuck = placedThere.Where(e => File.Exists(System.IO.Path.Combine(folder, e.Name))).Select(e => e.Name).ToList();
             if (stuck.Count > 0)   // tried again next time
                 return new(stage, $"the new {string.Join(", ", stuck)} it placed in {folder} couldn't be removed, so {stage} was left as it is", Blocks: true);
             // Nothing new is placed any more. Without the journal a later pass can't take an earlier file that went back
             // (under the same name) for a new one.
             File.Delete(journal);
         }
-        var previous = System.IO.Path.Combine(stage, ".previous");
         if (!Directory.Exists(previous)) return null;
+        // The earlier copy goes back whole or not at all, so the folder never holds some of its files beside another
+        // release's. One already back (byte for byte, put back by hand) only loses its copy here.
+        var names = Directory.GetFiles(previous).Select(System.IO.Path.GetFileName).OfType<string>().Order(StringComparer.Ordinal).ToList();
         var taken = new List<string>();
-        foreach (var name in Directory.GetFiles(previous).Select(System.IO.Path.GetFileName).OfType<string>())
+        foreach (var name in names)
         {
             var at = System.IO.Path.Combine(folder, name);
-            if (File.Exists(at) || Directory.Exists(at)) { taken.Add(name); continue; }   // never deleted: kept for next time
-            File.Move(System.IO.Path.Combine(previous, name), at);
+            var kept = System.IO.Path.Combine(previous, name);
+            if (Directory.Exists(at)) taken.Add(name);
+            else if (File.Exists(at))
+            {
+                if (InstallManager.Sha256Hex(at) == InstallManager.Sha256Hex(kept)) File.Delete(kept);   // already back
+                else taken.Add(name);   // never deleted: kept for next time
+            }
         }
-        if (taken.Count == 0) return null;
-        return new(stage, $"an earlier interrupted download's {string.Join(", ", taken)} {(taken.Count == 1 ? "is" : "are")} still in {previous}, " +
-                          $"because a file of the same name is in {folder} now. Move {(taken.Count == 1 ? "it" : "them")} back by hand if you need {(taken.Count == 1 ? "it" : "them")}.",
-                   Blocks: false);
+        if (taken.Count > 0)
+        {
+            var left = names.Where(n => File.Exists(System.IO.Path.Combine(previous, n))).ToList();
+            bool one = left.Count == 1;
+            return new(stage, $"an earlier interrupted download's {string.Join(", ", left)} {(one ? "is" : "are")} still in {previous}, " +
+                              $"because a different file named {string.Join(", ", taken)} is in {folder} now (an earlier copy goes back whole or not at all). " +
+                              $"Move {(one ? "it" : "them")} back by hand if you need {(one ? "it" : "them")}.",
+                       Blocks: false);
+        }
+        foreach (var name in names)
+        {
+            var kept = System.IO.Path.Combine(previous, name);
+            if (File.Exists(kept)) File.Move(kept, System.IO.Path.Combine(folder, name));
+        }
+        return null;
     }
 
     /// <summary>Moves the verified files from <paramref name="stage"/> into <paramref name="folder"/> under their own names
@@ -427,6 +536,7 @@ public static class ReleaseDownload
         var previous = System.IO.Path.Combine(stage, ".previous");
         Directory.CreateDirectory(previous);
         var journal = System.IO.Path.Combine(stage, PlacingName);
+        WriteEarlier(folder, stage, names);   // what is set aside, so a later pass knows it when it is put back by hand
         WriteJournal(stage, names);   // what a run killed from here on was placing (see Tidy)
         var setAside = new List<string>();
         var placed = new List<string>();
@@ -451,8 +561,9 @@ public static class ReleaseDownload
             foreach (var p in placed) delete(p);
             var left = placed.Where(p => File.Exists(p) || Directory.Exists(p)).Select(System.IO.Path.GetFileName).ToList();
             // The journal goes only once nothing new is placed any more. Until then it is what lets the next run take back
-            // exactly these files, so nothing set aside goes back now either: under the same name, beside the journal, an
-            // earlier file would read as a changed new one and block every later run.
+            // exactly these files, so nothing set aside goes back now either: a new file still holds one of the names, and
+            // an earlier copy goes back whole or not at all. The next run puts it back (and takes one put back by hand for
+            // the earlier copy it is: see Tidy).
             if (left.Count == 0) delete(journal);
             if (left.Count > 0 || File.Exists(journal))
             {

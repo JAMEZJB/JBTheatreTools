@@ -20,25 +20,111 @@ public static class ClaudeSettingsFile
     public const int ReplaceTries = 10;
     public static readonly TimeSpan ReplaceEvery = TimeSpan.FromMilliseconds(50);
 
-    public enum State { Missing, Unreadable, Document }
+    /// <summary><c>Busy</c>: it couldn't be read for a while (another program had it open without sharing, an antivirus
+    /// scan): not damaged, but nobody can tell what it says, so show lock counts as on (fail closed) and nothing is
+    /// written or replaced.</summary>
+    public enum State { Missing, Unreadable, Document, Busy }
 
-    /// <summary>claude.json as it is on disk. <c>Unreadable</c> (it exists but can't be read, isn't a JSON object or
-    /// isn't schema 1) is never replaced by a writer; <c>Why</c> says why, for the log.</summary>
-    public static (State State, JsonObject? Document, string Why) Load(string? path = null)
+    /// <summary>The deepest nesting of objects and arrays any reader takes, the top-level object counting as 1
+    /// (docs/settings-file-lock.md, "Reading claude.json").</summary>
+    public const int MaxDepth = 64;
+
+    /// <summary>A read refused for a moment (a sharing violation, an antivirus scan) is tried this many times,
+    /// <see cref="BusyEvery"/> apart (at most 0.2 s), before claude.json is reported as <see cref="State.Busy"/>.</summary>
+    public const int BusyTries = 5;
+    public static readonly TimeSpan BusyEvery = TimeSpan.FromMilliseconds(50);
+
+    private static readonly JsonDocumentOptions ReadOptions = new() { MaxDepth = MaxDepth, AllowDuplicateProperties = false };
+
+    /// <summary>claude.json as it is on disk, read by every reader's rules (docs/settings-file-lock.md, "Reading
+    /// claude.json"). <c>Unreadable</c> (it exists but can't be read, isn't plain UTF-8, isn't a JSON object, breaks a
+    /// rule or isn't schema 1; a link to nothing counts too) is never replaced by a writer; <c>Busy</c> (see
+    /// <see cref="State"/>) neither; <c>Why</c> says why, for the log. Never throws. <paramref name="read"/> and
+    /// <paramref name="clock"/> are tests' stand-ins (the read, the wait between busy tries).</summary>
+    public static (State State, JsonObject? Document, string Why) Load(string? path = null, Func<string, byte[]>? read = null,
+                                                                       SettingsFileLock.IClock? clock = null)
     {
         var p = path ?? DefaultPath;
-        byte[] data;
-        try { data = File.ReadAllBytes(p); }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return (State.Missing, null, ""); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
-        { return (State.Unreadable, null, ex.Message); }
-        if (PlainUtf8(data, out var why) is not { } text) return (State.Unreadable, null, why);
-        JsonObject? d;
-        try { d = JsonNode.Parse(text) as JsonObject; }
-        catch (JsonException) { d = null; }
-        if (d == null) return (State.Unreadable, null, "it isn't a JSON object");
-        if (!IsSchemaOne(d["schema"])) return (State.Unreadable, null, "its schema isn't 1");
-        return (State.Document, d, "");
+        read ??= File.ReadAllBytes;
+        try
+        {
+            byte[] data;
+            for (int attempt = 1; ; attempt++)
+            {
+                try { data = read(p); break; }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    return IsLink(p) ? (State.Unreadable, null, "it is a link to something that isn't there") : (State.Missing, null, "");
+                }
+                catch (Exception ex) when (IsBusy(ex) && !Directory.Exists(p))
+                {
+                    if (attempt >= BusyTries) return (State.Busy, null, ex.Message);
+                    (clock ?? SettingsFileLock.RealClock.Instance).Sleep(BusyEvery);
+                }
+            }
+            if (PlainUtf8(data, out var why) is not { } text) return (State.Unreadable, null, why);
+            if (JsonNode.Parse(text, null, ReadOptions) is not JsonObject d) return (State.Unreadable, null, "it isn't a JSON object");
+            if (StrictProblem(d) is { } broken) return (State.Unreadable, null, broken);
+            if (!IsSchemaOne(d["schema"])) return (State.Unreadable, null, "its schema isn't 1");
+            if (d.TryGetPropertyValue("apps", out var apps))
+            {
+                if (apps is not JsonObject entries) return (State.Unreadable, null, "its apps isn't a JSON object");
+                foreach (var (id, entry) in entries)
+                    if (entry is not JsonObject) return (State.Unreadable, null, $"its entry for {id} under apps isn't a JSON object");
+            }
+            return (State.Document, d, "");
+        }
+        catch (Exception ex) { return (State.Unreadable, null, ex.Message); }
+    }
+
+    /// <summary>A read refused for a moment: a sharing or lock violation (ERROR_SHARING_VIOLATION 32,
+    /// ERROR_LOCK_VIOLATION 33), or on Windows access refused (an antivirus scan holds it).</summary>
+    private static bool IsBusy(Exception ex) =>
+        ex is IOException io && (io.HResult & 0xFFFF) is 32 or 33
+        || ex is UnauthorizedAccessException && OperatingSystem.IsWindows();
+
+    /// <summary>A symbolic link (or, on Windows, a junction) is at the path, whether or not it leads anywhere.</summary>
+    private static bool IsLink(string p)
+    {
+        try { return new FileInfo(p).LinkTarget != null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return false; }
+    }
+
+    /// <summary>The rules JsonNode doesn't keep by itself, or null: no name twice in one object compared as Unicode
+    /// text (normal form C, so é and e + ◌́ are one name; exact repeats are refused by the parser), no <c>\u</c> escape
+    /// that is half of a surrogate pair, and no number too large for a 64-bit float. (Nesting deeper than
+    /// <see cref="MaxDepth"/> is refused by the parser.) Throws on some of them, which the caller counts as damaged.</summary>
+    private static string? StrictProblem(JsonNode root)
+    {
+        var stack = new Stack<JsonNode?>();
+        stack.Push(root);
+        while (stack.Count > 0)
+        {
+            switch (stack.Pop())
+            {
+                case JsonObject o:
+                    var names = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var (name, v) in o)
+                    {
+                        if (!names.Add(name.Normalize(NormalizationForm.FormC))) return "a name appears twice in one object";
+                        stack.Push(v);
+                    }
+                    break;
+                case JsonArray a:
+                    foreach (var v in a) stack.Push(v);
+                    break;
+                case JsonValue v when v.TryGetValue<JsonElement>(out var e):
+                    if (e.ValueKind == JsonValueKind.String)
+                    {
+                        try { _ = e.GetString(); }
+                        catch (InvalidOperationException) { return "it has half of a surrogate pair in a \\u escape"; }
+                    }
+                    else if (e.ValueKind == JsonValueKind.Number && !(e.TryGetDouble(out var x) && double.IsFinite(x)))
+                        return "it has a number too large to read";
+                    break;
+            }
+        }
+        return null;
     }
 
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
@@ -77,7 +163,8 @@ public static class ClaudeSettingsFile
     }
 
     /// <summary>claude.json exists but can't be read (damaged, not JSON, or not schema 1). Readers take it as show lock
-    /// on (fail closed); no writer replaces it, except <see cref="ReplaceDamaged"/> when a person asks.</summary>
+    /// on (fail closed); no writer replaces it, except <see cref="ReplaceDamaged"/> when a person asks. A file that is
+    /// only <see cref="State.Busy"/> isn't damaged (no Replace is offered for it).</summary>
     public static bool IsDamaged(string? path = null)
     {
         try { return Load(path).State == State.Unreadable; }
@@ -106,15 +193,15 @@ public static class ClaudeSettingsFile
     }
 
     /// <summary>Apps whose own Show lock is on (their in-window switch, Stagehand, or the launcher's app details); null
-    /// when claude.json exists but can't be read: every app then counts as show-locked (fail closed), and a caller says
-    /// so (<see cref="DamagedAppLock"/>). No file: none.</summary>
+    /// when claude.json exists but can't be read, or couldn't be read just now (<see cref="State.Busy"/>): every app then
+    /// counts as show-locked (fail closed), and a caller says so (<see cref="DamagedAppLock"/>). No file: none.</summary>
     public static HashSet<string>? AppShowLocks(string? path = null)
     {
         var set = new HashSet<string>(StringComparer.Ordinal);
         try
         {
             var (state, d, _) = Load(path);
-            if (state == State.Unreadable) return null;
+            if (state is State.Unreadable or State.Busy) return null;
             if (d?["apps"] is JsonObject apps)
                 foreach (var (id, v) in apps) if (v is JsonObject o && ShowLockOn(o)) set.Add(id);
         }
@@ -124,6 +211,14 @@ public static class ClaudeSettingsFile
 
     /// <summary>Why an app counts as show-locked while claude.json is damaged (its row says so).</summary>
     public const string DamagedAppLock = "Claude's settings file is damaged: treated as show lock on";
+    public const string BusyAppLock = "Couldn't read Claude's settings file right now: treated as show lock on";
+
+    /// <summary>True when claude.json is held by another program right now (a sharing violation), not damaged.</summary>
+    public static bool IsBusy(string? path = null)
+    {
+        try { return Load(path).State == State.Busy; }
+        catch (Exception) { return false; }
+    }
 
     /// <summary>Which copy of claude.json is on disk: every writer replaces the file, so any write by anyone changes this.
     /// The file's identity (Windows: volume serial and file index; elsewhere device and inode) tells a new copy from
@@ -194,6 +289,7 @@ public static class ClaudeSettingsFile
         {
             return SettingsFileLock.With(p, () =>
             {
+                RemoveStaleTemporaryFiles(p);
                 if (onlyIfStamp != null && Stamp(p) != onlyIfStamp)
                 {
                     // Written by someone else since: never written over, but a copy that already says it needs nothing.
@@ -201,10 +297,15 @@ public static class ClaudeSettingsFile
                     Log.Write($"claude.json was written by another program since: {what} not written over it");
                     return false;
                 }
-                var (state, old, why) = Load(p);
+                var (state, old, why) = Load(p, clock: clock);
                 if (state == State.Unreadable)
                 {
                     warn($"{p} can't be read ({why}), so it is left as it is: {what} not written");
+                    return false;
+                }
+                if (state == State.Busy)
+                {
+                    warn($"{p} couldn't be read right now ({why}): {what} not written");
                     return false;
                 }
                 var d = old ?? new JsonObject { ["schema"] = 1, ["enabled"] = false, ["showLock"] = false, ["apps"] = new JsonObject() };
@@ -236,6 +337,18 @@ public static class ClaudeSettingsFile
         Failed,
     }
 
+    /// <summary>The question before a damaged file is replaced (both launchers ask it). It names no state that could
+    /// change while it is open: the fresh file always has show lock on.</summary>
+    public const string ReplaceQuestion = "Claude's settings file can't be read, so show lock can't be shared with apps. A new file "
+        + "will have show lock on for apps and Claude switched off. Every app's own show lock is turned off and its Claude "
+        + "permissions go back to their defaults. A copy of the damaged file is kept beside it.";
+
+    /// <summary>What the person is told once a damaged file is replaced (both launchers say it).</summary>
+    public static string ReplacedMessage(string keptAs) =>
+        "Show lock is on for apps, as it was while the file was damaged. Turn it off in the launcher when you're ready. "
+        + "Every app's own show lock is off and its Claude permissions are back to their defaults, and Claude is "
+        + $"switched off until you turn it on in Stagehand. A copy of the damaged file is kept beside it as {keptAs}.";
+
     /// <summary>The name the damaged copy is kept under: claude.json.damaged-&lt;UTC time&gt;, e.g.
     /// claude.json.damaged-20261209T155221Z.</summary>
     public static string DamagedName(string path, DateTime utc) =>
@@ -246,13 +359,16 @@ public static class ClaudeSettingsFile
 
     /// <summary>A person asked to replace a damaged claude.json (docs/settings-file-lock.md, "Replacing a damaged file").
     /// Under claude.json.lock, if the file still can't be read: (1) a fresh schema 1 file is written to a temporary file
-    /// and flushed to disk: Claude off (<c>enabled: false</c>), the suite show lock <paramref name="showLock"/>, no app
-    /// entries (every app's permissions and own show lock back to their defaults); (2) a copy of the damaged file is kept
+    /// and flushed to disk: Claude off (<c>enabled: false</c>), show lock on (<c>showLock: true</c>, what every reader took
+    /// the damaged file to mean, whatever the launcher's own lock is), no app entries (every app's permissions and own
+    /// show lock back to their defaults); (2) a copy of the damaged file is kept
     /// as claude.json.damaged-&lt;UTC time&gt; (-2, -3… when that name is taken; a hard link where the volume has them,
     /// else a copy; never over a file, never deleted); (3) the temporary file replaces claude.json (tried again while a
     /// reader has it open, as any replace is). claude.json is never missing on the way, and if any step fails it is left
-    /// as it was. <paramref name="link"/> and <paramref name="moveIntoPlace"/> are tests' stand-ins. Never throws.</summary>
-    public static (DamagedReplace Result, string? KeptAs) ReplaceDamaged(bool showLock, string? path = null,
+    /// as it was. A link at claude.json (to nothing, or to a file elsewhere) is left as it is: the person removes it; a
+    /// file that couldn't be read just now (<see cref="State.Busy"/>) is left too. <paramref name="link"/> and
+    /// <paramref name="moveIntoPlace"/> are tests' stand-ins. Never throws.</summary>
+    public static (DamagedReplace Result, string? KeptAs) ReplaceDamaged(string? path = null,
         DateTime? nowUtc = null, Action<string>? warn = null, Func<string, string, Link>? link = null,
         Action<string, string>? moveIntoPlace = null)
     {
@@ -265,8 +381,19 @@ public static class ClaudeSettingsFile
         {
             SettingsFileLock.With(p, () =>
             {
+                RemoveStaleTemporaryFiles(p);
                 var (state, _, why) = Load(p);
+                if (state == State.Busy)
+                {
+                    warn($"{p} couldn't be read right now ({why}), so it is left as it is");
+                    return false;
+                }
                 if (state != State.Unreadable) { result = (DamagedReplace.NotDamaged, null); return true; }
+                if (IsLink(p))
+                {
+                    warn($"{p} is a link, so it is left as it is: remove the link (or put back the file it points to) and try again");
+                    return false;
+                }
                 if (Directory.Exists(p))
                 {
                     warn($"{p} is a folder, so no copy of it can be kept: it is left as it is");
@@ -274,7 +401,7 @@ public static class ClaudeSettingsFile
                 }
                 var dir = Path.GetDirectoryName(p)!;
                 // 1. The fresh file, on disk before anything else changes.
-                var fresh = new JsonObject { ["schema"] = 1, ["enabled"] = false, ["showLock"] = showLock, ["apps"] = new JsonObject() };
+                var fresh = new JsonObject { ["schema"] = 1, ["enabled"] = false, ["showLock"] = true, ["apps"] = new JsonObject() };
                 string tmp;
                 try { tmp = WriteTemporary(p, SuiteBackup.Json(fresh)); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -314,7 +441,7 @@ public static class ClaudeSettingsFile
                             return false;
                         }
                     }
-                    Log.Write($"claude.json couldn't be read ({why}): a copy is kept as {Path.GetFileName(kept)} and it is replaced with a fresh file (Claude off, show lock {(showLock ? "on" : "off")}, every app's settings at their defaults)");
+                    Log.Write($"claude.json couldn't be read ({why}): a copy is kept as {Path.GetFileName(kept)} and it is replaced with a fresh file (Claude off, show lock on, every app's settings at their defaults)");
                     result = (DamagedReplace.Replaced, Path.GetFileName(kept));
                     return true;
                 }
@@ -327,6 +454,43 @@ public static class ClaudeSettingsFile
             return (DamagedReplace.Failed, null);
         }
         return result;
+    }
+
+    /// <summary>How old a writer's temporary file must be before another writer removes it: one still being written is
+    /// never that old.</summary>
+    public static readonly TimeSpan StaleTemporaryAge = TimeSpan.FromDays(1);
+
+    /// <summary>Under claude.json.lock: removes the temporary files a writer that crashed or lost power left beside
+    /// claude.json (docs/settings-file-lock.md, step 3): names that start with <c>claude.json.</c> or <c>.claude.json.</c>
+    /// and end with <c>.tmp</c>, plain files only (never a link or a folder), last written more than
+    /// <see cref="StaleTemporaryAge"/> before <paramref name="nowUtc"/>. Never the lock file or a kept damaged copy (neither
+    /// ends with <c>.tmp</c>). What is removed is logged. Never throws.</summary>
+    public static void RemoveStaleTemporaryFiles(string path, DateTime? nowUtc = null)
+    {
+        try
+        {
+            var full = Path.GetFullPath(path);
+            var dir = Path.GetDirectoryName(full)!;
+            var name = Path.GetFileName(full);
+            if (!Directory.Exists(dir)) return;
+            var now = nowUtc ?? DateTime.UtcNow;
+            foreach (var f in Directory.EnumerateFiles(dir))
+            {
+                var n = Path.GetFileName(f);
+                if (!(n.StartsWith(name + ".", StringComparison.Ordinal) || n.StartsWith("." + name + ".", StringComparison.Ordinal))
+                    || !n.EndsWith(".tmp", StringComparison.Ordinal)) continue;
+                try
+                {
+                    var info = new FileInfo(f);
+                    if (info.LinkTarget != null || (info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    if (now - info.LastWriteTimeUtc <= StaleTemporaryAge) continue;
+                    info.Delete();
+                    Log.Write($"claude.json: removed {n}, a temporary file left by a writer that stopped part way");
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
     }
 
     /// <summary>A new temporary file beside <paramref name="path"/>, written and flushed to disk (FlushFileBuffers /

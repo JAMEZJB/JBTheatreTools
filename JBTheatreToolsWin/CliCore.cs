@@ -28,6 +28,11 @@ public static partial class Cli
     public const string DamagedSettingsRefusal =
         "Claude's settings file is damaged, so show lock is treated as on. Open the launcher and use Replace Damaged File.";
 
+    /// <summary>The refusal while claude.json couldn't be read just now (another program or an antivirus scan had it
+    /// open): not damaged, but show lock counts as on (fail closed) until it can be read. The same exit code.</summary>
+    public const string BusySettingsRefusal =
+        "Couldn't read Claude's settings file right now, so show lock is treated as on. Try again in a moment.";
+
     /// <summary>Why <paramref name="cmd"/> is refused under show lock, with its exit code (the one show lock has always
     /// had for that verb: 7, or 1 for --restore-all), or null when it may go ahead: the launcher's own lock
     /// (<paramref name="launcherLock"/>), the suite-wide one in claude.json, or a damaged claude.json (fail closed). An
@@ -60,6 +65,7 @@ public static partial class Cli
         {
             var (state, d, _) = ClaudeSettingsFile.Load(claudePath);
             if (state == ClaudeSettingsFile.State.Unreadable) return (code, DamagedSettingsRefusal);
+            if (state == ClaudeSettingsFile.State.Busy) return (code, BusySettingsRefusal);
             suite = state == ClaudeSettingsFile.State.Document && ClaudeSettingsFile.ShowLockOn(d!);
         }
         catch (Exception) { return (code, DamagedSettingsRefusal); }

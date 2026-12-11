@@ -16,8 +16,15 @@ final class ShowLockBannerTests: XCTestCase {
 
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: root) }
 
-    func testTheNoticeWords() {
-        XCTAssertEqual(SharedShowLock.damagedNotice, "Claude's settings file is damaged, so show lock is treated as on for apps.")
+    /// What the banner says for a damaged file, as it builds it from the file, is what the shared doc says it says.
+    func testADamagedFilesBannerSaysTheDocsWords() throws {
+        try Data("{\"schema\": 1, \"showLock\": fal".utf8).write(to: claude)
+        let apps = AppShowLockWrites.claudeFile(at: claude)
+        let b = SharedShowLock.claudeFile(at: claude)
+            .banner(apps: nil, fileDamaged: apps.locks(ClaudeSettingsFile.appShowLocks(at: claude)).everyApp)
+        let warning = try XCTUnwrap(b.warning)
+        XCTAssertTrue(try InstallLockTests.docText().contains("lock banner says \"\(warning)\""), warning)
+        XCTAssertTrue(b.offerReplace)
     }
 
     func testADamagedFileWithNothingWaitingIsSaidAndOffersReplace() {
@@ -85,10 +92,10 @@ final class ShowLockBannerTests: XCTestCase {
         XCTAssertNil(shared.pending, "no write waits")
         let done = expectation(description: "replaced")
         var result: ClaudeSettingsFile.DamagedReplace?
-        shared.replaceDamaged(false) { result = $0; done.fulfill() }
+        shared.replaceDamaged { result = $0; done.fulfill() }
         wait(for: [done], timeout: 10)
         guard case .replaced = result else { return XCTFail("\(String(describing: result))") }
-        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: claude), false)
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: claude), true, "show lock on for apps, as the damaged file was taken")
         XCTAssertNil(banner().warning)
         XCTAssertFalse(banner().offerReplace)
         try Data("{\"schema\": 1, \"enabled\": false, \"showLock\": true, \"apps\": {}}".utf8).write(to: claude)

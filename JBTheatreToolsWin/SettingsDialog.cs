@@ -70,6 +70,9 @@ public sealed class SettingsDialog : Form
     private bool _devRevealed;                 // the hidden gesture showed the switch (this session only)
     private readonly bool _devOnAtOpen;        // the switch was on when Settings opened
     private bool _hasPassphrase;               // a download-server passphrase is saved (as last read; never the value)
+    /// <summary>Credential Manager refused the last Save or Remove of the token / the passphrase ('' = it didn't): shown
+    /// above the saved state until one goes through.</summary>
+    private string _tokenError = "", _serverError = "";
     // Appearance is a genuine System / Light / Dark switch: the house segmented control, as on the mac.
     private readonly HouseSegmented _appearance = new(new[] { "System", "Light", "Dark" }, large: true) { AccessibleName = "Appearance" };
     private readonly HouseComboBox _closeBehavior = new();
@@ -120,6 +123,13 @@ public sealed class SettingsDialog : Form
     private readonly Label _trigNoApps = new();
     private readonly HouseButton _trigGuide = new() { Text = "How it works…", AutoSize = true };
     private bool _trigSyncing;
+    /// <summary>The section's decisions and the problem its status line keeps showing (Core: WebTriggerPanel).</summary>
+    private readonly WebTriggerPanel _trigPanel;
+    /// <summary>The last app tick's outcome (saved, or refused with Retry) under the list.</summary>
+    private readonly Label _trigPermNotice = new();
+    private readonly HouseButton _trigPermRetry = new() { Text = "Retry", AutoSize = true };
+    private Action? _trigPermRetryAction;
+    private bool _trigPermSyncing;
     /// <summary>Restore all replaced the launcher's settings: closing then never asks about the fields' old edits.</summary>
     private bool _restoredAll;
 
@@ -156,6 +166,7 @@ public sealed class SettingsDialog : Form
     {
         _extras = extras;
         _settings = settings;
+        _trigPanel = new WebTriggerPanel(new TriggerStore(this));
         _devOnAtOpen = settings.DevChannel;
         _selfInfo = selfInfo;
         _currentVersion = currentVersion;
@@ -187,14 +198,9 @@ public sealed class SettingsDialog : Form
         _tokenField.Placeholder = "Paste a fine-grained PAT…";
 
         _save.Text = "Save";
-        _save.Click += (_, _) =>
-        {
-            var t = _token.Text.Trim();
-            if (t.Length == 0) return;
-            TokenStore.Save(t);
-            _token.Clear();
-            UpdateTokenState();
-        };
+        // Credential Manager's answer decides: a refused save keeps what was typed (masked) for a retry.
+        _save.Click += (_, _) => SecretSaved(_token, SecretSave.Save(_token.Text, _ => true, TokenStore.Save),
+            error => _tokenError = error, UpdateTokenState);
 
         _remove.Text = "Remove";
         _remove.Click += (_, _) =>
@@ -202,7 +208,7 @@ public sealed class SettingsDialog : Form
             if (HouseMessage.Show(this,
                     "Remove the saved token? You'll need to paste one again before you can install or update apps.",
                     "Remove token", MessageBoxButtons.YesNo, MessageBoxIcon.Question, destructive: true) != DialogResult.Yes) return;
-            TokenStore.Clear();
+            _tokenError = SecretSave.Remove(TokenStore.Clear) ? "" : SecretSave.NotRemoved;
             UpdateTokenState();
         };
 
@@ -220,15 +226,11 @@ public sealed class SettingsDialog : Form
         _serverPassField.Placeholder = "Suite passphrase…";
 
         _serverSave.Text = "Save";
-        _serverSave.Click += (_, _) =>
-        {
-            var pass = _serverPass.Text.Trim();
-            // Normalised first: one that is empty once normalised (spaces or punctuation only) would never be sent.
-            if (!DownloadAccess.IsUsablePassphrase(pass) || AuthClient.ResolveServerUrl(_settings, _downloadServer) == null) return;
-            TokenStore.SaveServerPass(pass);
-            _serverPass.Clear();
-            UpdateServerState();
-        };
+        // Normalised first: one that is empty once normalised (spaces or punctuation only) would never be sent.
+        _serverSave.Click += (_, _) => SecretSaved(_serverPass, SecretSave.Save(_serverPass.Text,
+                pass => DownloadAccess.IsUsablePassphrase(pass) && AuthClient.ResolveServerUrl(_settings, _downloadServer) != null,
+                TokenStore.SaveServerPass),
+            error => _serverError = error, UpdateServerState);
 
         _serverRemove.Text = "Remove";
         _serverRemove.Click += (_, _) =>
@@ -236,7 +238,7 @@ public sealed class SettingsDialog : Form
             if (HouseMessage.Show(this,
                     "Remove the server passphrase? Full releases still download without it. Development builds need it.",
                     "Remove passphrase", MessageBoxButtons.YesNo, MessageBoxIcon.Question, destructive: true) != DialogResult.Yes) return;
-            TokenStore.ClearServerPass();
+            _serverError = SecretSave.Remove(TokenStore.ClearServerPass) ? "" : SecretSave.NotRemoved;
             UpdateServerState();
         };
 
@@ -438,18 +440,15 @@ public sealed class SettingsDialog : Form
         foreach (var (id, name) in _extras?.WebTriggerApps?.Invoke() ?? Array.Empty<(string, string)>())
         {
             var box = new HouseCheckBox { Text = $"{name}  ·  open-{id}", Checked = _settings.WebTriggerApps.Contains(id) };
-            box.CheckedChanged += (_, _) =>
-            {
-                _settings.WebTriggerApps.Remove(id);
-                if (box.Checked) _settings.WebTriggerApps.Add(id);
-                _settings.Save();   // the hidden copy reads the ticks from disk on every press
-            };
+            box.CheckedChanged += (_, _) => { if (!_trigPermSyncing) SetTriggerPermission(box, id, name, box.Checked); };
             _trigApps.Add(box);
         }
         _trigNoApps.Text = "Nothing installed yet: only installed apps can be ticked.";
+        _trigPermRetry.Click += (_, _) => _trigPermRetryAction?.Invoke();
+        SetShown(_trigPermRetry, false);
 
         // --- Bottom bar ---
-        _openLog.Click += (_, _) => Log.Open();
+        _openLog.Click += (_, _) => OpenLogAction.Run(this, _openLog);
         // Clears the saved order; MainForm re-applies (→ catalog order) when the dialog closes.
         _resetOrder.Click += (_, _) => _settings.AppOrder.Clear();
         _showHidden.Text = _settings.HiddenApps.Count > 0 ? $"Show Hidden Apps ({_settings.HiddenApps.Count})" : "Show Hidden Apps";
@@ -527,10 +526,12 @@ public sealed class SettingsDialog : Form
         _ => _done,
     };
 
-    /// <summary>The web trigger's Listen on or Port holds an edit that isn't saved (and Save is there to keep it).</summary>
+    /// <summary>The web trigger's Listen on or Port holds an edit that isn't saved, or a new token is typed but not saved
+    /// (and Save is there to keep it).</summary>
     private bool TriggerUnsaved() =>
         _extras?.ApplyWebTrigger != null &&
-        SettingsFields.TriggerUnsaved(_trigBindField.Box.Text, _trigPortField.Box.Text, _settings.WebTriggerBind, _settings.WebTriggerPort);
+        SettingsFields.TriggerUnsaved(_trigBindField.Box.Text, _trigPortField.Box.Text, _trigTokenField.Box.Text,
+            _settings.WebTriggerBind, _settings.WebTriggerPort);
 
     /// <summary>Done, the X and the Update button close Settings: with an unsaved Listen on or Port edit it asks first
     /// (Save / Discard / Cancel; never naming what was typed). Restore all, and Windows closing the app, don't ask.</summary>
@@ -546,7 +547,7 @@ public sealed class SettingsDialog : Form
 
     private SettingsFields.CloseAnswer AskTriggerClose() =>
         HouseMessage.Ask(this, "Save the web trigger changes?",
-                "Listen on or Port in Dashboard web trigger has changed and isn't saved. Save it now, or discard the change?",
+                "Listen on, Port or a new token in Dashboard web trigger isn't saved. Save it now, or discard the change?",
                 new[] { ("Save", DialogResult.Yes), ("Discard", DialogResult.No), ("Cancel", DialogResult.Cancel) },
                 defaultResult: DialogResult.Yes, cancelResult: DialogResult.Cancel, MessageBoxIcon.Question) switch
         {
@@ -588,6 +589,8 @@ public sealed class SettingsDialog : Form
         };
         trigger.AddRange(_trigApps.Select(b => Full(b)));
         trigger.Add(Full(_trigNoApps, () => _trigApps.Count == 0));
+        trigger.Add(Full(_trigPermNotice));
+        trigger.Add(Row(null, _trigPermRetry));
         trigger.Add(Row(null, _trigGuide));
         _left.Add(NewSection("Dashboard web trigger", trigger.ToArray()));
 
@@ -617,7 +620,8 @@ public sealed class SettingsDialog : Form
         foreach (var l in new[] { _tokenState, _serverState, _serverHint, _serverRelay, _tokenHelp, _updateHint, _devHint, _intervalLabel,
                                   _versionLabel, _checkResult, _closeHint, _installHint, _storageInstalledLabel, _storageInstalled,
                                   _storageCacheLabel, _storageCache, _storageNote, _restoreLocked, _lockHeld, _stagehandMissing,
-                                  _trigBindLabel, _trigPortLabel, _trigTokenState, _trigStatus, _trigAnswering, _trigAppsLabel, _trigNoApps })
+                                  _trigBindLabel, _trigPortLabel, _trigTokenState, _trigStatus, _trigAnswering, _trigAppsLabel, _trigNoApps,
+                                  _trigPermNotice })
         {
             l.AutoSize = false;
             l.UseMnemonic = false;
@@ -971,7 +975,8 @@ public sealed class SettingsDialog : Form
     private void UpdateRestoreButton()
     {
         _restoreAll.Enabled = _extras?.RestoreAll != null && !RestoreLocked;
-        _restoreLocked.Text = _settings.ShowLock ? "Restoring waits until show lock is off." : InstallLock.DamagedReason;
+        _restoreLocked.Text = _settings.ShowLock ? "Restoring waits until show lock is off."
+            : InstallLock.Check(false) == InstallLock.Reason.Busy ? InstallLock.BusyReason : InstallLock.DamagedReason;
     }
 
     /// <summary>Restoring waits: show lock, or claude.json damaged (read afresh each time this is asked).</summary>
@@ -1011,8 +1016,8 @@ public sealed class SettingsDialog : Form
     {
         // Full releases download without a passphrase; a saved one adds development builds. (Never reads it back out.)
         bool has = AuthClient.ResolveServerUrl(_settings, _downloadServer) != null && AuthClient.HasServerPassphrase();
-        _serverState.Text = DownloadAccess.ServerStatus(has);
-        _serverState.ForeColor = has ? Theme.Ok : Theme.Sub(Theme.CurrentDark);
+        _serverState.Text = WithError(_serverError, DownloadAccess.ServerStatus(has));
+        _serverState.ForeColor = _serverError.Length > 0 ? Theme.Danger : has ? Theme.Ok : Theme.Sub(Theme.CurrentDark);
         SetShown(_serverRemove, has);
         UpdateDevChannel();
     }
@@ -1096,43 +1101,17 @@ public sealed class SettingsDialog : Form
 
     // ── Dashboard web trigger ───────────────────────────────────────────────────────────────────────────────────
 
-    /// <summary>Save (and the on/off box): checks the address, port and any new token, stores them, and starts, restarts
-    /// or stops the listener at once. Switching OFF always works; a problem leaves what was in force as it was.</summary>
+    /// <summary>Save (and the on/off box): <see cref="WebTriggerPanel.Save"/> decides — switching OFF stops the
+    /// listener first, whatever else is typed; anything else is checked, a new token stored, the settings saved, and
+    /// only a committed save applied. The box then shows what is saved and in force, and a problem stays in the status
+    /// line until a later save clears it.</summary>
     private void SaveTrigger()
     {
         if (_extras?.ApplyWebTrigger == null) return;
-        var bind = _trigBindField.Box.Text.Trim();
-        if (bind.Length == 0) bind = WebTriggerContract.DefaultBind;
-        var port = _trigPortField.Box.Text.Trim();
-        var word = _trigTokenField.Box.Text.Trim();
-        bool hasToken = word.Length > 0 || _extras.WebTriggerHasToken?.Invoke() == true;
-        var problem = word.Length > 0 ? WebTriggerContract.TokenProblem(word) : "";
-        if (problem.Length == 0) problem = WebTriggerContract.BindProblem(bind, port, hasToken);
-        if (problem.Length > 0)
-        {
-            if (!_trigOn.Checked && _settings.WebTriggerEnabled)
-            {
-                _settings.WebTriggerEnabled = false;
-                _settings.Save();   // the hidden copy reads it from disk: off now, not when Settings closes
-                _extras.ApplyWebTrigger();
-            }
-            SyncTriggerBox();
-            UpdateTriggerState();
-            ShowTriggerStatus(problem, true);
-            return;
-        }
-        if (word.Length > 0)
-        {
-            if (!TokenStore.SaveTriggerToken(word)) { ShowTriggerStatus("Couldn't save the token in Credential Manager.", true); return; }
-            _trigTokenField.Box.Clear();
-            _extras.WebTriggerTokenChanged?.Invoke();
-        }
-        _settings.WebTriggerEnabled = _trigOn.Checked;
-        _settings.WebTriggerBind = bind;
-        _settings.WebTriggerPort = int.Parse(port, NumberStyles.Integer, CultureInfo.InvariantCulture);
-        _trigBindField.Box.Text = bind;
-        _settings.Save();   // the hidden copy reads on/off, address and port from disk: in force now, not when Settings closes
-        _extras.ApplyWebTrigger();
+        var outcome = _trigPanel.Save(_trigOn.Checked, _trigBindField.Box.Text, _trigPortField.Box.Text, _trigTokenField.Box.Text);
+        if (outcome.ClearTokenField) _trigTokenField.Box.Clear();
+        if (outcome.Bind != null) _trigBindField.Box.Text = outcome.Bind;
+        SyncTriggerBox();
         UpdateTriggerState();
     }
 
@@ -1141,15 +1120,39 @@ public sealed class SettingsDialog : Form
         if (HouseMessage.Show(this,
                 "Remove the web trigger's token? Buttons then work without one, and listening on a network address switches off (only this computer, 127.0.0.1, works without a token).",
                 "Remove token", MessageBoxButtons.YesNo, MessageBoxIcon.Question, destructive: true) != DialogResult.Yes) return;
-        TokenStore.ClearTriggerToken();
-        _extras?.WebTriggerTokenChanged?.Invoke();
-        if (_settings.WebTriggerEnabled && WebTriggerContract.BindProblem(_settings.WebTriggerBind,
-                _settings.WebTriggerPort.ToString(CultureInfo.InvariantCulture), tokenSet: false).Length > 0)
-            _settings.WebTriggerEnabled = false;
-        _settings.Save();
-        _extras?.ApplyWebTrigger?.Invoke();
+        _trigPanel.RemoveToken();
         SyncTriggerBox();
         UpdateTriggerState();
+    }
+
+    /// <summary>One app's tick: saved through <see cref="TriggerPermissions.Set"/> (the hidden copy reads the list from
+    /// disk on every press). A refused save puts the tick back and offers Retry.</summary>
+    private void SetTriggerPermission(HouseCheckBox box, string id, string name, bool allow)
+    {
+        var outcome = TriggerPermissions.Set(_settings.WebTriggerApps, id, name, allow, _settings.Save);
+        _trigPermSyncing = true;
+        try { box.Checked = outcome.Allowed; }
+        finally { _trigPermSyncing = false; }
+        _trigPermNotice.Text = outcome.Notice;
+        _trigPermNotice.ForeColor = outcome.Committed ? Theme.Ok : Theme.Danger;
+        _trigPermRetryAction = outcome.Committed ? null : () => SetTriggerPermission(box, id, name, allow);
+        SetShown(_trigPermRetry, !outcome.Committed);
+        LayoutAll();
+    }
+
+    /// <summary>What <see cref="WebTriggerPanel"/> works on: this launcher's settings, the token in Credential Manager
+    /// and the main window's apply callback.</summary>
+    private sealed class TriggerStore(SettingsDialog d) : IWebTriggerStore
+    {
+        public bool Enabled { get => d._settings.WebTriggerEnabled; set => d._settings.WebTriggerEnabled = value; }
+        public string Bind { get => d._settings.WebTriggerBind; set => d._settings.WebTriggerBind = value; }
+        public int Port { get => d._settings.WebTriggerPort; set => d._settings.WebTriggerPort = value; }
+        public SaveResult Save() => d._settings.Save();   // the hidden copy reads on/off, address and port from disk
+        public string Apply() => d._extras?.ApplyWebTrigger?.Invoke() ?? "";
+        public bool HasToken() => d._extras?.WebTriggerHasToken?.Invoke() == true;
+        public bool StoreToken(string word) => TokenStore.SaveTriggerToken(word);
+        public bool ClearToken() => TokenStore.ClearTriggerToken();
+        public void TokenChanged() => d._extras?.WebTriggerTokenChanged?.Invoke();
     }
 
     /// <summary>The on/off box shows what is in force (without saving again).</summary>
@@ -1175,15 +1178,18 @@ public sealed class SettingsDialog : Form
     /// for nothing.</summary>
     private void RefreshTriggerStatus()
     {
-        var (text, problem) = _extras?.WebTriggerStatus?.Invoke() ?? ("", false);
+        var (status, statusProblem) = _extras?.WebTriggerStatus?.Invoke() ?? ("", false);
+        var (text, problem) = _trigPanel.Status(status, statusProblem);   // a problem from Save stays in view
         var color = problem ? Theme.Danger : _settings.WebTriggerEnabled ? Theme.Ok : Theme.Sub(Theme.CurrentDark);
         var answering = _extras?.WebTriggerAnswering?.Invoke() ?? "";
         if (text == _trigStatus.Text && color == _trigStatus.ForeColor && answering == _trigAnswering.Text) return;
-        ShowTriggerStatus(text, problem);
+        ShowTriggerStatus(status, statusProblem);
     }
 
-    private void ShowTriggerStatus(string text, bool problem)
+    /// <summary>The status line: the live status, under any problem the last save left (<see cref="WebTriggerPanel.Status"/>).</summary>
+    private void ShowTriggerStatus(string status, bool statusProblem)
     {
+        var (text, problem) = _trigPanel.Status(status, statusProblem);
         _trigStatus.Text = text;
         _trigAnswering.Text = _extras?.WebTriggerAnswering?.Invoke() ?? "";
         _trigAnswering.ForeColor = Theme.Sub(Theme.CurrentDark);
@@ -1194,12 +1200,26 @@ public sealed class SettingsDialog : Form
     private void UpdateTokenState()
     {
         bool has = TokenStore.Load() != null;
-        _tokenState.Text = has
+        _tokenState.Text = WithError(_tokenError, has
             ? "A token is saved in Credential Manager."
-            : "No token saved — downloads are disabled until you add one.";
-        _tokenState.ForeColor = has ? Theme.Ok : Theme.Sub(Theme.CurrentDark);
+            : "No token saved — downloads are disabled until you add one.");
+        _tokenState.ForeColor = _tokenError.Length > 0 ? Theme.Danger : has ? Theme.Ok : Theme.Sub(Theme.CurrentDark);
         SetShown(_remove, has);
         UpdateDevChannel();
+    }
+
+    private static string WithError(string error, string state) => error.Length == 0 ? state : error + "\n" + state;
+
+    /// <summary>After a secret field's Save: stored → the field empties and the error goes; refused → what was typed stays
+    /// (still masked, selected for a retry) and the error says the earlier one, if any, is still in use.</summary>
+    private static void SecretSaved(TextBox box, SecretSave.Result result, Action<string> setError, Action refresh)
+    {
+        if (result == SecretSave.Result.Nothing) return;
+        bool saved = result == SecretSave.Result.Saved;
+        if (saved) box.Clear();
+        setError(saved ? "" : SecretSave.NotSaved);
+        refresh();
+        if (!saved) { box.Focus(); box.SelectAll(); }
     }
 
     public void ApplyTheme(bool dark)

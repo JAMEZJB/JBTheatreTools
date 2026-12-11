@@ -28,8 +28,21 @@ internal static class TriggerHostMain
         // Show lock on is answered at once: the launcher's own lock, one quick try at claude.json, and the patient
         // write in the background when another program is writing it (waited for before this copy exits).
         var showLock = new HeadlessShowLock(SharedShowLock.ClaudeFile(),
-            lockLauncher: () => { var s = AppSettings.Load(); s.ShowLock = true; s.Save(); },
-            saveWaiting: waiting => { var s = AppSettings.Load(); s.SharedShowLockWaiting = waiting; s.Save(); },
+            // A refused save is said: in the log for the launcher's own lock (the apps' lock still goes ahead, fail
+            // closed), and as an error for SharedShowLockWaiting (HeadlessShowLock logs it).
+            lockLauncher: () =>
+            {
+                var s = AppSettings.Load();
+                s.ShowLock = true;
+                if (s.Save() is { Committed: false } r)
+                    L($"show lock: couldn't save the launcher's own show lock ({r.Reason}); the apps' show lock still goes ahead");
+            },
+            saveWaiting: waiting =>
+            {
+                var s = AppSettings.Load();
+                s.SharedShowLockWaiting = waiting;
+                if (s.Save() is { Committed: false } r) throw new IOException(r.Reason);
+            },
             log: L);
         var host = new HeadlessActionHost(apps,
             showLock: () => AppSettings.Load().ShowLock || ClaudeSettingsFile.SuiteShowLock() == true,

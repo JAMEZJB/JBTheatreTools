@@ -25,10 +25,12 @@ class KeptLedger(
     private val unsaved = ConcurrentHashMap<String, KeptBuild>()
 
     /**
-     * Held while an unanswered removal's record is re-written and while a late answer drops one, so the two never
-     * interleave (a late "not removed" between the two would otherwise leave a record waiting for an answer that came).
+     * Held by every write to a record (and by the look at the device each conditional write depends on), so no two
+     * writes interleave: a late "not removed" between the unanswered removal's look and its write would leave a record
+     * waiting for an answer that came, and a re-read's delete between another re-read's look and its write would
+     * delete a build the app has just been removed for. Reads ([all]) don't need it: the store reads whole records.
      */
-    private val awaitingLock = Any()
+    private val lock = Any()
 
     /**
      * The record written just before the removal is asked. False when it couldn't be written: then nothing may be
@@ -36,10 +38,12 @@ class KeptLedger(
      */
     fun beforeRemoval(plan: SafeReinstall.Plan, kind: String, staged: StagedBuild): Boolean {
         val record = KeptBuild.of(plan, staged, kind, AWAITING_REASON, awaitingRemoval = true, now = clock())
-        return runCatching { store.save(record) }
-            .onSuccess { unsaved.remove(plan.appId) }
-            .onFailure { log("reinstall ${plan.appId}: couldn't write the kept build's record before the removal: ${it.message}") }
-            .isSuccess
+        return synchronized(lock) {
+            runCatching { store.save(record) }
+                .onSuccess { unsaved.remove(plan.appId) }
+                .onFailure { log("reinstall ${plan.appId}: couldn't write the kept build's record before the removal: ${it.message}") }
+                .isSuccess
+        }
     }
 
     /**
@@ -49,13 +53,15 @@ class KeptLedger(
     fun keep(plan: SafeReinstall.Plan, kind: String, staged: StagedBuild, reason: String, awaitingRemoval: Boolean): Boolean =
         put(KeptBuild.of(plan, staged, kind, reason, awaitingRemoval, clock()))
 
-    private fun put(record: KeptBuild): Boolean = runCatching { store.save(record) }
-        .onSuccess { unsaved.remove(record.appId) }
-        .onFailure {
-            unsaved[record.appId] = record
-            log("reinstall ${record.appId}: couldn't keep the retry's record (kept on screen until the launcher closes): ${it.message}")
-        }
-        .isSuccess
+    private fun put(record: KeptBuild): Boolean = synchronized(lock) {
+        runCatching { store.save(record) }
+            .onSuccess { unsaved.remove(record.appId) }
+            .onFailure {
+                unsaved[record.appId] = record
+                log("reinstall ${record.appId}: couldn't keep the retry's record (kept on screen until the launcher closes): ${it.message}")
+            }
+            .isSuccess
+    }
 
     /** The record part of a finished attempt: a retry or a removal still awaiting its answer is kept. */
     fun afterOutcome(plan: SafeReinstall.Plan, kind: String, outcome: SafeReinstall.Outcome) {
@@ -74,7 +80,7 @@ class KeptLedger(
      * when nothing was written.
      */
     private fun stillAwaiting(plan: SafeReinstall.Plan, kind: String, outcome: SafeReinstall.Outcome.Unanswered): Boolean =
-        synchronized(awaitingLock) {
+        synchronized(lock) {
             val fileName = outcome.staged.file.name
             if (all().none { it.appId == plan.appId && it.fileName == fileName && it.awaitingRemoval }) {
                 log("reinstall ${plan.appId}: Android answered the removal before its record was updated; nothing is kept")
@@ -84,29 +90,73 @@ class KeptLedger(
         }
 
     /** The build [fileName] was deleted: its record goes too. */
-    fun drop(fileName: String) {
+    fun drop(fileName: String): Unit = synchronized(lock) {
         runCatching { store.forgetFile(fileName) }
         unsaved.entries.removeIf { it.value.fileName == fileName }
+        Unit
     }
 
-    /** Deletes a kept build and its record (dismissed, or no longer needed). */
-    fun discard(record: KeptBuild) {
+    /**
+     * Deletes a kept build and its record, whatever it awaits: the person's Delete of a retry (the app is already gone,
+     * so there is no dialog left to answer). A delete that depends on the device goes through [settle] or
+     * [discardIfAwaiting] instead.
+     */
+    fun discard(record: KeptBuild): Unit = synchronized(lock) {
         runCatching { store.forget(record, deleteBuild = true) }
         unsaved[record.appId]?.takeIf { it.fileName == record.fileName }?.let { unsaved.remove(record.appId, it) }
+        Unit
     }
 
     /** A removal that was awaiting Android's answer has happened: the kept build is now an ordinary retry. */
-    fun nowRemoved(record: KeptBuild): KeptBuild {
+    private fun nowRemoved(record: KeptBuild): KeptBuild {
         val now = record.copy(awaitingRemoval = false, reason = LATE_REASON, savedAt = clock())
         put(now)
         return now
     }
 
     /**
+     * The warning's Delete: [record]'s build and record are deleted only if, at that moment and under the lock, its
+     * record is still on disk awaiting Android's answer AND [isInstalled] says the app is still there. True when it was
+     * deleted. A re-read that turns the record into a retry ([settle]) or a late answer that drops it ([dropAwaiting])
+     * can't slip in between the look and the delete; an OK on Android's dialog in the same instant still can, which is
+     * why the warning asks the person to cancel that dialog first.
+     */
+    fun discardIfAwaiting(record: KeptBuild, isInstalled: (String) -> Boolean): Boolean = synchronized(lock) {
+        val current = all().firstOrNull { it.appId == record.appId && it.fileName == record.fileName && it.awaitingRemoval }
+        if (current == null || !isInstalled(record.appId)) return false
+        discard(current)
+        log("reinstall ${record.appId}: kept build ${record.fileName} deleted (the person's Delete)")
+        true
+    }
+
+    /**
+     * A re-read of the kept builds ([review]), written as it goes: each record is sorted by [isInstalled] and
+     * [isInstalling] asked at that moment (never a list of what was installed taken earlier), under the lock, so a
+     * second re-read can't write between this one's look and its write. A build for an app installed again is
+     * deleted; a removal that has happened after all becomes an ordinary retry. The result's [Review.nowRemoved] are
+     * the records as re-written, and [Settled.installed] what was seen for each app.
+     */
+    fun settle(isInstalled: (String) -> Boolean, isInstalling: (String) -> Boolean): Settled = synchronized(lock) {
+        val seen = HashMap<String, Boolean>()
+        val review = review(all(), { id -> isInstalled(id).also { seen[id] = it } }, isInstalling)
+        for (record in review.discard) {
+            discard(record)
+            log("reinstall ${record.appId}: installed again; kept build ${record.fileName} deleted")
+        }
+        val removed = review.nowRemoved.map { record ->
+            nowRemoved(record).also { log("reinstall ${record.appId}: removed after all; ${record.tag} is offered to install") }
+        }
+        Settled(review.copy(nowRemoved = removed), seen)
+    }
+
+    /** What [settle] did: its [review] (with [Review.nowRemoved] as re-written) and whether each app was installed. */
+    class Settled(val review: Review, val installed: Map<String, Boolean>)
+
+    /**
      * A late "not removed" with the app still there: the record of THAT attempt (its build [fileName]) is dropped
      * with its build. A newer attempt's record is never touched.
      */
-    fun dropAwaiting(appId: String, fileName: String): Unit = synchronized(awaitingLock) {
+    fun dropAwaiting(appId: String, fileName: String): Unit = synchronized(lock) {
         all().firstOrNull { it.appId == appId && it.fileName == fileName && it.awaitingRemoval }?.let(::discard)
         Unit
     }
@@ -136,7 +186,7 @@ class KeptLedger(
         return SafeReinstall.Outcome.Kept(SafeReinstall.Why.AWAITING, awaitingLine(appName, waiting.tag))
     }
 
-    /** What to do with each kept build, given what's on the device now (see [review]). */
+    /** What to do with each kept build, given what's on the device now (see [review] and [settle]). */
     data class Review(
         /** Offered as they are (a retry, or "Delete the kept vX" while the app is still installed). */
         val offered: List<KeptBuild>,

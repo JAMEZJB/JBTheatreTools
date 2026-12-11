@@ -5,51 +5,60 @@ using Xunit;
 namespace JBTheatreTools.Tests;
 
 /// <summary>Enter and closing in Settings' typed fields. The dialog is a WinForms window these tests can't open (they run
-/// headless on any OS), so they run the decisions it hands to <see cref="SettingsFields"/> on an in-memory stand-in for
-/// the Dashboard web trigger section (saved settings, the two fields, a Save that checks like the real one, a counted
+/// headless on any OS), so they run the shipping code it hands its decisions to — <see cref="SettingsFields"/> for Enter
+/// and closing, <see cref="WebTriggerPanel"/> for the section's Save — on an in-memory store (saved settings, a counted
 /// Apply; no listener, no secrets), and read SettingsDialog.cs to check it still hands them over.</summary>
 public class SettingsFieldsTests
 {
-    /// <summary>The web trigger section as SettingsDialog wires it: the fields start from what is saved; Save checks the
-    /// address and port as SaveTrigger does (WebTriggerContract.BindProblem) and stores them only when they pass; Enter
-    /// presses what <see cref="SettingsFields.ForEnter"/> picks; closing goes through <see cref="SettingsFields.MayClose"/>.</summary>
+    /// <summary>The web trigger section as SettingsDialog wires it: the fields start from what is saved; Save is
+    /// SaveTrigger's body (the real <see cref="WebTriggerPanel.Save"/>, then the field updates it asks for); Enter presses
+    /// what <see cref="SettingsFields.ForEnter"/> picks; closing goes through <see cref="SettingsFields.MayClose"/>.</summary>
     private sealed class Section
     {
-        public string SavedBind;
-        public int SavedPort;
-        public string BindText, PortText;
-        public int Saves, Applies;
-        public string Problem = "";
+        public readonly FakeTriggerStore Store;
+        private readonly WebTriggerPanel _panel;
+        public string BindText, PortText, TokenText = "";
+        public bool Box;
+        public int Saves;
         public bool Closed;
 
-        public Section(string savedBind, int savedPort)
+        public Section(string savedBind, int savedPort, bool on = false)
         {
-            SavedBind = savedBind;
-            SavedPort = savedPort;
+            Store = new FakeTriggerStore(on, savedBind, savedPort);
+            _panel = new WebTriggerPanel(Store);
             BindText = savedBind;                                        // as the dialog fills them on opening
             PortText = savedPort.ToString(CultureInfo.InvariantCulture);
+            Box = on;
         }
 
-        public bool Unsaved => SettingsFields.TriggerUnsaved(BindText, PortText, SavedBind, SavedPort);
+        private Section(FakeTriggerStore store) : this(store.Disk.Bind, store.Disk.Port, store.Disk.Enabled) { }
 
-        /// <summary>The section's Save button (a click, or Tab to it and Space).</summary>
+        public string SavedBind => Store.Disk.Bind;
+        public int SavedPort => Store.Disk.Port;
+        public int Applies => Store.Applies;
+        public string Problem => _panel.Error;
+
+        public bool Unsaved => SettingsFields.TriggerUnsaved(BindText, PortText, TokenText, Store.Bind, Store.Port);
+
+        /// <summary>The section's Save button (a click, or Tab to it and Space), as SaveTrigger runs it.</summary>
         public void Save()
         {
             Saves++;
-            var bind = BindText.Trim();
-            if (bind.Length == 0) bind = WebTriggerContract.DefaultBind;
-            Problem = WebTriggerContract.BindProblem(bind, PortText.Trim(), tokenSet: false);
-            if (Problem.Length > 0) return;                              // shown in the panel; nothing stored
-            SavedBind = bind;
-            SavedPort = int.Parse(PortText.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture);
-            BindText = bind;
-            Applies++;
+            var outcome = _panel.Save(Box, BindText, PortText, TokenText);
+            if (outcome.ClearTokenField) TokenText = "";
+            if (outcome.Bind != null) BindText = outcome.Bind;
+            Box = Store.Enabled;                                         // SyncTriggerBox
         }
 
         /// <summary>Enter with <paramref name="field"/> focused: the button it presses.</summary>
         public void Enter(SettingsFields.Field field)
         {
-            var text = field == SettingsFields.Field.TriggerPort ? PortText : BindText;
+            var text = field switch
+            {
+                SettingsFields.Field.TriggerPort => PortText,
+                SettingsFields.Field.TriggerToken => TokenText,
+                _ => BindText,
+            };
             switch (SettingsFields.ForEnter(field, text))
             {
                 case SettingsFields.Enter.SaveTrigger: Save(); break;
@@ -62,8 +71,8 @@ public class SettingsFieldsTests
         public void Close(Func<SettingsFields.CloseAnswer> ask) =>
             Closed = SettingsFields.MayClose(Unsaved, ask, () => { Save(); return !Unsaved; });
 
-        /// <summary>Settings opened again: the fields show what is saved.</summary>
-        public Section Reopen() => new(SavedBind, SavedPort);
+        /// <summary>Settings opened again (after a restart): the fields show what is on disk.</summary>
+        public Section Reopen() => new(Store);
     }
 
     private static Func<SettingsFields.CloseAnswer> Never => () => throw new InvalidOperationException("asked");
@@ -178,8 +187,53 @@ public class SettingsFieldsTests
     [InlineData("127.0.0.1", "8790", "127.0.0.1", 8787, true)]
     [InlineData("127.0.0.1", "", "127.0.0.1", 8787, true)]
     [InlineData("127.0.0.1", "8787x", "127.0.0.1", 8787, true)]
-    public void UnsavedMeansWhatSaveWouldChange(string bind, string port, string savedBind, int savedPort, bool unsaved) =>
-        Assert.Equal(unsaved, SettingsFields.TriggerUnsaved(bind, port, savedBind, savedPort));
+    public void UnsavedMeansWhatSaveWouldChange(string bind, string port, string savedBind, int savedPort, bool unsaved)
+    {
+        Assert.Equal(unsaved, SettingsFields.TriggerUnsaved(bind, port, "", savedBind, savedPort));
+        Assert.Equal(unsaved, SettingsFields.TriggerUnsaved(bind, port, "  ", savedBind, savedPort));
+        Assert.True(SettingsFields.TriggerUnsaved(bind, port, "placeholder-token", savedBind, savedPort));   // a typed token
+    }
+
+    /// <summary>A new token typed but not saved: closing asks, and Save stores it (the field empties).</summary>
+    [Fact]
+    public void ATypedTokenAsksOnClosingAndSaveStoresIt()
+    {
+        var s = new Section("127.0.0.1", 8787) { TokenText = "placeholder-token" };
+        Assert.True(s.Unsaved);
+        int asked = 0;
+        s.Close(() => { asked++; return SettingsFields.CloseAnswer.Save; });
+        Assert.Equal(1, asked);
+        Assert.True(s.Closed);
+        Assert.Equal("placeholder-token", s.Store.Token);
+        Assert.Equal("", s.TokenText);
+    }
+
+    /// <summary>A refused token keeps Settings open with the token still typed (and the problem showing).</summary>
+    [Fact]
+    public void ARefusedTokenKeepsSettingsOpen()
+    {
+        var s = new Section("127.0.0.1", 8787) { TokenText = "placeholder-token" };
+        s.Store.RefuseToken = true;
+        s.Close(() => SettingsFields.CloseAnswer.Save);
+        Assert.False(s.Closed);
+        Assert.Equal("placeholder-token", s.TokenText);
+        Assert.Equal(WebTriggerPanel.TokenNotSaved, s.Problem);
+    }
+
+    /// <summary>Unticking the box while a token is typed: it stops at once, the token waits for its own Save, and
+    /// closing asks about it.</summary>
+    [Fact]
+    public void UntickingWithATokenTypedStopsAndClosingAsks()
+    {
+        var s = new Section("127.0.0.1", 8787, on: true) { TokenText = "placeholder-token" };
+        s.Box = false;
+        s.Save();                                                        // the box's CheckedChanged
+        Assert.False(s.Box);
+        Assert.False(s.Store.Running);
+        Assert.False(s.Reopen().Box);
+        Assert.Null(s.Store.Token);
+        Assert.True(s.Unsaved);
+    }
 
     /// <summary>The width SizeToContent asks for (896 logical px, 1344 at 150 %) is held to the working area as the height
     /// is: a 1280-wide screen at 150 % gets a narrower window, a wide screen the full width, never less than the floor.</summary>
@@ -265,5 +319,89 @@ public class SettingsFieldsTests
     {
         Assert.True(Dialog.Value.Contains("_extras?.PublishShowLock?.Invoke(_showLock.Checked);"));
         Assert.False(Dialog.Value.Contains("ClaudeSettingsFile"));
+    }
+
+    // ── SettingsDialog.cs hands its saves to Core/SettingsSaving.cs ─────────────────────────────────────────────────
+
+    [Fact]
+    public void TheTriggersSaveAndRemoveRunThroughWebTriggerPanel()
+    {
+        Assert.True(Dialog.Value.Contains("_trigPanel = new WebTriggerPanel(new TriggerStore(this));"));
+        var save = Body("private void SaveTrigger(");
+        Assert.True(save.Contains("var outcome = _trigPanel.Save(_trigOn.Checked, _trigBindField.Box.Text, _trigPortField.Box.Text, _trigTokenField.Box.Text);"));
+        Assert.True(save.Contains("if (outcome.ClearTokenField) _trigTokenField.Box.Clear();"));
+        Assert.True(save.Contains("SyncTriggerBox();"));
+        var remove = Body("private void RemoveTriggerToken(");
+        Assert.True(remove.Contains("_trigPanel.RemoveToken();"));
+        Assert.True(remove.Contains("SyncTriggerBox();"));
+        foreach (var body in new[] { save, remove })
+        {
+            Assert.False(body.Contains("_settings.Save("));             // only through the panel's store
+            Assert.False(body.Contains("TokenStore."));
+            Assert.False(body.Contains("ApplyWebTrigger("));            // applied only by the panel, once committed
+            Assert.False(body.Contains("ApplyWebTrigger?.Invoke"));
+        }
+        var store = Body("private sealed class TriggerStore(");
+        foreach (var line in new[] { "public SaveResult Save() => d._settings.Save();", "public string Apply() => d._extras?.ApplyWebTrigger?.Invoke() ?? \"\";",
+                                     "public bool StoreToken(string word) => TokenStore.SaveTriggerToken(word);",
+                                     "public bool ClearToken() => TokenStore.ClearTriggerToken();" })
+            Assert.True(store.Contains(line), line);
+        Assert.True(Dialog.Value.Contains("_trigOn.CheckedChanged += (_, _) => { if (!_trigSyncing) SaveTrigger(); };"));
+        Assert.True(Body("private void SyncTriggerBox(").Contains("_trigSyncing = true;"));
+    }
+
+    [Fact]
+    public void TheStatusLineKeepsTheProblemThroughTheRefresh()
+    {
+        Assert.True(Body("private void ShowTriggerStatus(").Contains("var (text, problem) = _trigPanel.Status(status, statusProblem);"));
+        Assert.True(Body("private void RefreshTriggerStatus(").Contains("var (text, problem) = _trigPanel.Status(status, statusProblem);"));
+    }
+
+    [Fact]
+    public void ClosingCountsATypedToken() =>
+        Assert.True(Dialog.Value.Contains(
+            "SettingsFields.TriggerUnsaved(_trigBindField.Box.Text, _trigPortField.Box.Text, _trigTokenField.Box.Text,"));
+
+    [Fact]
+    public void AnAppTickIsSavedThroughTriggerPermissions()
+    {
+        Assert.True(Dialog.Value.Contains("box.CheckedChanged += (_, _) => { if (!_trigPermSyncing) SetTriggerPermission(box, id, name, box.Checked); };"));
+        var set = Body("private void SetTriggerPermission(");
+        Assert.True(set.Contains("var outcome = TriggerPermissions.Set(_settings.WebTriggerApps, id, name, allow, _settings.Save);"));
+        Assert.True(set.Contains("_trigPermSyncing = true;"));
+        Assert.True(set.Contains("try { box.Checked = outcome.Allowed; }"));
+        Assert.True(set.Contains("SetShown(_trigPermRetry, !outcome.Committed);"));
+        Assert.True(Dialog.Value.Contains("_trigPermRetry.Click += (_, _) => _trigPermRetryAction?.Invoke();"));
+    }
+
+    [Fact]
+    public void TheSecretFieldsFollowTheStoresAnswerAndStayMasked()
+    {
+        foreach (var call in new[] { "SecretSave.Save(_token.Text, _ => true, TokenStore.Save)", "TokenStore.SaveServerPass),",
+                                     "_tokenError = SecretSave.Remove(TokenStore.Clear) ? \"\" : SecretSave.NotRemoved;",
+                                     "_serverError = SecretSave.Remove(TokenStore.ClearServerPass) ? \"\" : SecretSave.NotRemoved;" })
+            Assert.True(Dialog.Value.Contains(call), call);
+        var saved = Body("private static void SecretSaved(");
+        Assert.True(saved.Contains("if (saved) box.Clear();"));
+        Assert.True(saved.Contains("setError(saved ? \"\" : SecretSave.NotSaved);"));
+        Assert.False(saved.Contains(".Text"));                         // never reads (or shows) what was typed
+        Assert.False(Dialog.Value.Contains("UseSystemPasswordChar = false"));
+        Assert.Equal(3, Dialog.Value.All("UseSystemPasswordChar = true;").Count());
+    }
+
+    private static CSharpSource Source(string name) =>
+        CSharpSource.Read(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!, name));
+
+    /// <summary>Back up all and Restore all start their pickers in Documents\JB Theatre Tools only as a hint.</summary>
+    [Fact]
+    public void BothBackupPickersTakeTheirFolderAsAHint()
+    {
+        foreach (var (file, start) in new[] { ("MainForm.cs", "private bool RestoreAll("), ("BackupDialogs.cs", "private async Task BackUpAsync(") })
+        {
+            var body = Source(file).Member(start);
+            Assert.True(body != null, start);
+            Assert.True(body!.Contains("InitialDirectory = PickerFolder.Hint(BackupResults.DocumentsFolder) ?? \"\","), file);
+            Assert.False(body.Contains("Directory.CreateDirectory("), file);
+        }
     }
 }

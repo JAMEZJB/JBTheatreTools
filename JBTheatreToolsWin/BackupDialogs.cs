@@ -394,10 +394,10 @@ internal sealed class BackupAllDialog : Form
 
     private async Task BackUpAsync()
     {
-        Directory.CreateDirectory(BackupResults.DocumentsFolder);
+        // Only where the picker starts (made inside PickerFolder.Hint's own try): when it can't be made, it opens anyway.
         using var dlg = new SaveFileDialog
         {
-            Title = "Back up all apps", FileName = SuiteBackup.BundleFileName(), InitialDirectory = BackupResults.DocumentsFolder,
+            Title = "Back up all apps", FileName = SuiteBackup.BundleFileName(), InitialDirectory = PickerFolder.Hint(BackupResults.DocumentsFolder) ?? "",
             Filter = "JB Theatre Tools backup (*.jbtt-backup)|*.jbtt-backup", DefaultExt = SuiteBackup.BundleExt, AddExtension = true,
             OverwritePrompt = true,
         };
@@ -591,6 +591,8 @@ internal sealed class RestoreAllDialog : Form
         buttons.Controls.Add(_cancel);
         buttons.Controls.Add(_checkAgain);
         _checkAgain.Click += (_, _) => { RefreshOpen(); UpdateState(); };
+        // Coming back to the window reads the open apps and the reason to wait afresh, as Check Again does.
+        Activated += (_, _) => { if (!_busy) { RefreshOpen(); UpdateState(); } };
         _restore.Click += async (_, _) => await RunAsync();
         _cancel.Click += (_, _) => { if (!_busy) Close(); };
         // No AcceptButton: Enter presses only the focused button (in the passphrase field it does nothing).
@@ -636,16 +638,15 @@ internal sealed class RestoreAllDialog : Form
         }
         _list.Fit();
         _restoreSecrets.Visible = _run.HasSecrets && !_done;
-        // On the review: whenever the run will need it. On the results: whenever Try Again will (an open protected app
-        // included), not only after a refused passphrase.
-        _pass.Visible = _done ? _run.AsksPassphraseAgain : _run.NeedsPassphrase;
-        var lockedWhy = _locked();
-        bool locked = lockedWhy != null;
-        if (locked && !_done) _error.Text = lockedWhy!;
-        _error.Visible = _error.Text.Length > 0;
+        // Everything else is the run's answer (RestoreAllRun.Present), with the reason to wait read afresh.
+        var screen = _run.Present(_done, _pass.Box.Text, _locked());
+        _pass.Visible = screen.Passphrase;
+        _error.Text = screen.Error;
+        _error.Visible = screen.Error.Length > 0;
         _note.Visible = !_done;
-        _checkAgain.Visible = !_done && _rows.Any(r => r.Part.Open);
-        _restore.Enabled = !locked && _run.Ready(_pass.Box.Text);
+        _checkAgain.Visible = screen.CheckAgain;
+        _restore.Visible = screen.Action;
+        _restore.Enabled = screen.ActionEnabled;
         _options.PerformLayout();
     }
 
@@ -656,7 +657,6 @@ internal sealed class RestoreAllDialog : Form
         _reader.Visible = true;
         BackupResults.Show(_reader, _run.Lines, BackupResults.RestoreWords, null);
         _restore.Text = "Try Again";
-        _restore.Visible = _run.CanTryAgain;
         _cancel.Text = "Done";
         _busy = false;
         _cancel.Enabled = true;
@@ -666,15 +666,8 @@ internal sealed class RestoreAllDialog : Form
 
     private async Task RunAsync()
     {
-        // Show lock, or a damaged claude.json read afresh: nothing is restored, and the review says why.
-        if (_locked() is { } why)
-        {
-            _error.Text = why;
-            _error.Visible = true;
-            _restore.Enabled = false;
-            return;
-        }
-        _error.Text = "";
+        // Show lock, or a damaged claude.json read afresh: nothing is restored, and the window says why.
+        if (_locked() != null) { UpdateState(); return; }
         string? pass = _pass.Box.Text.Length > 0 ? _pass.Box.Text : null;
         // Cleared at every attempt, whatever it comes to: the typed passphrase is never kept to make a button work.
         _pass.Box.Text = "";
@@ -715,7 +708,6 @@ internal sealed class RestoreAllDialog : Form
         var result = await _run.RunAsync(pass, fx);
         _busy = false;
         _cancel.Enabled = _checkAgain.Enabled = true;
-        _error.Text = _run.PassError ?? "";
         if (result == RestoreAllRun.Result.Refused && !_done)
         {
             // Nothing ran this time: the review stays, with the error under the field.

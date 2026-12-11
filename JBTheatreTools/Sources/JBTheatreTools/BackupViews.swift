@@ -138,9 +138,10 @@ final class BackupAllModel: ObservableObject {
     @Published var error: String?
     let launcherSecrets: Int
 
-    init(targets: [BackupTarget]) {
+    /// `launcherSecrets`: how many passwords the launcher has saved (nil: counted in the Keychain, without reading any).
+    init(targets: [BackupTarget], launcherSecrets: Int? = nil) {
         rows = targets.map { Row(target: $0) }
-        launcherSecrets = KeychainLauncherSecrets().present().count
+        self.launcherSecrets = launcherSecrets ?? KeychainLauncherSecrets().present().count
     }
 
     var checking: Bool { rows.contains { $0.probe == nil } }
@@ -194,6 +195,22 @@ final class BackupAllModel: ObservableObject {
         try? FileManager.default.createDirectory(at: SuiteBackup.documentsFolder, withIntermediateDirectories: true)
         panel.directoryURL = SuiteBackup.documentsFolder
         guard panel.runModal() == .OK, let dest = panel.url else { return }
+        await backUp(to: dest, version: version, prefs: UserDefaults.standard,
+                     secrets: Self.launcherSecrets(includeSecrets: includeSecrets, includeLauncher: includeLauncher, access: access))
+    }
+
+    /// What the launcher's part reads its passwords through: with passwords and the launcher's own settings included,
+    /// the download passphrase as the window's `access` reads it (its copy, or one read now, but none after a refusal
+    /// this session); otherwise nothing is read at all. `saved`: whether one is saved (the Keychain's answer, without
+    /// reading it, unless a test gives its own).
+    static func launcherSecrets(includeSecrets: Bool, includeLauncher: Bool, access: PassphraseAccess,
+                                saved: () -> Bool = { ServerAuthStore.exists() }) -> KeychainLauncherSecrets {
+        includeSecrets && includeLauncher ? .window(access, saved: saved) : KeychainLauncherSecrets()
+    }
+
+    /// The backup itself, into `dest`, with the launcher's settings from `prefs` and its passwords from `secrets`.
+    func backUp(to dest: URL, version: String, prefs: LauncherPrefs, secrets: LauncherSecrets) async {
+        guard canBackUp else { return }
         let chosen = rows.compactMap { r -> (target: BackupTarget, slot: BackupSlot)? in
             guard r.chosen, let slot = r.slot else { return nil }
             return (r.target, slot)
@@ -203,10 +220,9 @@ final class BackupAllModel: ObservableObject {
         phase = .running
         error = nil
         let pass = includeSecrets && !passphrase.isEmpty ? passphrase : nil
-        let secrets = includeSecrets && includeLauncher ? KeychainLauncherSecrets.window(access) : KeychainLauncherSecrets()
         do {
             let lines = try await SuiteBackup.backUpAll(
-                chosen, includeLauncher: includeLauncher, prefs: UserDefaults.standard, secrets: secrets,
+                chosen, includeLauncher: includeLauncher, prefs: prefs, secrets: secrets,
                 launcherVersion: version, includeSecrets: includeSecrets, passphrase: pass, dest: dest,
                 progress: { id, msg in Task { @MainActor in self.progress[id] = msg } })
             passphrase = ""
@@ -437,6 +453,15 @@ final class RestoreAllModel: ObservableObject {
     @Published var lines: [SuiteBackupLine] = []
     /// Apps (and the launcher) whose restore has finished one way or another — Try Again re-runs only the rest.
     private(set) var finished = Set<String>()
+    /// Apps that answered "passphrase" although their part of the backup says its passwords aren't protected: from then
+    /// on they need one like a protected part.
+    private(set) var askedForPassphrase = Set<String>()
+
+    /// The line of an app whose restore a passphrase stopped (nothing of it changed), and of every part a run stopped
+    /// that way didn't reach. All are tried again by Try Again. The same words as Windows (`RestoreAllRun`).
+    static let wrongPassphraseLine = "Not restored: wrong passphrase."
+    static let passphraseNeededLine = "Not restored: it needs the passphrase."
+    static let stoppedLine = "Not restored: stopped."
 
     /// `infos`: what each app's file says about itself, read with the backup off the main thread; a file missing from it
     /// is read here. `isOpen`: whether an installed app is running (the real check unless a test gives its own).
@@ -492,10 +517,12 @@ final class RestoreAllModel: ObservableObject {
         rows.contains { $0.include && $0.info.hasSecrets } || (includeLauncher && launcherInfo?.hasSecrets == true)
     }
     /// The next run will open passwords locked with the passphrase: an app it will really restore, or the launcher's own
-    /// settings while they are still to do, with saved passwords restored.
+    /// settings while they are still to do, with saved passwords restored; or it will restore an app that has already
+    /// asked for the passphrase (whatever its part of the backup says).
     var needsPassphrase: Bool {
-        restoreSecrets && (rows.contains { step($0).restores && $0.info.protected }
-                           || (launcherPending && launcherInfo?.protected == true))
+        (restoreSecrets && (rows.contains { step($0).restores && $0.info.protected }
+                            || (launcherPending && launcherInfo?.protected == true)))
+            || rows.contains { step($0).restores && askedForPassphrase.contains($0.id) }
     }
     var canRestore: Bool {
         (includeLauncher || rows.contains { $0.include }) && (!needsPassphrase || !passphrase.isEmpty)
@@ -521,6 +548,31 @@ final class RestoreAllModel: ObservableObject {
     var asksPassphraseAgain: Bool { canTryAgain && (needsPassphrase || passError != nil) }
     /// Try Again can be pressed (show lock aside): the passphrase is typed when the next run needs it.
     var tryAgainReady: Bool { !(needsPassphrase && passphrase.isEmpty) }
+
+    /// What the sheet shows in the phase it is in. The same on Windows (`RestoreAllRun.Present`).
+    struct Screen: Equatable {
+        /// The passphrase field (with the refused passphrase's message under it).
+        var passphraseField: Bool
+        /// Restore (Try Again on the results) is there.
+        var action: Bool
+        var actionEnabled: Bool
+        /// Check Again is there: it reads the open apps and the reason to wait afresh.
+        var checkAgain: Bool
+        /// Why restoring waits now (show lock, or a damaged claude.json), or nil.
+        var note: String?
+    }
+
+    /// The sheet's state with `locked` the reason to wait now (nil: none). The reason is shown on the results too, with
+    /// Check Again, so a Try Again that waits says why; it goes as soon as it no longer holds.
+    func screen(locked: String?) -> Screen {
+        let results = phase == .done
+        let action = !results || canTryAgain
+        return Screen(passphraseField: results ? asksPassphraseAgain : needsPassphrase,
+                      action: action,
+                      actionEnabled: action && locked == nil && (results ? tryAgainReady : canRestore),
+                      checkAgain: locked != nil || (!results && rows.contains { $0.open }),
+                      note: locked)
+    }
 
     /// Show lock, or a damaged claude.json read afresh: nothing is restored (the sheet's note and button follow).
     func run(state: AppState) async {
@@ -577,9 +629,25 @@ final class RestoreAllModel: ObservableObject {
             phase = .running("Restoring \(name)\u{2026}")
             let outcome = await fx.restoreApp(row.file, target.slots, pass, restoreSecrets)
             if case .passphrase(_, let message) = outcome {
-                // Nothing changed for this app: stay on the sheet with the error under the field.
+                // Nothing changed for this app: the error shows under the field, which it needs from now on.
+                askedForPassphrase.insert(row.id)
                 passError = message
-                phase = lines.isEmpty ? .choosing : .done
+                if lines.isEmpty {   // nothing ran: the choice stays
+                    phase = .choosing
+                    return
+                }
+                // The results say what became of it and of every part not reached: each waits for Try Again.
+                setLine(SuiteBackupLine(id: row.id, name: name, state: .retry,
+                                        detail: [pass == nil ? Self.passphraseNeededLine : Self.wrongPassphraseLine]))
+                for later in rows[(idx + 1)...] where ![.finished, .notChosen].contains(step(later)) {
+                    setLine(SuiteBackupLine(id: later.id, name: later.catalogApp?.name ?? later.app.name, state: .retry,
+                                            detail: [Self.stoppedLine]))
+                }
+                if launcherPending {
+                    setLine(SuiteBackupLine(id: SuiteBackup.launcherId, name: SuiteBackup.launcherName, state: .retry,
+                                            detail: [Self.stoppedLine]))
+                }
+                phase = .done
                 return
             }
             fx.log("restore \(row.id): \(outcome)")
@@ -601,6 +669,17 @@ struct RestoreAllView: View {
     @EnvironmentObject var state: AppState
     @StateObject var model: RestoreAllModel
     @Environment(\.dismiss) private var dismiss
+
+    /// The model's answer, with show lock and a damaged claude.json read as they are now.
+    private var screen: RestoreAllModel.Screen {
+        model.screen(locked: state.installsLockedNote(showLock: "Restoring waits until show lock is off."))
+    }
+
+    /// Check Again: the open apps and the reason to wait, read afresh.
+    private func checkAgain() {
+        model.refreshOpen()
+        _ = state.installLockReason()
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -656,22 +735,19 @@ struct RestoreAllView: View {
         if model.hasSecrets {
             Toggle("Restore saved passwords", isOn: $model.restoreSecrets).font(JBFont.body)
         }
-        if model.needsPassphrase { passphraseField }
+        let screen = screen
+        if screen.passphraseField { passphraseField }
         Text("Each app's current settings are copied first; Undo is in that app's Settings \u{2192} Settings backup.")
             .font(JBFont.small).foregroundStyle(Color.jbText2).fixedSize(horizontal: false, vertical: true)
-        if let note = state.installsLockedNote(showLock: "Restoring waits until show lock is off.") {
-            Text(note).font(JBFont.small).foregroundStyle(Color.jbInfo)
-        }
+        if let note = screen.note { Text(note).font(JBFont.small).foregroundStyle(Color.jbInfo) }
         Spacer(minLength: 0)
         HStack {
-            if model.rows.contains(where: { $0.open }) {
-                Button("Check Again") { model.refreshOpen() }.buttonStyle(.jbSecondary)
-            }
+            if screen.checkAgain { Button("Check Again") { checkAgain() }.buttonStyle(.jbSecondary) }
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(.jbSecondary).keyboardShortcut(.cancelAction)
             Button("Restore") { Task { await model.run(state: state) } }
                 .buttonStyle(.jbPrimary)
-                .disabled(!model.canRestore || state.installsLocked)
+                .disabled(!screen.actionEnabled)
         }
     }
 
@@ -688,13 +764,16 @@ struct RestoreAllView: View {
         ListPanel {
             ForEach(model.lines) { l in BackupResultRow(line: l, words: BackupWords.restore(l), detail: BackupWords.detail(l)) }
         }
-        if model.asksPassphraseAgain { passphraseField }
+        let screen = screen
+        if screen.passphraseField { passphraseField }
+        if let note = screen.note { Text(note).font(JBFont.small).foregroundStyle(Color.jbInfo) }
         HStack {
+            if screen.checkAgain { Button("Check Again") { checkAgain() }.buttonStyle(.jbSecondary) }
             Spacer()
-            if model.canTryAgain {
+            if screen.action {
                 Button("Try Again") { Task { await model.run(state: state) } }
                     .buttonStyle(.jbSecondary)
-                    .disabled(!model.tryAgainReady || state.installsLocked)
+                    .disabled(!screen.actionEnabled)
             }
             Button("Done") { dismiss() }.buttonStyle(.jbPrimary).keyboardShortcut(.defaultAction)
         }

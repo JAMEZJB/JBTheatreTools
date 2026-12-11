@@ -349,20 +349,140 @@ final class BackupInterruptTests: XCTestCase {
         }.joined(separator: "\n")
     }
 
-    func testTheCommandIsWiredToTheseSteps() throws {
+    // MARK: The command's own steps, with stand-ins (no app, no signal)
+
+    /// One Ctrl+C, whole: the first says it stops after the app running now and the command goes on; the second says
+    /// the unfinished backup was removed, removes the folder, and tells the command to exit now.
+    func testACtrlCIsDecidedSaidAndDoneInOne() {
+        let i = BackupInterrupt(folder: scratch)
+        var said: [String] = []
+        XCTAssertFalse(i.handle(say: { said.append($0) }))
+        XCTAssertTrue(i.flag.isCancelled)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: scratch.path))
+        XCTAssertTrue(i.handle(say: { said.append($0) }))
+        XCTAssertEqual(said, [i.notice(.stopSoon), i.notice(.exitNow)])
+        XCTAssertEqual(said[1], "Stopped. The unfinished backup was removed; no backup file was written.")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scratch.path))
+    }
+
+    private func plainTarget(_ id: String) -> BackupTarget {
+        BackupTarget(id: id, name: id.uppercased(), slots: [BackupSlot(installKey: id, version: "1.0.0", edition: nil,
+                                                                       executable: URL(fileURLWithPath: "/placeholder/\(id)"))])
+    }
+
+    /// A Ctrl+C while the apps are asked what they would save: nothing is backed up, and every part is listed as not
+    /// backed up — the apps already asked, those not asked yet, and the launcher's own settings.
+    func testACtrlCWhileTheAppsAreAskedListsEveryPartNotBackedUp() async {
+        let i = BackupInterrupt(folder: scratch)
+        var asked: [String] = []
+        var backedUp = false
+        let run = await SuiteBackup.backUpAllCLI([plainTarget("a"), plainTarget("b"), plainTarget("c")], includeLauncher: true,
+                                                 interrupt: i,
+                                                 probe: { t in
+                                                     asked.append(t.id)
+                                                     if t.id == "b" { _ = i.press() }   // Ctrl+C while b is asked
+                                                     return (t.slots[0], .ready(items: [], secretCount: 0))
+                                                 },
+                                                 backUp: { _ in backedUp = true; return [] })
+        XCTAssertEqual(asked, ["a", "b"])
+        XCTAssertFalse(backedUp)
+        XCTAssertEqual(run.stopped, "Stopped: backed up 0 of 4; no backup file was written.")
+        XCTAssertNil(run.error)
+        XCTAssertEqual(run.lines.map(\.id), ["a", "b", "c", SuiteBackup.launcherId])
+        for line in run.lines { XCTAssertEqual(line.state, .skipped); XCTAssertEqual(line.detail, [BackupInterrupt.notReached]) }
+    }
+
+    /// The apps that can't take part come first, then what the backup came to: written, stopped part-way by a Ctrl+C
+    /// (its lines, and how many were backed up), or failed (its error).
+    func testWhatTheBackupCameToIsSaid() async {
+        for kind in ["written", "stopped", "failed"] {
+            let i = BackupInterrupt(folder: scratch)
+            var given: [String] = []
+            let run = await SuiteBackup.backUpAllCLI([plainTarget("a"), plainTarget("b"), plainTarget("c")], includeLauncher: false,
+                                                     interrupt: i,
+                                                     probe: { t in
+                                                         switch t.id {
+                                                         case "a": return (nil, .failed("placeholder probe failure"))
+                                                         case "b": return (nil, .unsupported)
+                                                         default: return (t.slots[0], .ready(items: [], secretCount: 0))
+                                                         }
+                                                     },
+                                                     backUp: { chosen in
+                                                         given = chosen.map(\.target.id)
+                                                         let c = SuiteBackupLine(id: "c", name: "C", state: .ok, detail: [])
+                                                         switch kind {
+                                                         case "stopped":
+                                                             throw BackupStopped(lines: [SuiteBackupLine(id: "c", name: "C", state: .skipped, detail: [])],
+                                                                                 exported: 0)
+                                                         case "failed":
+                                                             throw NSError(domain: "placeholder", code: 1,
+                                                                           userInfo: [NSLocalizedDescriptionKey: "placeholder disk full"])
+                                                         default: return [c]
+                                                         }
+                                                     })
+            XCTAssertEqual(given, ["c"], kind)
+            XCTAssertEqual(run.lines.prefix(2).map { "\($0.id):\($0.state)" }, ["a:failed", "b:unsupported"], kind)
+            XCTAssertEqual(run.lines[0].detail, ["placeholder probe failure"])
+            XCTAssertEqual(run.lines.count, kind == "failed" ? 2 : 3, kind)
+            XCTAssertEqual(run.stopped, kind == "stopped" ? "Stopped: backed up 0 of 3; no backup file was written." : nil, kind)
+            XCTAssertEqual(run.error, kind == "failed" ? "placeholder disk full" : nil, kind)
+        }
+    }
+
+    /// Opening the backup: a second Ctrl+C waits for it while it goes (`isOpening`), whatever it comes to; a stop says
+    /// nothing was changed and ends with 130, any other failure ends with 4 and says why. The same as Windows.
+    func testOpeningTheBackupIsWaitedForAndSaysWhatItCameTo() {
+        struct NotABackup: LocalizedError { var errorDescription: String? { "placeholder: not a backup" } }
+        let backup = SuiteBundle.Opened(folder: scratch, manifest: SuiteBundleManifest(created: "", source: [:], launcherVersion: "1.0.0",
+                                                                                       apps: [], launcherFile: nil))
+        for kind in ["opened", "cancelled", "failed after a Ctrl+C", "failed"] {
+            let i = RestoreInterrupt(folder: scratch)
+            var openingWhileItRan = false
+            let result = i.open {
+                openingWhileItRan = i.isOpening
+                if kind != "opened" && kind != "failed" { _ = i.press() }
+                switch kind {
+                case "cancelled": throw CancellationError()
+                case "failed after a Ctrl+C", "failed": throw NotABackup()
+                default: return backup
+                }
+            }
+            XCTAssertTrue(openingWhileItRan, kind)
+            XCTAssertFalse(i.isOpening, kind)
+            switch (kind, result) {
+            case ("opened", .opened(let o)): XCTAssertEqual(o.folder, scratch)
+            case ("failed", .ended(let code, let message)):
+                XCTAssertEqual(code, 4)
+                XCTAssertEqual(message, "error: placeholder: not a backup")
+            case ("cancelled", .ended(let code, let message)), ("failed after a Ctrl+C", .ended(let code, let message)):
+                XCTAssertEqual(code, 130)
+                XCTAssertEqual(message, RestoreInterrupt.nothingChanged)
+            default: XCTFail("\(kind): \(result)")
+            }
+        }
+    }
+
+    /// The command's one-line hookups to the steps above (each tested there), read with comments taken out (`code`), so
+    /// a hookup that is only commented out fails. The steps inside the app run (its own process group, its result file,
+    /// placing the file) are tested by behaviour above.
+    func testTheCommandIsHookedToTheseSteps() throws {
         let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../Sources/JBTheatreTools").standardizedFileURL
         let cli = Self.code(try String(contentsOf: sources.appendingPathComponent("CLIBackup.swift"), encoding: .utf8))
-        for wired in ["BackupInterrupt(folder: scratch)", "SuiteBackup.probe(t, child: interrupt.child)",
-                      "passphrase: pass, dest: url, interrupt: interrupt)", "catch let stop as BackupStopped",
-                      "return BackupInterrupt.exitCode", "child: interrupt.child)", "if self.act(action) { exit(Self.exitCode) }",
-                      "interrupt.beginOpening()\n        do {\n            defer { interrupt.endOpening() }\n            opened = try SuiteBundle.open(",
-                      "child.stop()\n            beforeExit()\n            cleanUp()", "let tracked = child.files"] {
-            XCTAssertTrue(cli.contains(wired), "CLIBackup.swift no longer has: \(wired)")
-        }
-        let backup = Self.code(try String(contentsOf: sources.appendingPathComponent("SettingsBackup.swift"), encoding: .utf8))
-        for wired in ["child?.track(resultURL)\n        defer {", "guard try interrupt.place(move) else {"] {
-            XCTAssertTrue(backup.contains(wired), "SettingsBackup.swift no longer has: \(wired)")
+        for hook in ["let interrupt = BackupInterrupt(folder: scratch)\n            interrupt.install()\n            defer { interrupt.finish() }",
+                     "let run = await SuiteBackup.backUpAllCLI(targets, includeLauncher: !noLauncher, interrupt: interrupt,",
+                     "probe: { t in await SuiteBackup.probe(t, child: interrupt.child) },",
+                     "backUp: { chosen in try await SuiteBackup.backUpAll(chosen, includeLauncher: !noLauncher, prefs: prefs, secrets: secrets,",
+                     "passphrase: pass, dest: url, interrupt: interrupt) })",
+                     "stoppedMessage = run.stopped",
+                     "if let stoppedMessage {\n                fputs(\"\\(stoppedMessage)\\n\", stderr)\n                return BackupInterrupt.exitCode",
+                     "let interrupt = RestoreInterrupt(folder: scratch)\n        interrupt.install()\n        defer { interrupt.finish() }",
+                     "switch interrupt.open({ try SuiteBundle.open(url, scratchRoot: scratch, isCancelled: { interrupt.flag.isCancelled }) }) {",
+                     "case .ended(let exitCode, let message): fputs(\"\\(message)\\n\", stderr); return exitCode",
+                     "guard interrupt.beginRestoring() else {",
+                     "if self.handle(say: { fputs(\"\\n\\($0)\\n\", stderr) }) { exit(Self.exitCode) }",
+                     "child: interrupt.child)"] {
+            XCTAssertTrue(cli.contains(hook), "CLIBackup.swift no longer has: \(hook)")
         }
         XCTAssertFalse(Self.code("a() // b()").contains("b()"))
         XCTAssertTrue(Self.code("a(\"// b()\")").contains("b()"))

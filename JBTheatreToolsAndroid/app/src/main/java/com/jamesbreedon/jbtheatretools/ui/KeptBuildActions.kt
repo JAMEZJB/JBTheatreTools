@@ -26,13 +26,15 @@ class KeptBuildActions(
 ) {
     /** The repository's part (each call may touch the disk or Android's package list: called off the main thread). */
     interface Env {
-        /** Every kept build's record, oldest first. */
-        fun keptBuilds(): List<KeptBuild>
-        /** Deletes [record]'s build and record. */
+        /**
+         * The kept builds' records. Every write to one goes through it, under its one lock; a write that depends on
+         * whether the app is installed asks [isInstalled] there, at that moment.
+         */
+        val ledger: KeptLedger
+        /** Deletes [record]'s build and record, as the person asked (a retry: the app is already gone). */
         fun discard(record: KeptBuild)
-        /** A removal that was awaiting Android's answer has happened: the record becomes an ordinary retry. */
-        fun nowRemoved(record: KeptBuild): KeptBuild
         fun isInstalling(appId: String): Boolean
+        /** Whether the app is on the device NOW (a package lookup, never an earlier list). */
         fun isInstalled(appId: String): Boolean
         /** This process still listens for Android's answer to removing [appId]. */
         fun answerPending(appId: String): Boolean
@@ -48,35 +50,39 @@ class KeptBuildActions(
         /** A removal Android never answered that has happened after all: its retry sheet shows. */
         val removedAfterAll: ReinstallRetry?,
         val waiting: Map<String, String>,
-        val installedNow: Map<String, String?>,
+        /** Whether each app is installed: as the kept builds were sorted for an app that has one, else [reread]'s list. */
+        val installed: Map<String, Boolean>,
     )
 
     /**
-     * The retries the kept builds' records stand for, given what's installed now ([installedNow]). A build for an app
-     * installed again some other way is no longer needed (deleted); a removal Android never answered that has happened
-     * after all turns into an ordinary retry. Runs off the main thread.
+     * The retries the kept builds' records stand for. A build for an app installed again some other way is no longer
+     * needed (deleted); a removal Android never answered that has happened after all turns into an ordinary retry.
+     * Neither write trusts [installedNow] (the screen's list, taken a moment earlier: a second re-read may have run
+     * since, after Android removed the app): each record is sorted by a look at the device made under the ledger's
+     * lock, with the write ([KeptLedger.settle]). [installedNow] only fills in the apps with no kept build. Runs off
+     * the main thread.
      */
     fun reread(installedNow: Map<String, String?>): Reread {
         val retries = LinkedHashMap<String, ReinstallRetry>()
         var removedAfterAll: ReinstallRetry? = null
-        // A record that couldn't be written is among these too (the repository keeps it), so a re-read never drops it.
-        val review = KeptLedger.review(env.keptBuilds(), { installedNow[it] != null }, env::isInstalling)
+        // A record that couldn't be written is among these too (the ledger keeps it), so a re-read never drops it.
+        val settled = env.ledger.settle(env::isInstalled, env::isInstalling)
+        val review = settled.review
         // Its own install is running: keep whatever the screen already shows for it.
         for (appId in review.running) state.value.reinstallRetries[appId]?.let { retries[appId] = it }
-        for (record in review.discard) env.discard(record)
         for (record in review.offered) ReinstallRetry.of(record, env.appOf(record.appId))?.let { retries[record.appId] = it }
         for (record in review.nowRemoved) {
-            val now = env.nowRemoved(record)
-            ReinstallRetry.of(now, env.appOf(now.appId))?.let {
-                retries[now.appId] = it
+            ReinstallRetry.of(record, env.appOf(record.appId))?.let {
+                retries[record.appId] = it
                 removedAfterAll = it
             }
         }
+        val installed = installedNow.mapValues { it.value != null } + settled.installed
         val at = env.now()
         val waiting = retries.mapNotNull { (id, retry) ->
-            KeptLedger.waitingHint(retry.record, installedNow[id] != null, env.answerPending(id), at)?.let { id to it }
+            KeptLedger.waitingHint(retry.record, installed[id] == true, env.answerPending(id), at)?.let { id to it }
         }.toMap()
-        return Reread(retries, removedAfterAll, waiting, installedNow)
+        return Reread(retries, removedAfterAll, waiting, installed)
     }
 
     /**
@@ -89,7 +95,7 @@ class KeptBuildActions(
         keptWaiting = r.waiting,
         confirmDeleteKept = s.confirmDeleteKept?.let { open ->
             val id = open.request.app.id
-            r.retries[id]?.takeIf { it.awaitingRemoval && r.installedNow[id] != null }
+            r.retries[id]?.takeIf { it.awaitingRemoval && r.installed[id] == true }
         },
         retrySheet = r.removedAfterAll ?: s.retrySheet?.let { open -> r.retries[open.request.app.id] },
     )
@@ -110,37 +116,37 @@ class KeptBuildActions(
     }
 
     /**
-     * The warning's Delete. Looked at again first: the build is deleted only while its removal still awaits Android's
-     * answer (its record on disk says so) AND the app is still installed. Otherwise (the app went meanwhile, or the
-     * answer came) the sheet closes and the screen re-reads instead: nothing is deleted.
+     * The warning's Delete. Looked at again first, in the same step as the delete and under the ledger's lock
+     * ([KeptLedger.discardIfAwaiting]): the build is deleted only while its removal still awaits Android's answer (its
+     * record on disk says so) AND the app is still installed. Otherwise (the app went meanwhile, or the answer came)
+     * the sheet closes and the screen re-reads instead: nothing is deleted.
      */
     suspend fun confirmDelete() {
         val retry = state.value.confirmDeleteKept ?: return
         state.update { it.copy(confirmDeleteKept = null) }
         val appId = retry.request.app.id
         if (env.isInstalling(appId)) return
-        val stillWaiting = withContext(io) {
-            env.keptBuilds().any { it.appId == appId && it.fileName == retry.record.fileName && it.awaitingRemoval } &&
-                env.isInstalled(appId)
-        }
-        if (!stillWaiting) {
+        val deleted = withContext(io) { env.ledger.discardIfAwaiting(retry.record, env::isInstalled) }
+        if (!deleted) {
             env.refresh()
             return
         }
-        deleteNow(retry)
+        offScreen(appId)
     }
 
     fun cancelDelete() = state.update { it.copy(confirmDeleteKept = null) }
 
+    /** A retry's Delete (the app is already gone, so no dialog is left to answer): off the screen, then off the disk. */
     private fun deleteNow(retry: ReinstallRetry) {
-        val appId = retry.request.app.id
-        state.update { it.copy(
-            reinstallRetries = it.reinstallRetries - appId,
-            keptWaiting = it.keptWaiting - appId,
-            retrySheet = it.retrySheet?.takeIf { r -> r.request.app.id != appId },
-        ) }
+        offScreen(retry.request.app.id)
         scope.launch(io) { env.discard(retry.record) }
     }
+
+    private fun offScreen(appId: String) = state.update { it.copy(
+        reinstallRetries = it.reinstallRetries - appId,
+        keptWaiting = it.keptWaiting - appId,
+        retrySheet = it.retrySheet?.takeIf { r -> r.request.app.id != appId },
+    ) }
 
     /**
      * A new downgrade of [app] isn't started while an earlier removal of it still waits for Android's answer: its

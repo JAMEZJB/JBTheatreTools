@@ -152,23 +152,161 @@ public sealed class ReleaseDownloadTests : IDisposable
         AssertEarlierBundleIntact();
     }
 
+    /// <summary>An earlier copy goes back whole or not at all: while a different file holds one of its names, none of it
+    /// goes back (never the earlier asset beside someone else's SHA256SUMS), and the new file the killed run placed is
+    /// still taken back. Once the name is free, all of it goes back.</summary>
     [Fact]
-    public void AnEarlierFileThatWentBackIsNeverTakenForANewOneNextTime()
+    public void AnEarlierCopyGoesBackWholeOrNotAtAll()
     {
         Directory.CreateDirectory(dir);
         // Killed after placing the new asset only; meanwhile something else has taken the name SHA256SUMS.
-        LeftoverStage(new[] { Asset, "SHA256SUMS", "SHA256SUMS.minisig" }, new[] { "SHA256SUMS", "SHA256SUMS.minisig" });
+        var stage = LeftoverStage(new[] { Asset, "SHA256SUMS", "SHA256SUMS.minisig" }, new[] { "SHA256SUMS", "SHA256SUMS.minisig" });
+        var previous = Path.Combine(stage, ".previous");
         File.WriteAllText(Path.Combine(dir, Asset), "new " + Asset);
         File.WriteAllText(Path.Combine(dir, "SHA256SUMS"), "placeholder, something else");
-        Assert.Empty(ReleaseDownload.Recover(dir));                   // kept: its SHA256SUMS can't go back yet
-        Assert.Equal("earlier " + Asset, Read(Asset));
-        Assert.Empty(ReleaseDownload.Recover(dir));                   // again: the earlier asset that went back stays
-        Assert.Equal("earlier " + Asset, Read(Asset));
+        var report = ReleaseDownload.Tidy(dir);
+        Assert.Empty(report.Removed);
+        var kept = Assert.Single(report.Kept);
+        Assert.False(kept.Blocks);
+        Assert.Contains($"{Asset}, SHA256SUMS, SHA256SUMS.minisig are still in {previous}", kept.Why);
+        Assert.Equal(new[] { "SHA256SUMS" }, FolderNames().Where(n => !n.StartsWith('.')));   // the new asset went, nothing came back
+        Assert.Equal("placeholder, something else", Read("SHA256SUMS"));
+        Assert.Equal(Three, Directory.GetFiles(previous).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+        Assert.Empty(ReleaseDownload.Recover(dir));                   // again: still nothing back, and no new file is taken
+        Assert.Equal(new[] { "SHA256SUMS" }, FolderNames().Where(n => !n.StartsWith('.')));
         File.Delete(Path.Combine(dir, "SHA256SUMS"));
         Assert.Single(ReleaseDownload.Recover(dir));
         Assert.Equal("earlier " + Asset, Read(Asset));
         Assert.Equal("earlier SHA256SUMS", Read("SHA256SUMS"));
         Assert.Equal("earlier SHA256SUMS.minisig", Read("SHA256SUMS.minisig"));
+    }
+
+    /// <summary>The advice a failed placement gives, followed: the new SHA256SUMS it placed couldn't be removed, and the
+    /// person then either puts the earlier copy back by hand (moved out of .previous, or copied, over that SHA256SUMS) or
+    /// does nothing; either way the next download tidies up (an earlier copy already back is taken for what it is,
+    /// never for a changed new file that blocks every later run) and goes ahead.</summary>
+    [Theory]
+    [InlineData("moved back")]
+    [InlineData("copied back")]
+    [InlineData("left as it was")]
+    public async Task AnEarlierCopyPutBackByHandIsTidiedUpAndTheNextRunWorks(string byHand)
+    {
+        SeedEarlierBundle();
+        // The signature can't be placed (move 6), and the new SHA256SUMS placed before it can't be removed (as when
+        // something holds it open): the journal stays, and so does the earlier copy, set aside.
+        var error = await Assert.ThrowsAnyAsync<IOException>(() => ReleaseDownload.RunAsync(dir, Asset, payload.Length, "Demo", "v1.2.0",
+            (name, dest) => { File.WriteAllBytes(dest, Release()[name]); return Task.CompletedTask; }, PublicKey,
+            move: FailingMove(6), delete: DeleteExcept("SHA256SUMS")));
+        var stage = Directory.GetDirectories(dir, ".download-*").Single();
+        var previous = Path.Combine(stage, ".previous");
+        Assert.True(File.Exists(Path.Combine(stage, ".placing")));
+        Assert.EndsWith($"The earlier copy of the files is in {previous}. Run the download again (it tidies up), or delete {stage} to discard the earlier copy.", error.Message);
+        Assert.Equal(new[] { "SHA256SUMS" }, FolderNames().Where(n => !n.StartsWith('.')));   // the new SHA256SUMS, alone
+        if (byHand != "left as it was")
+        {
+            foreach (var name in Three)
+            {
+                if (byHand == "moved back") File.Move(Path.Combine(previous, name), Path.Combine(dir, name), overwrite: true);
+                else File.Copy(Path.Combine(previous, name), Path.Combine(dir, name), overwrite: true);
+            }
+            Assert.Equal("earlier sums", Read("SHA256SUMS"));
+        }
+        var warnings = new List<string>();
+        var r = await Run(Release(), warn: warnings.Add);
+        Assert.Empty(warnings);
+        Assert.Equal(Three, FolderNames());                              // no staging folder is left behind
+        Assert.Equal(payload, File.ReadAllBytes(r.Path));
+        InstallManager.VerifyLocalFile(r.Path, Asset, r.Sums, "Demo", "v1.2.0", PublicKey);
+        Assert.Empty(ReleaseDownload.Tidy(dir).Kept);
+    }
+
+    /// <summary>A killed run from before the earlier copy was recorded (no record in its staging folder): an earlier file
+    /// copied back by hand is still known by its copy in .previous.</summary>
+    [Fact]
+    public void AnEarlierFileCopiedBackIsKnownByItsCopyInPrevious()
+    {
+        Directory.CreateDirectory(dir);
+        var stage = LeftoverStage(Three, new[] { "SHA256SUMS", "SHA256SUMS.minisig" });   // killed after placing the asset
+        Assert.False(File.Exists(Path.Combine(stage, ".earlier")));
+        File.Copy(Path.Combine(stage, ".previous", Asset), Path.Combine(dir, Asset));        // over the new asset, by hand
+        Assert.Equal(new[] { stage }, ReleaseDownload.Recover(dir));
+        Assert.Equal(new[] { Asset, "SHA256SUMS", "SHA256SUMS.minisig" }, FolderNames());
+        Assert.Equal("earlier " + Asset, Read(Asset));
+        Assert.Equal("earlier SHA256SUMS", Read("SHA256SUMS"));
+    }
+
+    /// <summary>A file under a placed name that is neither the new file nor the earlier copy is someone else's: the
+    /// earlier copy's record doesn't make it acceptable.</summary>
+    [Fact]
+    public async Task AFileThatIsNeitherTheNewNorTheEarlierCopyStillStopsTheRun()
+    {
+        SeedEarlierBundle();
+        await Assert.ThrowsAnyAsync<IOException>(() => ReleaseDownload.RunAsync(dir, Asset, payload.Length, "Demo", "v1.2.0",
+            (name, dest) => { File.WriteAllBytes(dest, Release()[name]); return Task.CompletedTask; }, PublicKey,
+            move: FailingMove(6), delete: DeleteExcept("SHA256SUMS")));
+        var stage = Directory.GetDirectories(dir, ".download-*").Single();
+        foreach (var name in Three) File.Move(Path.Combine(stage, ".previous", name), Path.Combine(dir, name), overwrite: true);
+        File.WriteAllText(Path.Combine(dir, "SHA256SUMS"), "placeholder, edited since");
+        var before = Snapshot();
+        var error = await Assert.ThrowsAsync<ReleaseDownload.EarlierRunNotTidiedException>(() => RunNoFetch());
+        Assert.Contains($"SHA256SUMS in {Path.GetFullPath(dir)} isn't what it placed any more", error.Message);
+        Assert.Equal(before, Snapshot());
+    }
+
+    /// <summary>Two staging folders left by two killed runs, B after A. A's earlier copy (v1's SHA256SUMS and signature)
+    /// waits for names that were someone else's when it was killed; B, killed part-way through placing v2, set those
+    /// someone-else files aside. They are undone newest first whatever order the folder lists them in, so the folder
+    /// ends as it was before B (the someone-else files), never v1's signature beside the someone-else SHA256SUMS. Made
+    /// the other way round (A the newer), nothing would go back without a mix: A stays, and B, which waits for it,
+    /// stays as it is and stops the next run.</summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task TwoLeftoversAreTidiedNewestFirstAndNeverMixed(bool bIsNewer, bool aListsFirst)
+    {
+        Directory.CreateDirectory(dir);
+        var a = Path.Combine(dir, ".download-" + (aListsFirst ? "0" : "f") + new string('a', 31));
+        var b = Path.Combine(dir, ".download-" + (aListsFirst ? "f" : "0") + new string('b', 31));
+        Directory.CreateDirectory(Path.Combine(a, ".previous"));
+        File.WriteAllText(Path.Combine(a, ".previous", "SHA256SUMS"), "v1 SHA256SUMS");
+        File.WriteAllText(Path.Combine(a, ".previous", "SHA256SUMS.minisig"), "v1 signature");
+        File.WriteAllText(Path.Combine(a, ".in-use"), "");
+        Directory.CreateDirectory(Path.Combine(b, ".previous"));
+        File.WriteAllText(Path.Combine(b, ".previous", "SHA256SUMS"), "placeholder, other SHA256SUMS");
+        File.WriteAllText(Path.Combine(b, ".previous", "SHA256SUMS.minisig"), "placeholder, other signature");
+        File.WriteAllText(Path.Combine(b, "SHA256SUMS.minisig"), New("SHA256SUMS.minisig"));   // not placed yet
+        File.WriteAllText(Path.Combine(b, ".placing"), Journal(Asset, "SHA256SUMS", "SHA256SUMS.minisig"));
+        File.WriteAllText(Path.Combine(b, ".in-use"), "");
+        File.WriteAllText(Path.Combine(dir, Asset), New(Asset));                 // B placed v2's asset and SHA256SUMS
+        File.WriteAllText(Path.Combine(dir, "SHA256SUMS"), New("SHA256SUMS"));
+        Directory.SetCreationTimeUtc(bIsNewer ? a : b, DateTime.UtcNow.AddHours(-2));
+        Directory.SetCreationTimeUtc(bIsNewer ? b : a, DateTime.UtcNow.AddHours(-1));
+        var before = Snapshot();
+        var report = ReleaseDownload.Tidy(dir);
+        if (bIsNewer)
+        {
+            Assert.Equal(new[] { b }, report.Removed);
+            var kept = Assert.Single(report.Kept);
+            Assert.Equal(a, kept.Stage);
+            Assert.False(kept.Blocks);
+            Assert.Equal(new[] { "SHA256SUMS", "SHA256SUMS.minisig" }, FolderNames().Where(n => !n.StartsWith('.')));
+            Assert.Equal("placeholder, other SHA256SUMS", Read("SHA256SUMS"));
+            Assert.Equal("placeholder, other signature", Read("SHA256SUMS.minisig"));
+            Assert.Equal("v1 SHA256SUMS", File.ReadAllText(Path.Combine(a, ".previous", "SHA256SUMS")));
+            Assert.Equal("v1 signature", File.ReadAllText(Path.Combine(a, ".previous", "SHA256SUMS.minisig")));
+        }
+        else
+        {
+            Assert.Empty(report.Removed);
+            Assert.Equal(before, Snapshot());
+            Assert.Equal(new[] { (a, false), (b, true) }, report.Kept.Select(k => (k.Stage, k.Blocks)));
+            Assert.Contains($"until the newer interrupted download in {a} has been tidied up", report.Kept[1].Why);
+            var error = await Assert.ThrowsAsync<ReleaseDownload.EarlierRunNotTidiedException>(() => RunNoFetch());
+            Assert.Contains(b, error.Message);
+            Assert.Equal(before, Snapshot());
+        }
     }
 
     private static bool IsLocked(string path)
@@ -515,8 +653,8 @@ public sealed class ReleaseDownloadTests : IDisposable
         Assert.StartsWith($"An earlier interrupted download in {Path.GetFullPath(dir)} couldn't be tidied up: ", error.Message);
         Assert.Contains(stage, error.Message);
         // …and says what to do with the earlier copy it set aside.
-        Assert.EndsWith($". Nothing was downloaded. The earlier copy of the files is in {Path.Combine(stage, ".previous")}: " +
-                        $"move them back by hand, or delete {stage} to discard them.", error.Message);
+        Assert.EndsWith($". Nothing was downloaded. The earlier copy of the files is in {Path.Combine(stage, ".previous")}. " +
+                        $"Run the download again (it tidies up), or delete {stage} to discard the earlier copy.", error.Message);
         Assert.Equal(before, Snapshot());
         Assert.Equal(Cli.ExitCode.Failed, Cli.CodeFor(error, downloading: true));   // non-zero, and not "worth a retry" (5)
         Assert.Empty(ReleaseDownload.Recover(dir));
@@ -775,7 +913,7 @@ public sealed class ReleaseDownloadTests : IDisposable
         Assert.Equal(payload, File.ReadAllBytes(Path.Combine(dir, Asset)));            // the new asset, alone
         Assert.False(File.Exists(Path.Combine(dir, "SHA256SUMS")));
         Assert.Contains($"nor remove the new {Asset} it had placed", error.Message);
-        Assert.EndsWith($"The earlier copy of the files is in {previous}: move them back by hand, or delete {stage} to discard them.", error.Message);
+        Assert.EndsWith($"The earlier copy of the files is in {previous}. Run the download again (it tidies up), or delete {stage} to discard the earlier copy.", error.Message);
         Assert.Equal(new[] { stage }, ReleaseDownload.Recover(dir));
         AssertEarlierBundleIntact();
     }

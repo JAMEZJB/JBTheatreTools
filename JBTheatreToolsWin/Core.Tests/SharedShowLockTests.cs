@@ -24,7 +24,7 @@ public sealed class SharedShowLockTests : IDisposable
         Interlocked.Increment(ref writes);
         return !refuse && ClaudeSettingsFile.SetSuiteShowLock(on, File_, onlyIfStamp: stamp);
     }, () => ClaudeSettingsFile.SuiteShowLock(File_), () => ClaudeSettingsFile.Stamp(File_),
-       isDamaged: () => ClaudeSettingsFile.IsDamaged(File_), replace: on => ClaudeSettingsFile.ReplaceDamaged(on, File_));
+       isDamaged: () => ClaudeSettingsFile.IsDamaged(File_), replace: () => ClaudeSettingsFile.ReplaceDamaged(File_));
 
     /// <summary>A damaged copy, written as every writer writes (a replace: a new file, so a new stamp).</summary>
     private void Damage() => SuiteBackup.AtomicWrite(File_, "{ damaged (placeholder)"u8.ToArray());
@@ -513,14 +513,16 @@ public sealed class SharedShowLockTests : IDisposable
         Assert.False(l.Pending);
         Assert.Equal(SharedShowLock.RetryOutcome.Failed, await l.RetryAsync());
         Assert.Equal(SharedShowLock.OffDamaged, l.Warning);
-        // Replaced (the person confirmed): a fresh file with the launcher's unlock, nothing waits.
-        var (result, kept) = await l.ReplaceDamagedAsync(false);
+        // Replaced (the person confirmed): a fresh file with show lock on (as the damaged file was taken), whatever the
+        // launcher's own lock; nothing waits, and the launcher takes the lock on from the file at once.
+        var (result, kept) = await l.ReplaceDamagedAsync();
         Assert.Equal(ClaudeSettingsFile.DamagedReplace.Replaced, result);
         Assert.StartsWith("claude.json.damaged-", kept);
         Assert.Null(l.Pending);
         Assert.False(l.Damaged);
         Assert.Null(l.Warning);
-        Assert.False(ClaudeSettingsFile.SuiteShowLock(File_));
+        Assert.True(ClaudeSettingsFile.SuiteShowLock(File_));
+        Assert.True(l.Activated(local: false));   // the unlocked launcher takes the file's lock on
         Assert.Equal("{ damaged (placeholder)", File.ReadAllText(Path.Combine(dir, kept!)));
     }
 
@@ -549,7 +551,7 @@ public sealed class SharedShowLockTests : IDisposable
         Assert.Null(l.Activated(local: true));   // the stale file gives nothing to take
         Assert.Equal(SharedShowLock.OnDamaged, l.Warning);
         Assert.False(l.RetryOnce());
-        Assert.Equal(ClaudeSettingsFile.DamagedReplace.Replaced, (await l.ReplaceDamagedAsync(true)).Result);
+        Assert.Equal(ClaudeSettingsFile.DamagedReplace.Replaced, (await l.ReplaceDamagedAsync()).Result);
         Assert.Null(l.Warning);
         Assert.True(ClaudeSettingsFile.SuiteShowLock(File_));
         var (state, d, _) = ClaudeSettingsFile.Load(File_);
@@ -565,7 +567,7 @@ public sealed class SharedShowLockTests : IDisposable
         Assert.False(l.Publish(true));
         Assert.True(l.Damaged);
         Seed(false);   // put right elsewhere before the person confirmed
-        Assert.Equal(ClaudeSettingsFile.DamagedReplace.NotDamaged, (await l.ReplaceDamagedAsync(true)).Result);
+        Assert.Equal(ClaudeSettingsFile.DamagedReplace.NotDamaged, (await l.ReplaceDamagedAsync()).Result);
         Assert.True(l.Pending);                // a Retry writes it as usual
         Assert.False(l.Damaged);
         Assert.Equal(SharedShowLock.OnFailed, l.Warning);
@@ -652,18 +654,21 @@ public sealed class SharedShowLockTests : IDisposable
 
     private static string ThisFile([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;
 
-    /// <summary>The window's "Replace Damaged File" reads the launcher's show lock only after the person has answered
-    /// (a web trigger press can turn it on while the dialog is open), and that value is what is written. Read with
-    /// comments taken out (<see cref="CSharpSource"/>), so a read that is only commented out fails.</summary>
+    /// <summary>The window's "Replace Damaged File" (a dialog: window code, so its source is read, comments taken out):
+    /// the question is the shared one and names no lock state; the file is read again once it is answered; the replace
+    /// never reads the launcher's own lock (the fresh file is always on); once replaced, the launcher takes the lock on
+    /// and says the shared words.</summary>
     [Fact]
-    public void ReplaceDamagedReadsTheLaunchersLockAfterTheDialog()
+    public void ReplaceDamagedAsksThenReplacesWithTheLockOnAndTheLauncherFollows()
     {
         var win = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
         var body = CSharpSource.Read(Path.Combine(win, "MainForm.cs")).Member("private async void ReplaceDamagedClaudeFile()")!;
-        int ask = body.IndexOf("HouseMessage.Ask(this,");
-        int read = body.IndexOf("bool on = _settings.ShowLock;");
-        int write = body.IndexOf("await _sharedLock.ReplaceDamagedAsync(on)");
-        Assert.True(ask >= 0 && read > ask && write > read, $"{ask} {read} {write}");
-        Assert.Single(body.All("_settings.ShowLock"));   // never read before the dialog as well
+        int ask = body.IndexOf("HouseMessage.Ask(this, \"Replace Claude's Damaged Settings File?\", ClaudeSettingsFile.ReplaceQuestion,");
+        int again = body.All("RefreshLockedApps(apply: false); if (!ClaudeFileDamaged) { ApplyLock(); return; }").Where(i => i > ask).DefaultIfEmpty(-1).First();
+        int write = body.IndexOf("var (result, kept) = await _sharedLock.ReplaceDamagedAsync();");
+        int follow = body.IndexOf("if (!Locked) SetShowLock(true, fromClaudeFile: true, by: \"Replace Damaged File\");");
+        int told = body.IndexOf("HouseMessage.Show(this, ClaudeSettingsFile.ReplacedMessage(kept ?? \"claude.json.damaged\"),");
+        Assert.True(ask >= 0 && again > ask && write > again && follow > write && told > follow, $"{ask} {again} {write} {follow} {told}");
+        Assert.Empty(body.All("_settings.ShowLock"));   // the launcher's lock isn't read for the replace
     }
 }

@@ -553,20 +553,16 @@ class LauncherRepository private constructor(private val context: Context) {
      */
     fun answerPending(catalogId: String): Boolean = listening.isListening(catalogId)
 
-    /** The kept builds on this device (each one's record), oldest first — any that couldn't be written included. */
-    fun keptBuilds(): List<KeptBuild> = ledger.all()
+    /**
+     * The kept builds' records on this device (any that couldn't be written included). The screen's re-read and the
+     * warning's Delete write through it, each under its one lock ([KeptLedger.settle], [KeptLedger.discardIfAwaiting]).
+     */
+    val keptLedger: KeptLedger get() = ledger
 
-    /** Deletes a kept build and its record (the retry was dismissed, or the app was installed some other way). */
+    /** Deletes a kept build and its record: the person's Delete of a retry (the app is already gone). */
     fun discardKept(record: KeptBuild) {
         ledger.discard(record)
         log.debug("reinstall", "${record.appId}: kept build ${record.fileName} deleted")
-    }
-
-    /** A removal Android never answered has happened after all: the kept build is now an ordinary retry. */
-    fun keptNowRemoved(record: KeptBuild): KeptBuild {
-        val now = ledger.nowRemoved(record)
-        log.log("reinstall ${record.appId}: removed after all; ${record.tag} is offered to install")
-        return now
     }
 
     /** Deletes a build handed to [SafeReinstall]'s device (and its record, if it had one). */
@@ -715,6 +711,7 @@ class LauncherRepository private constructor(private val context: Context) {
     private fun keptRecheck(app: CatalogApp): SafeReinstall.Recheck = KeptRecheck.forLauncher(
         app = app,
         client = client(),
+        route = route(),
         downloads = File(context.cacheDir, "downloads"),
         offline = { staged ->
             when (val r = ApkVerifier.checkSigningCert(context, staged.file)) {
@@ -962,27 +959,31 @@ class LauncherRepository private constructor(private val context: Context) {
         shouldCancel: () -> Boolean = { false },
     ) {
         val cache = File(context.cacheDir, "downloads")
-        val sumsAsset = release.assets.firstOrNull { it.name == "SHA256SUMS" }
-        val sigAsset = release.assets.firstOrNull { it.name == "SHA256SUMS.minisig" }
-        if (ListRule.mayGoWithoutList(lenient, release.tagName) && (sumsAsset == null || sigAsset == null)) {
-            // A hand-picked older full release that predates the signed checksum list: still only the suite's own build
-            // installs — its signing certificate must be the suite's (and the package id the catalog's, checked after).
-            // A development build never goes without its list (a retry of a kept one asks the same: [KeptRecheck]).
-            when (val r = ApkVerifier.checkSigningCert(context, apk)) {
-                is ApkVerifier.Result.Failed -> throw IllegalStateException(r.reason)
-                else -> Unit
+        // The same rule a retry of a kept build asks ([KeptRecheck]): a published list is always checked.
+        when (ListRule.need(lenient, release.tagName, release)) {
+            ListRule.Need.WITHOUT_LIST -> {
+                // A hand-picked older full release that predates the signed checksum list: still only the suite's own
+                // build installs — its signing certificate must be the suite's (and the package id the catalog's,
+                // checked after). A development build never goes without its list.
+                when (val r = ApkVerifier.checkSigningCert(context, apk)) {
+                    is ApkVerifier.Result.Failed -> throw IllegalStateException(r.reason)
+                    else -> Unit
+                }
+                log.log("verify ${app.id} ${release.tagName}: $assetName — no signed checksums (a hand-picked version), suite cert ok")
+                return
             }
-            log.log("verify ${app.id} ${release.tagName}: $assetName — no signed checksums (a hand-picked version), suite cert ok")
-            return
+            ListRule.Need.NO_SUMS -> {
+                log.warn("verify", "${app.id} ${release.tagName}: the release has no SHA256SUMS, so $assetName cannot be checked; refused")
+                throw IllegalStateException("this release publishes no SHA256SUMS checksums")
+            }
+            ListRule.Need.NO_SIG -> {
+                log.warn("verify", "${app.id} ${release.tagName}: the release has no SHA256SUMS.minisig, so the manifest is unsigned; refused")
+                throw IllegalStateException("this release’s SHA256SUMS isn’t signed with the suite key")
+            }
+            ListRule.Need.LIST -> Unit
         }
-        if (sumsAsset == null) {
-            log.warn("verify", "${app.id} ${release.tagName}: the release has no SHA256SUMS, so $assetName cannot be checked; refused")
-            throw IllegalStateException("this release publishes no SHA256SUMS checksums")
-        }
-        if (sigAsset == null) {
-            log.warn("verify", "${app.id} ${release.tagName}: the release has no SHA256SUMS.minisig, so the manifest is unsigned; refused")
-            throw IllegalStateException("this release’s SHA256SUMS isn’t signed with the suite key")
-        }
+        val sumsAsset = release.assets.first { it.name == ListRule.SUMS }
+        val sigAsset = release.assets.first { it.name == ListRule.SIG }
         val t0 = System.currentTimeMillis()
         log.debug("verify", "${app.id} ${release.tagName}: checking $assetName (${apk.length()} bytes) against the signed SHA256SUMS")
 

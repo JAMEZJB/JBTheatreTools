@@ -145,6 +145,8 @@ extension LauncherSecrets {
 
 struct KeychainLauncherSecrets: LauncherSecrets {
     static let passphraseUnread = "The launcher's saved passphrase couldn't be read, so it isn't in this backup."
+    static let tokenUnread = "The launcher's saved GitHub token couldn't be read, so it isn't in this backup."
+    static let webTriggerUnread = "The launcher's saved web trigger token couldn't be read, so it isn't in this backup."
 
     /// The download passphrase as the window's `PassphraseAccess` already read it, so a backup never raises a second
     /// Keychain prompt (nor one after a refusal this session); nil: read here, once (the command line).
@@ -182,21 +184,40 @@ struct KeychainLauncherSecrets: LauncherSecrets {
 
     func readAll() -> (values: [String: String], unread: [String]) {
         Self.readAll(download: download, keychain: { ServerAuthStore.exists() ? ServerAuthStore.read() : .none }, others: {
-            var out: [String: String] = [:]
-            if TokenStore.exists(), let v = TokenStore.load() { out["githubToken"] = v }
-            if WebTriggerStore.exists(), let v = WebTriggerStore.load() { out["webTriggerToken"] = v }
-            return out
+            Self.saved([SavedSecret(name: "githubToken", unread: Self.tokenUnread, exists: TokenStore.exists, load: TokenStore.load),
+                        SavedSecret(name: "webTriggerToken", unread: Self.webTriggerUnread,
+                                    exists: WebTriggerStore.exists, load: WebTriggerStore.load)])
         })
     }
 
+    /// One saved password besides the download passphrase: whether one is saved (never reads it), and its value (nil:
+    /// macOS didn't hand it over, or it holds nothing usable).
+    struct SavedSecret {
+        let name: String
+        /// The line a backup carries when it is saved but couldn't be read.
+        let unread: String
+        let exists: () -> Bool
+        let load: () -> String?
+    }
+
+    /// The values of the saved passwords in `items`, and a line for each that is saved but couldn't be read: listed as
+    /// saved, so never left out of a backup without a word.
+    static func saved(_ items: [SavedSecret]) -> (values: [String: String], unread: [String]) {
+        var values: [String: String] = [:], unread: [String] = []
+        for item in items where item.exists() {
+            if let v = item.load(), !v.isEmpty { values[item.name] = v } else { unread.append(item.unread) }
+        }
+        return (values, unread)
+    }
+
     /// The download passphrase as already read (`download`), else as `keychain` reads it now, with the other saved
-    /// passwords (`others`).
+    /// passwords (`others`), and a line for each that couldn't be read.
     static func readAll(download: PassphraseRead?, keychain: () -> PassphraseRead,
-                        others: () -> [String: String]) -> (values: [String: String], unread: [String]) {
-        var out = others()
+                        others: () -> (values: [String: String], unread: [String])) -> (values: [String: String], unread: [String]) {
+        var (out, unread) = others()
         let part = downloadPart(download ?? keychain())
         if let v = part.value { out["downloadPassphrase"] = v }
-        return (out, part.unread)
+        return (out, part.unread + unread)
     }
     func write(_ values: [String: String]) throws {
         if let v = values["downloadPassphrase"], !v.isEmpty, !ServerAuthStore.save(v) {

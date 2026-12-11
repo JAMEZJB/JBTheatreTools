@@ -91,16 +91,13 @@ public sealed class AppSettings
     [System.Text.Json.Serialization.JsonIgnore] public bool LoadedFromFile { get; private set; }
 
     /// <summary>Written to a temp file, then moved over the old one: a crash mid-write can't leave a truncated file
-    /// (which would load as defaults — dropping show lock and holds, which the command line also reads).</summary>
-    public void Save()
+    /// (which would load as defaults — dropping show lock and holds, which the command line also reads). Committed, or
+    /// refused with the reason (logged here too): a caller whose change has consequences outside this window (show lock,
+    /// the web trigger and the apps it may open) acts on a refusal; one that doesn't need to may ignore the result.</summary>
+    public SaveResult Save()
     {
-        try
-        {
-            Directory.CreateDirectory(Dir);
-            var tmp = FilePath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(this));
-            File.Move(tmp, FilePath, overwrite: true);
-        }
-        catch { /* non-fatal */ }
+        var result = SettingsFileWrite.Write(Dir, FilePath, () => JsonSerializer.Serialize(this));
+        if (!result.Committed) Log.Write($"settings: not saved — {result.Reason}");
+        return result;
     }
 }

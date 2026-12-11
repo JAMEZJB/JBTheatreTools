@@ -128,7 +128,7 @@ class KeptRecheckWiringTest {
         routes["/repos/example/DMXTools/releases"] = Triple(200, "application/json", "[]".toByteArray())
         val staged = build("v1.2.0-dev.1")
         val anonymous = keepReason(recheck(GitHubClient.anonymous(base)).check(plan("v1.2.0-dev.1"), staged))
-        assertTrue(anonymous, anonymous.contains("suite passphrase") && anonymous.contains("Download access"))
+        assertTrue(anonymous, anonymous.contains("suite passphrase or a GitHub token") && anonymous.contains("Download access"))
         val withPassphrase = keepReason(recheck(GitHubClient.server(base, "placeholder passphrase")).check(plan("v1.2.0-dev.1"), staged))
         assertTrue(withPassphrase, withPassphrase.contains("once its release is listed again"))
         val noFeed = keepReason(recheck(null).check(plan("v1.2.0-dev.1"), staged))

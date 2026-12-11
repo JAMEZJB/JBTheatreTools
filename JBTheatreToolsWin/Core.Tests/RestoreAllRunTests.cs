@@ -18,6 +18,8 @@ public sealed class RestoreAllRunTests
     {
         public HashSet<string> Open = new();
         public HashSet<string> Protected = new();
+        /// <summary>Apps that ask for the passphrase although their part says it isn't protected.</summary>
+        public HashSet<string> AsksAnyway = new();
         public bool LauncherProtected;
         public bool InstallWorks = true;
         public List<string> Restored = new();
@@ -31,7 +33,7 @@ public sealed class RestoreAllRunTests
             RestoreApp: (p, t, pass, secrets) =>
             {
                 (Passes.TryGetValue(p.Id, out var l) ? l : Passes[p.Id] = new()).Add(pass);
-                if (secrets && Protected.Contains(p.Id) && pass != Right)
+                if ((secrets && Protected.Contains(p.Id) || AsksAnyway.Contains(p.Id)) && pass != Right)
                     return Task.FromResult(new ImportOutcome(ImportState.Passphrase, new(), new(), false, pass != null,
                                                              "That passphrase doesn't open this backup."));
                 Restored.Add(p.Id);
@@ -157,7 +159,7 @@ public sealed class RestoreAllRunTests
         var fake = new Fake();
         var run = Run(fake, null, new PartSpec("a"), new PartSpec("b", Protected: true), new PartSpec("c"));
         Assert.Equal(RestoreAllRun.Result.Stopped, await run.RunAsync(Wrong, fake.Effects()));
-        Assert.Equal(new[] { "a:Ok" }, States(run));
+        Assert.Equal(new[] { "a:Ok", "b:Retry", "c:Retry" }, States(run));
         Assert.NotNull(run.PassError);
         Assert.True(run.CanTryAgain);
         Assert.True(run.AsksPassphraseAgain);
@@ -178,6 +180,119 @@ public sealed class RestoreAllRunTests
         Assert.Empty(run.Lines);
         Assert.NotNull(run.PassError);
         Assert.True(run.NeedsPassphrase);
+    }
+
+    /// <summary>A stop by a passphrase part-way lists the app it stopped at and every part it didn't reach (the
+    /// launcher's own settings included), each waiting for Try Again, which then restores them all.</summary>
+    [Theory]
+    [InlineData(Wrong)]
+    [InlineData(null)]
+    public async Task AStopByAPassphraseListsTheAppItStoppedAtAndTheRest(string? typed)
+    {
+        var fake = new Fake();
+        var run = Run(fake, false, new PartSpec("a"), new PartSpec("b", Protected: true), new PartSpec("c"),
+                      new PartSpec("d", Installed: false), new PartSpec("e", InList: false));
+        run.Parts[3].InstallFirst = false;
+        Assert.Equal(RestoreAllRun.Result.Stopped, await run.RunAsync(typed, fake.Effects()));
+        Assert.Equal(new[] { "a:Ok", "b:Retry", "c:Retry", "d:Retry", "e:Retry", SuiteBackup.LauncherId + ":Retry" }, States(run));
+        Assert.Equal(new[] { typed == null ? "Not restored: it needs the passphrase." : "Not restored: wrong passphrase." }, run.Lines[1].Detail);
+        Assert.All(run.Lines.Skip(2), l => Assert.Equal(new[] { "Not restored: stopped." }, l.Detail));
+        Assert.Equal(new[] { "a" }, fake.Restored);
+        Assert.Equal(0, fake.LauncherRestored);
+        Assert.True(run.AsksPassphraseAgain);
+        Assert.False(run.Ready(""));
+        Assert.Equal(RestoreAllRun.Result.Done, await run.RunAsync(Right, fake.Effects()));
+        Assert.Equal(new[] { "a:Ok", "b:Ok", "c:Ok", "d:Skipped", "e:Skipped", SuiteBackup.LauncherId + ":Ok" }, States(run));
+        Assert.Equal(new[] { "a", "b", "c" }, fake.Restored);
+        Assert.False(run.CanTryAgain);
+    }
+
+    /// <summary>An app that asks for the passphrase although its part of the backup says its passwords aren't protected:
+    /// from then on the field is shown and Restore waits for it, on the review (nothing ran yet) and on the results
+    /// (after a partial success). Never Restore with an empty passphrase and no field.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnAppThatAsksForAPassphraseItsPartDoesntShowGetsTheField(bool afterAnother)
+    {
+        var fake = new Fake { AsksAnyway = { "b" } };
+        var run = afterAnother ? Run(fake, null, new PartSpec("a"), new PartSpec("b")) : Run(fake, null, new PartSpec("b"));
+        Assert.False(run.NeedsPassphrase);
+        Assert.False(run.Present(false, "", null).Passphrase);
+        var result = await run.RunAsync(null, fake.Effects());
+        Assert.Equal(afterAnother ? RestoreAllRun.Result.Stopped : RestoreAllRun.Result.Refused, result);
+        Assert.NotNull(run.PassError);
+        var screen = run.Present(afterAnother, "", null);
+        Assert.True(screen.Passphrase);
+        Assert.False(screen.ActionEnabled);
+        Assert.Contains(run.PassError!, screen.Error);
+        Assert.True(run.Present(afterAnother, Right, null).ActionEnabled);
+        // Not when it won't be restored.
+        run.Parts.Last().Chosen = false;
+        Assert.False(run.NeedsPassphrase);
+        run.Parts.Last().Chosen = true;
+        Assert.Equal(RestoreAllRun.Result.Done, await run.RunAsync(Right, fake.Effects()));
+        Assert.Contains("b", fake.Restored);
+        Assert.False(run.NeedsPassphrase);
+        Assert.False(run.Present(true, "", null).Passphrase);
+    }
+
+    // ── The window's state ───────────────────────────────────────────────────────────────────────
+
+    /// <summary>Show lock (or a damaged claude.json) coming on while the results wait for Try Again: the reason is shown
+    /// there too, with Check Again, and Try Again waits; once it is off again, the reason goes and Try Again can be
+    /// pressed. A plain retry, a protected one and one after a refused passphrase.</summary>
+    [Theory]
+    [InlineData("plain")]
+    [InlineData("protected")]
+    [InlineData("refused")]
+    public async Task AReasonToWaitIsShownOnTheResultsAndGoesWhenItClears(string kind)
+    {
+        const string why = "placeholder: show lock is on";
+        var fake = new Fake { Open = { "a" } };
+        var run = kind == "refused"
+            ? Run(fake, null, new PartSpec("z"), new PartSpec("a", Protected: true))
+            : Run(fake, null, new PartSpec("a", Protected: kind == "protected"));
+        if (kind == "refused") fake.Open.Clear();
+        Assert.NotEqual(RestoreAllRun.Result.Refused, await run.RunAsync(kind == "refused" ? Wrong : Right, fake.Effects()));
+        var typed = kind == "plain" ? "" : Right;
+        var passError = run.PassError;
+        Assert.Equal(kind == "refused", passError != null);
+
+        var waiting = run.Present(true, typed, why);
+        Assert.True(waiting.Action);
+        Assert.False(waiting.ActionEnabled);
+        Assert.True(waiting.CheckAgain);
+        Assert.Equal(passError == null ? why : why + "\n" + passError, waiting.Error);
+        Assert.Equal(kind != "plain", waiting.Passphrase);
+
+        var clear = run.Present(true, typed, null);
+        Assert.True(clear.ActionEnabled);
+        Assert.False(clear.CheckAgain);
+        Assert.Equal(passError ?? "", clear.Error);                       // a refused passphrase's message stays
+        if (kind != "plain") Assert.False(run.Present(true, "", null).ActionEnabled);
+    }
+
+    /// <summary>On the review the reason shows while it holds and goes when it no longer does (never a stale one left
+    /// behind); Check Again is there for an open app or a reason to wait.</summary>
+    [Fact]
+    public void OnTheReviewTheReasonIsReadAfresh()
+    {
+        var fake = new Fake();
+        var run = Run(fake, null, new PartSpec("a"));
+        var waiting = run.Present(false, "", "placeholder: show lock is on");
+        Assert.Equal("placeholder: show lock is on", waiting.Error);
+        Assert.False(waiting.ActionEnabled);
+        Assert.True(waiting.CheckAgain);
+        var clear = run.Present(false, "", null);
+        Assert.Equal("", clear.Error);
+        Assert.True(clear.ActionEnabled);
+        Assert.True(clear.Action);
+        Assert.False(clear.CheckAgain);
+        run.Parts[0].Open = true;
+        Assert.True(run.Present(false, "", null).CheckAgain);
+        // The results offer nothing to press once nothing is left to do.
+        Assert.False(run.Present(true, "", null).Action);
     }
 
     // ── The launcher ─────────────────────────────────────────────────────────────────────────────
@@ -277,10 +392,12 @@ public sealed class RestoreAllRunTests
 
     private static string ThisFile([CallerFilePath] string path = "") => path;
 
-    /// <summary>The window runs through <see cref="RestoreAllRun"/>, clears the typed passphrase before each attempt goes
-    /// on, and shows the field and Try Again by the run's own answers.</summary>
+    /// <summary>The window's one-line hookups to <see cref="RestoreAllRun"/> (the decisions themselves are tested
+    /// above, through <see cref="RestoreAllRun.Present"/>): it clears the typed passphrase before each attempt goes on,
+    /// shows what Present answers with the reason to wait read afresh, reads again on coming back to it, and writes each
+    /// choice to the run. Read with comments taken out (<see cref="CSharpSource"/>).</summary>
     [Fact]
-    public void TheWindowIsWiredToTheRun()
+    public void TheWindowIsHookedToTheRun()
     {
         var win = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
         var src = CSharpSource.Read(Path.Combine(win, "BackupDialogs.cs"));
@@ -289,12 +406,18 @@ public sealed class RestoreAllRunTests
         int typed = run.IndexOf("string? pass = _pass.Box.Text.Length > 0 ? _pass.Box.Text : null; _pass.Box.Text = \"\";");
         int ran = run.IndexOf("await _run.RunAsync(pass, fx);");
         Assert.True(typed >= 0 && ran > typed, "the typed passphrase is cleared before the run");
+        Assert.True(run.IndexOf("if (_locked() != null) { UpdateState(); return; }") is >= 0 and var guard && guard < typed);
         var update = dialog.Member("private void UpdateState()")!;
-        Assert.True(update.Contains("_pass.Visible = _done ? _run.AsksPassphraseAgain : _run.NeedsPassphrase;"));
-        Assert.True(update.Contains("_restore.Enabled = !locked && _run.Ready(_pass.Box.Text);"));
-        Assert.True(dialog.Member("private void ShowResults()")!.Contains("_restore.Visible = _run.CanTryAgain;"));
-        foreach (var choice in new[] { "part.Chosen = box.Checked;", "part.InstallFirst = choice.SelectedIndex != 1;",
-                                       "_run.RestoreSecrets = _restoreSecrets.Checked;", "_run.LauncherChosen = _launcher.Checked;" })
-            Assert.True(dialog.Contains(choice), choice);
+        foreach (var hook in new[] { "var screen = _run.Present(_done, _pass.Box.Text, _locked());", "_pass.Visible = screen.Passphrase;",
+                                     "_error.Text = screen.Error;", "_checkAgain.Visible = screen.CheckAgain;",
+                                     "_restore.Visible = screen.Action;", "_restore.Enabled = screen.ActionEnabled;" })
+            Assert.True(update.Contains(hook), hook);
+        foreach (var hook in new[] { "part.Chosen = box.Checked;", "part.InstallFirst = choice.SelectedIndex != 1;",
+                                     "_run.RestoreSecrets = _restoreSecrets.Checked;", "_run.LauncherChosen = _launcher.Checked;",
+                                     "_checkAgain.Click += (_, _) => { RefreshOpen(); UpdateState(); };",
+                                     "Activated += (_, _) => { if (!_busy) { RefreshOpen(); UpdateState(); } };" })
+            Assert.True(dialog.Contains(hook), hook);
+        // A hook that is only commented out is gone.
+        Assert.False(CSharpSource.Parse("a(); // _restore.Visible = screen.Action;").Contains("_restore.Visible = screen.Action;"));
     }
 }

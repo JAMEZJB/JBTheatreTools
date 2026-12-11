@@ -139,7 +139,7 @@ The same features on every launcher (the few that don't apply to Android are mar
   `--download <id> --tag vX.Y.Z --asset <file name> --to <folder> [--json]`: any platform's build (a Windows exe from a
   Mac): a full release needs no passphrase, and a development build uses this launcher's saved token or suite passphrase (never printed); each is verified with the same rules before it
   reports success (a failure leaves the folder as it was; on Windows a second `--download` into the same folder waits,
-  then refuses, and one that finds an earlier interrupted download it can't tidy up stops and names its staging folder: the earlier copy of the files is in that folder's `.previous`, so move them back by hand, or delete the staging folder to discard them); `--json` answers `{"path","sums","sig","size","sha256"}`.
+  then refuses, and one that finds an earlier interrupted download it can't tidy up stops and names its staging folder: the earlier copy of the files is in that folder's `.previous`: run the download again (it tidies up, and an earlier copy you already put back by hand is recognised), or delete the staging folder to discard the earlier copy); `--json` answers `{"path","sums","sig","size","sha256"}`.
   `--edition light|full` picks a Light/Full app's edition for `--install`, `--install-file`, `--uninstall` and
   `--download` (default: its first). Every command exits with a fixed code (listed in `--help`: 0 ok, 2 usage, 3 no access, 4 not found, 5 download,
   6 rejected, 9 the app is open, …) and a one-line `error:` message. When the download server is busy the command exits 5

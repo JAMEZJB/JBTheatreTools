@@ -200,20 +200,60 @@ public sealed class LogFile : IDisposable
         catch { return new List<string>(); }
     }
 
-    /// <summary>Settings → Open Log: shows the file in Explorer (creating it if there is none yet).</summary>
-    public void Open()
+    /// <summary>The folder the log is in (Open Log's failure message names it).</summary>
+    public string Folder => Path.GetDirectoryName(FilePath) ?? "";
+
+    /// <summary>How Explorer is asked to show the file. Tests put a stand-in here (nothing is ever started).</summary>
+    public Action<System.Diagnostics.ProcessStartInfo> StartShell { get; set; } =
+        psi => System.Diagnostics.Process.Start(psi)?.Dispose();
+
+    /// <summary>Settings → Open Log (and the tray menu's): shows the file in Explorer, creating the folder and an empty file
+    /// if there are none yet. Null = Explorer was asked; otherwise a short reason it couldn't be, which is also logged.
+    /// Waits up to <paramref name="flushMs"/> for queued lines to reach the file first, so a window calls it off its own
+    /// thread.</summary>
+    public string? TryOpen(int flushMs = 5000)
     {
+        var step = OpenStep.Folder;
         try
         {
-            Flush();
-            if (!File.Exists(FilePath)) File.WriteAllText(FilePath, "");
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            Flush(flushMs);
+            Directory.CreateDirectory(Folder);
+            step = OpenStep.File;
+            // Never truncates: the writer may be creating the file at the same moment.
+            using (new FileStream(FilePath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) { }
+            step = OpenStep.Shell;
+            StartShell(new System.Diagnostics.ProcessStartInfo
             {
                 FileName = "explorer.exe", Arguments = $"/select,\"{FilePath}\"", UseShellExecute = true,
             });
+            return null;
         }
-        catch { /* best effort */ }
+        catch (Exception ex)
+        {
+            var reason = OpenFailureReason(ex, step);
+            Warn("log", $"Open Log failed: {reason} ({ex.GetType().Name}: {ex.Message})");
+            return reason;
+        }
     }
+
+    /// <summary>Open Log, where nobody needs the answer (the reason is still logged).</summary>
+    public void Open() => TryOpen();
+
+    /// <summary>Open Log's steps: make the folder, make the file, ask Explorer.</summary>
+    public enum OpenStep { Folder, File, Shell }
+
+    /// <summary>The short reason Open Log gives.</summary>
+    public static string OpenFailureReason(Exception ex, OpenStep step) => step switch
+    {
+        OpenStep.Shell => "Windows couldn't start File Explorer",
+        _ when ex is UnauthorizedAccessException => "Windows refused access to the log folder",
+        OpenStep.Folder => "the log folder isn't available",
+        _ when ex is IOException => "the log file couldn't be created",
+        _ => "something unexpected went wrong",
+    };
+
+    /// <summary>What Open Log says when it couldn't open the log.</summary>
+    public static string OpenFailedMessage(string reason, string folder) => $"Couldn't open the log: {reason}. It's in {folder}.";
 
     // ---- start-up header --------------------------------------------------------------------------------------
 
@@ -353,6 +393,9 @@ public static class Log
     public static void RegisterSecret(string? value) => Shared.Value.RegisterSecret(value);
     public static List<string> Tail(int count, string? filter = null) => Shared.Value.Tail(count, filter);
     public static void Open() => Shared.Value.Open();
+    /// <summary>Null = Explorer was asked to show the log; otherwise why it couldn't be (see <see cref="LogFile.TryOpen"/>).</summary>
+    public static string? TryOpen() => Shared.Value.TryOpen();
+    public static string Folder => Shared.Value.Folder;
     public static void Flush(int timeoutMs = 5000) => Shared.Value.Flush(timeoutMs);
     public static void WriteHeader(string mode, string version, IEnumerable<(string Name, string Value)> settings) =>
         Shared.Value.WriteHeader(mode, version, settings);

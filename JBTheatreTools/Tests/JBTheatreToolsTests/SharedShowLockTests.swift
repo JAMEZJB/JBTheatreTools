@@ -29,13 +29,13 @@ final class SharedShowLockTests: XCTestCase {
             return !self.refuse && ClaudeSettingsFile.setSuiteShowLock(on, at: url, onlyIfStamp: stamp)
         }, read: { ClaudeSettingsFile.suiteShowLock(at: url) }, stamp: { ClaudeSettingsFile.stamp(at: url) },
            isDamaged: { ClaudeSettingsFile.isDamaged(at: url) },
-           replace: { ClaudeSettingsFile.replaceDamaged(showLock: $0, at: url) })
+           replace: { ClaudeSettingsFile.replaceDamaged(at: url) })
     }
 
-    private func replaced(_ l: SharedShowLock, _ on: Bool) -> ClaudeSettingsFile.DamagedReplace {
+    private func replaced(_ l: SharedShowLock) -> ClaudeSettingsFile.DamagedReplace {
         var got: ClaudeSettingsFile.DamagedReplace?
         let done = expectation(description: "replace")
-        l.replaceDamaged(on) { got = $0; done.fulfill() }
+        l.replaceDamaged { got = $0; done.fulfill() }
         wait(for: [done], timeout: 10)
         return got ?? .failed
     }
@@ -416,13 +416,15 @@ final class SharedShowLockTests: XCTestCase {
         XCTAssertEqual(l.pending, false)
         XCTAssertEqual(retried(l), .failed)
         XCTAssertEqual(l.warning, SharedShowLock.offDamaged)
-        // Replaced (the person confirmed): a fresh file with the launcher's unlock, nothing waits.
-        guard case .replaced(let kept) = replaced(l, false) else { return XCTFail("not replaced") }
+        // Replaced (the person confirmed): a fresh file with show lock on (as the damaged file was taken), whatever the
+        // launcher's own lock; nothing waits, and the launcher takes the lock on from the file at once.
+        guard case .replaced(let kept) = replaced(l) else { return XCTFail("not replaced") }
         XCTAssertTrue(kept.hasPrefix("claude.json.damaged-"), kept)
         XCTAssertNil(l.pending)
         XCTAssertFalse(l.damaged)
         XCTAssertNil(l.warning)
-        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), false)
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true)
+        XCTAssertEqual(l.activated(local: false), true, "the unlocked launcher takes the file's lock on")
         XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent(kept)), Data("{ damaged (placeholder)".utf8))
     }
 
@@ -447,7 +449,7 @@ final class SharedShowLockTests: XCTestCase {
         XCTAssertNil(l.activated(local: true), "the stale file gives nothing to take")
         XCTAssertEqual(l.warning, SharedShowLock.onDamaged)
         XCTAssertFalse(l.retryQuick())
-        guard case .replaced = replaced(l, true) else { return XCTFail("not replaced") }
+        guard case .replaced = replaced(l) else { return XCTFail("not replaced") }
         XCTAssertNil(l.warning)
         XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true)
         guard case .document(let d) = ClaudeSettingsFile.load(at: file) else { return XCTFail("unreadable") }
@@ -460,7 +462,7 @@ final class SharedShowLockTests: XCTestCase {
         XCTAssertFalse(l.publish(true))
         XCTAssertTrue(l.damaged)
         try seed(false)   // put right elsewhere before the person confirmed
-        XCTAssertEqual(replaced(l, true), .notDamaged)
+        XCTAssertEqual(replaced(l), .notDamaged)
         XCTAssertEqual(l.pending, true, "a Retry writes it as usual")
         XCTAssertFalse(l.damaged)
         XCTAssertEqual(l.warning, SharedShowLock.onFailed)
@@ -533,20 +535,19 @@ final class SharedShowLockTests: XCTestCase {
         ok = true
     }
 
-    /// The window's "Replace Damaged File" reads the launcher's show lock only after the person has answered (a web
-    /// trigger press can turn it on while the alert is open), names no lock state in the question, and writes that
-    /// value. Read with comments taken out, so a read that is only commented out fails.
-    func testReplaceDamagedReadsTheLaunchersLockAfterTheAlert() throws {
-        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../Sources/JBTheatreTools").standardizedFileURL
-        let code = BackupInterruptTests.code(try String(contentsOf: sources.appendingPathComponent("AppState.swift"), encoding: .utf8))
-        let start = try XCTUnwrap(code.range(of: "func replaceDamagedClaudeFile() {"))
-        let end = try XCTUnwrap(code.range(of: "\n    }\n", range: start.upperBound..<code.endIndex))
-        let body = String(code[start.upperBound..<end.lowerBound])
-        let ask = try XCTUnwrap(body.range(of: "alert.runModal()")).lowerBound
-        let read = try XCTUnwrap(body.range(of: "let on = showLock")).lowerBound
-        let write = try XCTUnwrap(body.range(of: "sharedLock.replaceDamaged(on)")).lowerBound
-        XCTAssertTrue(ask < read && read < write)
-        XCTAssertEqual(body.components(separatedBy: "showLock").count - 1, 1, "the launcher's lock is read once, after the alert")
+    /// The window's "Replace Damaged File" (an NSAlert: window code, so its source is read, comments taken out): the
+    /// question is the shared one and names no lock state; the replace runs only after it is answered, never reads the
+    /// launcher's own lock (the fresh file is always on); once replaced, the launcher takes the lock on and says the
+    /// shared words.
+    func testReplaceDamagedAsksThenReplacesWithTheLockOnAndTheLauncherFollows() throws {
+        let body = try SwiftSource.read("AppState.swift").body(of: "func replaceDamagedClaudeFile() {")
+        try XCTAssertInOrder(body, ["alert.informativeText = ClaudeSettingsFile.replaceQuestion",
+                                    "guard alert.runModal() == .alertSecondButtonReturn else { return }",
+                                    "sharedLock.replaceDamaged { [weak self] result in",
+                                    "case .replaced(let kept):",
+                                    "if !self.showLock { self.setShowLock(true, fromClaudeFile: true",
+                                    "done.informativeText = ClaudeSettingsFile.replacedMessage(keptAs: kept)"])
+        let write = try XCTUnwrap(body.offset(of: "sharedLock.replaceDamaged {"))
+        XCTAssertFalse(String(body.code.prefix(write)).contains("showLock"), "the launcher's lock isn't read for the replace")
     }
 }

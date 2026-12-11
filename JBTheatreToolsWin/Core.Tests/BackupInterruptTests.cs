@@ -412,35 +412,128 @@ public sealed class BackupInterruptTests : IDisposable
 
     private static string ThisFile([CallerFilePath] string path = "") => path;
 
-    /// <summary>The command's steps, read with comments taken out (<see cref="CSharpSource"/>), so a step that is only
-    /// commented out fails.</summary>
+    // ── The command's own steps, with stand-ins (no app, no console event) ──────────────────────────
+
+    /// <summary>One Ctrl+C, whole: the first says it stops after the app running now and the command goes on; the
+    /// second says the unfinished backup was removed, removes the folder, and tells the command to exit now.</summary>
     [Fact]
-    public void TheCommandIsWiredToTheseSteps()
+    public void ACtrlCIsDecidedSaidAndDoneInOne()
+    {
+        using var i = new BackupInterrupt(_scratch);
+        var said = new List<string>();
+        Assert.False(i.Handle(said.Add));
+        Assert.True(i.IsCancelled);
+        Assert.True(Directory.Exists(_scratch));
+        Assert.True(i.Handle(said.Add));
+        Assert.Equal(new[] { i.Notice(CommandInterrupt.Action.StopSoon), i.Notice(CommandInterrupt.Action.ExitNow) }, said);
+        Assert.Equal("Stopped. The unfinished backup was removed; no backup file was written.", said[1]);
+        Assert.False(Directory.Exists(_scratch));
+    }
+
+    /// <summary>Ctrl+C is the command's from before its work starts until it has ended, whatever the work came to, and
+    /// the scratch folder goes once it has.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CtrlCIsTheCommandsOnlyWhileItRuns(bool fails)
+    {
+        using var i = new BackupInterrupt(_scratch);
+        var seen = new List<string>();
+        Task<int> Body()
+        {
+            seen.Add(Directory.Exists(_scratch) ? "ran in its folder" : "ran without its folder");
+            if (fails) throw new IOException("placeholder failure");
+            return Task.FromResult(7);
+        }
+        var run = i.RunAsync(Body, () => seen.Add("attached"), () => seen.Add("detached"));
+        if (fails) await Assert.ThrowsAsync<IOException>(() => run); else Assert.Equal(7, await run);
+        Assert.Equal(new[] { "attached", "ran in its folder", "detached" }, seen);
+        Assert.False(Directory.Exists(_scratch));
+    }
+
+    private static BackupTarget PlainTarget(string id) => new(id, id.ToUpperInvariant(), new[] { new BackupSlot(id, "1.0.0", null, "placeholder-" + id + ".exe") });
+
+    /// <summary>A Ctrl+C while the apps are asked what they would save: nothing is backed up, and every part is listed as
+    /// not backed up — the apps already asked, those not asked yet, and the launcher's own settings.</summary>
+    [Fact]
+    public async Task ACtrlCWhileTheAppsAreAskedListsEveryPartNotBackedUp()
+    {
+        using var i = new BackupInterrupt(_scratch);
+        var asked = new List<string>();
+        bool backedUp = false;
+        var run = await SuiteBackup.BackUpAllCliAsync(new[] { PlainTarget("a"), PlainTarget("b"), PlainTarget("c") }, true, i,
+            t =>
+            {
+                asked.Add(t.Id);
+                if (t.Id == "b") i.Press();   // Ctrl+C while b is asked
+                return Task.FromResult<(BackupSlot?, AppProbe)>((t.Slots[0], new AppProbe(AppProbeState.Ready, new(), 0, null)));
+            },
+            _ => { backedUp = true; return Task.FromResult(new List<BackupLine>()); });
+        Assert.Equal(new[] { "a", "b" }, asked);
+        Assert.False(backedUp);
+        Assert.Equal("Stopped: backed up 0 of 4; no backup file was written.", run.Stopped);
+        Assert.Null(run.Error);
+        Assert.Equal(new[] { "a", "b", "c", SuiteBackup.LauncherId }, run.Lines.Select(l => l.Id));
+        Assert.All(run.Lines, l => Assert.Equal((LineState.Skipped, BackupInterrupt.NotReached), (l.State, l.Detail.Single())));
+    }
+
+    /// <summary>The apps that can't take part come first, then what the backup came to: written, stopped part-way by a
+    /// Ctrl+C (its lines, and how many were backed up), or failed (its error).</summary>
+    [Theory]
+    [InlineData("written")]
+    [InlineData("stopped")]
+    [InlineData("failed")]
+    public async Task WhatTheBackupCameToIsSaid(string kind)
+    {
+        using var i = new BackupInterrupt(_scratch);
+        IReadOnlyList<(BackupTarget Target, BackupSlot Slot)>? given = null;
+        var run = await SuiteBackup.BackUpAllCliAsync(new[] { PlainTarget("a"), PlainTarget("b"), PlainTarget("c") }, false, i,
+            t => Task.FromResult<(BackupSlot?, AppProbe)>(t.Id switch
+            {
+                "a" => (null, new AppProbe(AppProbeState.Failed, new(), 0, "placeholder probe failure")),
+                "b" => (null, AppProbe.Unsupported()),
+                _ => (t.Slots[0], new AppProbe(AppProbeState.Ready, new(), 0, null)),
+            }),
+            chosen =>
+            {
+                given = chosen;
+                var c = new BackupLine("c", "C", LineState.Ok, new());
+                return kind switch
+                {
+                    "stopped" => throw new BackupStoppedException(new() { c with { State = LineState.Skipped } }, 0),
+                    "failed" => throw new IOException("placeholder disk full"),
+                    _ => Task.FromResult(new List<BackupLine> { c }),
+                };
+            });
+        Assert.Equal(new[] { "c" }, given!.Select(g => g.Target.Id));
+        Assert.Equal(new[] { "a:Failed", "b:Unsupported" }, run.Lines.Take(2).Select(l => $"{l.Id}:{l.State}"));
+        Assert.Equal("placeholder probe failure", run.Lines[0].Detail.Single());
+        Assert.Equal(kind == "failed" ? 2 : 3, run.Lines.Count);
+        Assert.Equal(kind == "stopped" ? "Stopped: backed up 0 of 3; no backup file was written." : null, run.Stopped);
+        Assert.Equal(kind == "failed" ? "placeholder disk full" : null, run.Error);
+    }
+
+    /// <summary>The command's one-line hookups to the steps above (each tested there), read with comments taken out
+    /// (<see cref="CSharpSource"/>), so a hookup that is only commented out fails. The steps inside the app run
+    /// (process group, result file, placing the file) are tested by behaviour above.</summary>
+    [Fact]
+    public void TheCommandIsHookedToTheseSteps()
     {
         var win = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
         var cli = CSharpSource.Read(Path.Combine(win, "CliBackup.cs"));
         var backUpAll = cli.Member("async Task<int> BackUpAllCommandAsync()")!;
-        // Ctrl+C is the command's from the moment the interrupt exists until the command ends.
-        Assert.True(backUpAll.Contains("using var interrupt = new BackupInterrupt(scratch); var onCancel = CtrlC(interrupt); Console.CancelKeyPress += onCancel;"));
-        Assert.True(backUpAll.Contains("finally { Console.CancelKeyPress -= onCancel; interrupt.CleanUp(); }"));
-        foreach (var wired in new[] { "SuiteBackup.ProbeAsync(t, interrupt.Child)", "interrupt: interrupt)", "catch (BackupStoppedException stop)",
-                                      "return BackupInterrupt.ExitCode;" })
-            Assert.True(backUpAll.Contains(wired), wired);
+        foreach (var hook in new[] { "using var interrupt = new BackupInterrupt(scratch); var onCancel = CtrlC(interrupt);",
+                                     "var run = await interrupt.RunAsync(() => SuiteBackup.BackUpAllCliAsync(targets, !noLauncher, interrupt,",
+                                     "t => SuiteBackup.ProbeAsync(t, interrupt.Child),",
+                                     "chosen => SuiteBackup.BackUpAllAsync(chosen, !noLauncher, prefs, secrets, version, includeSecrets, pass, file, interrupt: interrupt)),",
+                                     "() => Console.CancelKeyPress += onCancel, () => Console.CancelKeyPress -= onCancel);",
+                                     "if (run.Stopped != null) { Show(run.Lines); Console.Error.WriteLine(run.Stopped); return BackupInterrupt.ExitCode; }" })
+            Assert.True(backUpAll.Contains(hook), hook);
         Assert.True(cli.Contains("SuiteBackup.RestoreAppAsync(opened.PathOf(app.File), t.Slots, pass, !noSecrets, interrupt.Child)"));
         var ctrlC = cli.Member("private static ConsoleCancelEventHandler CtrlC(CommandInterrupt interrupt)")!;
-        Assert.True(ctrlC.Contains("e.Cancel = true; var action = interrupt.Press(); Console.Error.WriteLine(interrupt.Notice(action)); if (interrupt.Act(action)) Environment.Exit(RestoreInterrupt.ExitCode);"));
-
+        Assert.True(ctrlC.Contains("e.Cancel = true; if (interrupt.Handle(Console.Error.WriteLine)) Environment.Exit(CommandInterrupt.ExitCode);"));
+        // The app starts in a process group of its own (tested by behaviour on Windows only, above).
         var core = CSharpSource.Read(Path.Combine(win, "Core", "SuiteBackup.cs"));
-        var run = core.Member("public static async Task<CliRun> RunAsync(")!;
-        int group = run.IndexOf("if (OperatingSystem.IsWindows()) psi.CreateNewProcessGroup = true;");
-        int track = run.IndexOf("child?.Track(result);");
-        int start = run.IndexOf("RunTrackedAsync(psi, passphrase, result, timeout, child)");
-        Assert.True(group >= 0, "the app no longer starts in a process group of its own");
-        Assert.True(track > group && start > track, "the result file is tracked before the app starts");
-        Assert.True(run.Contains("finally { SuiteBackup.TryDelete(result); child?.Untrack(result); }"));
-        Assert.True(core.Member("public bool Act(Action action)")!.Contains("case Action.ExitNow: Child.Stop(); BeforeExit(); CleanUp(); return true;"));
-        Assert.True(core.Member("public void CleanUp()")!.Contains("extra.AddRange(Child.Files);"));
-        Assert.True(core.Member("public static void Write(string staging, string dest, CommandInterrupt? interrupt = null)")!
-            .Contains("else if (!interrupt.Place(() => File.Move(tmp, dest, overwrite: true))) throw new OperationCanceledException(interrupt.Token);"));
+        Assert.True(core.Member("public static async Task<CliRun> RunAsync(")!.Contains("if (OperatingSystem.IsWindows()) psi.CreateNewProcessGroup = true;"));
     }
 }

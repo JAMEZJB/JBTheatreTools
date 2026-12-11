@@ -76,7 +76,8 @@ class KeptRecheckTest {
         feed: KeptRecheck.Feed?,
         listsDevBuilds: Boolean = false,
         offline: (StagedBuild) -> Unit = {},
-    ) = KeptRecheck(app, offline, feed, { listsDevBuilds }, signer.publicKey) { log += it }
+        noFeed: KeptRecheck.NoFeed = KeptRecheck.NoFeed.of(DownloadAccess.Route.None),
+    ) = KeptRecheck(app, offline, feed, { listsDevBuilds }, noFeed, signer.publicKey) { log += it }
 
     private fun assertKept(verdict: SafeReinstall.Verdict, vararg says: String) {
         assertTrue("expected Keep, got $verdict", verdict is SafeReinstall.Verdict.Keep)
@@ -162,12 +163,21 @@ class KeptRecheckTest {
 
     // ── Development builds switched off before the retry ────────────────────
 
-    @Test fun aDevelopmentBuildIsStillCheckedAgainstItsListWithDevelopmentBuildsOff() {
+    /**
+     * The recheck has no say from the switch as it is now (it isn't one of [KeptRecheck]'s inputs), and none from the
+     * switch as it was when the build was kept: a record says it was off (the switch was turned off, or a record
+     * written before it was kept says nothing and reads as off), and the build is still found and checked against
+     * its own list.
+     */
+    @Test fun aDevelopmentBuildIsStillCheckedAgainstItsListWhateverItsRecordSaysOfDevelopmentBuilds() {
         val staged = build("v1.2.0-dev.1")
-        // The feed still lists it (a passphrase is saved): found whatever the switch says, and checked.
-        assertEquals(SafeReinstall.Verdict.Passed, recheck(feedFor(staged), listsDevBuilds = true).check(plan("v1.2.0-dev.1"), staged))
-        val other = recheck(feedFor(staged, listedSha = "0".repeat(64)), listsDevBuilds = true).check(plan("v1.2.0-dev.1"), staged)
-        assertTrue("its list was really read: expected Refused, got $other", other is SafeReinstall.Verdict.Refused)
+        for (switchWas in listOf(false, true)) {
+            val kept = plan("v1.2.0-dev.1").copy(devChannel = switchWas)
+            // The feed still lists it (a passphrase is saved): found whatever the switch said, and checked.
+            assertEquals("switch was $switchWas", SafeReinstall.Verdict.Passed, recheck(feedFor(staged), listsDevBuilds = true).check(kept, staged))
+            val other = recheck(feedFor(staged, listedSha = "0".repeat(64)), listsDevBuilds = true).check(kept, staged)
+            assertTrue("switch was $switchWas: its list was really read: expected Refused, got $other", other is SafeReinstall.Verdict.Refused)
+        }
     }
 
     @Test fun aDevelopmentBuildWhoseReleaseIsntListedNowIsNeverInstalledUnchecked() {
@@ -176,7 +186,7 @@ class KeptRecheckTest {
         // the passphrase, never the switch (it plays no part in finding the release).
         val feed = FakeFeed(listOf(release("v1.1.0", "DMXTools-1.1.0-android-arm64.apk")), emptyMap())
         val noPassphrase = recheck(feed, listsDevBuilds = false).check(plan("v1.2.0-dev.1"), staged)
-        assertKept(noPassphrase, "isn't one of DMX Tools's releases", "suite passphrase", "About, under Download access")
+        assertKept(noPassphrase, "isn't one of DMX Tools's releases", "suite passphrase or a GitHub token", "About, under Download access")
         // A feed that does list development builds and still hasn't this one: it has gone, and the line says so.
         val listed = recheck(feed, listsDevBuilds = true).check(plan("v1.2.0-dev.1"), staged)
         assertKept(listed, "isn't one of DMX Tools's releases", "once its release is listed again")
@@ -240,6 +250,70 @@ class KeptRecheckTest {
         val feed = feedFor(staged).apply { unreachable = true }
         assertKept(recheck(feed, listsDevBuilds = true).check(plan("v1.2.0-dev.1"), staged), "couldn't be reached", "another network")
         assertKept(recheck(null, listsDevBuilds = true).check(plan("v1.2.0-dev.1"), staged), "no release feed")
+    }
+
+    /** No feed at all: another network wouldn't help, so the line says what would, for the reason there's none. */
+    @Test fun withNoFeedTheAdviceFitsWhyThereIsNone() {
+        val staged = build("v1.2.0-dev.1")
+        fun reason(route: DownloadAccess.Route) =
+            (recheck(null, listsDevBuilds = true, noFeed = KeptRecheck.NoFeed.of(route)).check(plan("v1.2.0-dev.1"), staged) as SafeReinstall.Verdict.Keep).reason
+        val none = reason(DownloadAccess.Route.None)
+        assertTrue(none, none.contains("no download server is set") && none.contains("enter a GitHub token in About, under Download access"))
+        val token = reason(DownloadAccess.Route.Token)
+        assertTrue(token, token.contains("the saved GitHub token couldn't be read") && token.contains("enter the token again in About, under Download access"))
+        for (r in listOf(none, token)) {
+            assertTrue(r, r.contains("no release feed"))
+            assertFalse(r, r.contains("another network"))
+        }
+        // A full release still installs on its other checks.
+        assertEquals(SafeReinstall.Verdict.Passed, recheck(null, noFeed = KeptRecheck.NoFeed.of(DownloadAccess.Route.Token)).check(plan("v1.2.0"), build("v1.2.0")))
+    }
+
+    // ── what a release's assets leave a build: the first install and a retry ask the same ──
+
+    /**
+     * [ListRule.need] is what the launcher's verify acts on before a downgrade's first install (WITHOUT_LIST: the
+     * suite certificate only; NO_SUMS / NO_SIG: refused; LIST: the signed list), and what [KeptRecheck] acts on
+     * before a retry. Every case, through both: a published list is always checked, hand-picked or not, and a
+     * development build never goes without one.
+     */
+    @Test fun theFirstInstallAndARetryAskTheSameOfAReleasesList() {
+        var copy = 0
+        for (tag in listOf("v1.2.0", "v1.2.0-dev.1")) for (lenient in listOf(false, true)) {
+            for ((assets, expected) in listOf(
+                setOf("SHA256SUMS", "SHA256SUMS.minisig") to ListRule.Need.LIST,
+                setOf("SHA256SUMS") to if (lenient && tag == "v1.2.0") ListRule.Need.WITHOUT_LIST else ListRule.Need.NO_SIG,
+                setOf("SHA256SUMS.minisig") to if (lenient && tag == "v1.2.0") ListRule.Need.WITHOUT_LIST else ListRule.Need.NO_SUMS,
+                emptySet<String>() to if (lenient && tag == "v1.2.0") ListRule.Need.WITHOUT_LIST else ListRule.Need.NO_SUMS,
+            )) {
+                val case = "$tag lenient=$lenient assets=$assets"
+                val staged = build(tag, copy = ++copy)
+                val listed = feedFor(staged)
+                val release = ReleaseInfo(
+                    tagName = tag, prerelease = VersionCompare.isDev(tag),
+                    assets = listOf(ReleaseAsset(1, staged.assetName, 64)) +
+                        listOf(ReleaseAsset(2, "SHA256SUMS", 100), ReleaseAsset(3, "SHA256SUMS.minisig", 300)).filter { it.name in assets },
+                )
+                assertEquals(case, expected, ListRule.need(lenient, tag, release))
+                // The retry acts on the same answer.
+                val feed = FakeFeed(listOf(release), listed.bytes)
+                val verdict = recheck(feed, listsDevBuilds = true).check(plan(tag, lenient), staged)
+                when (expected) {
+                    ListRule.Need.LIST -> {
+                        assertEquals(case, SafeReinstall.Verdict.Passed, verdict)
+                        assertEquals(case, listOf("SHA256SUMS", "SHA256SUMS.minisig"), feed.fetched)
+                    }
+                    ListRule.Need.WITHOUT_LIST -> {
+                        assertEquals(case, SafeReinstall.Verdict.Passed, verdict)
+                        assertTrue(case, feed.fetched.isEmpty())
+                    }
+                    else -> {
+                        assertTrue("$case: expected Keep, got $verdict", verdict is SafeReinstall.Verdict.Keep)
+                        assertTrue(case, feed.fetched.isEmpty())
+                    }
+                }
+            }
+        }
     }
 
     @Test fun aListThatCantBeFetchedIsUnreachedNotUnread() {

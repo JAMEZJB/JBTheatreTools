@@ -496,7 +496,7 @@ final class SettingsFileLockTests: XCTestCase {
     func testReplacingADamagedFileKeepsItAndWritesAFreshOneWithClaudeOff() throws {
         let damaged = try seed("{ damaged (placeholder)")
         XCTAssertEqual(ClaudeSettingsFile.damagedName(for: file, at: Self.fixedNow), "claude.json.damaged-20261209T155221Z")
-        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow, warn: warnings.add),
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(at: file, now: Self.fixedNow, warn: warnings.add),
                        .replaced(keptAs: "claude.json.damaged-20261209T155221Z"))
         let kept = dir.appendingPathComponent("claude.json.damaged-20261209T155221Z")
         XCTAssertEqual(try Data(contentsOf: kept), damaged, "the damaged copy is kept as it was")
@@ -510,10 +510,10 @@ final class SettingsFileLockTests: XCTestCase {
         XCTAssertEqual(mode, 0o600)
         // Damaged again in the same second: the first copy is never overwritten.
         _ = try seed("{ damaged again (placeholder)")
-        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: false, at: file, now: Self.fixedNow, warn: warnings.add),
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(at: file, now: Self.fixedNow, warn: warnings.add),
                        .replaced(keptAs: "claude.json.damaged-20261209T155221Z-2"))
         XCTAssertEqual(try Data(contentsOf: kept), damaged)
-        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), false)
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true, "always show lock on, as the damaged file was taken")
         XCTAssertEqual(leftovers(), ["claude.json.damaged-20261209T155221Z", "claude.json.damaged-20261209T155221Z-2",
                                      "claude.json.lock"])
         XCTAssertEqual(warnings.all, [])
@@ -521,10 +521,10 @@ final class SettingsFileLockTests: XCTestCase {
 
     func testAReadableOrMissingFileIsNeverReplaced() throws {
         let readable = try seed()
-        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, warn: warnings.add), .notDamaged)
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(at: file, warn: warnings.add), .notDamaged)
         XCTAssertEqual(try Data(contentsOf: file), readable)
         try FileManager.default.removeItem(at: file)
-        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, warn: warnings.add), .notDamaged)
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(at: file, warn: warnings.add), .notDamaged)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         XCTAssertEqual(leftovers(), ["claude.json.lock"])
     }
@@ -533,13 +533,13 @@ final class SettingsFileLockTests: XCTestCase {
         let damaged = try seed("{ damaged (placeholder)")
         let held = try XCTUnwrap(SettingsFileLock.acquire(file, wait: 0, warn: warnings.add))
         let c = StepClock()
-        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, clock: c.clock, warn: warnings.add), .failed)
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(at: file, clock: c.clock, warn: warnings.add), .failed)
         SettingsFileLock.release(held)
         XCTAssertEqual(try Data(contentsOf: file), damaged)
         // The folder refuses new files: the fresh file is the first step, so nothing is linked, copied or moved.
         chmod(dir.path, 0o500)
         var linked = false
-        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, link: { _, _ in linked = true; errno = ENOTSUP; return -1 },
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(at: file, link: { _, _ in linked = true; errno = ENOTSUP; return -1 },
                                                          warn: warnings.add), .failed)
         chmod(dir.path, 0o700)
         XCTAssertFalse(linked)
@@ -555,7 +555,7 @@ final class SettingsFileLockTests: XCTestCase {
         let damaged = try seed("{ damaged (placeholder)")
         var seen: [String] = []
         let dir = self.dir!, file = self.file
-        let result = ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow, link: { src, dst in
+        let result = ClaudeSettingsFile.replaceDamaged(at: file, now: Self.fixedNow, link: { src, dst in
             XCTAssertEqual(try? Data(contentsOf: file), damaged, "still the damaged file")
             let tmp = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(".tmp") }
             XCTAssertEqual(tmp.count, 1, "the fresh file is written first")
@@ -582,14 +582,14 @@ final class SettingsFileLockTests: XCTestCase {
     func testTheKeptCopyIsAHardLinkWhereTheVolumeHasThemAndACopyWhereItDoesnt() throws {
         _ = try seed("{ damaged (placeholder)")
         let before = inode(file)
-        guard case .replaced(let kept) = ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow,
+        guard case .replaced(let kept) = ClaudeSettingsFile.replaceDamaged(at: file, now: Self.fixedNow,
                                                                             warn: warnings.add) else { return XCTFail("not replaced") }
         XCTAssertEqual(inode(dir.appendingPathComponent(kept)), before, "linked: the same file, nothing copied")
         XCTAssertNotEqual(inode(file), before, "claude.json is the fresh file")
 
         let damaged = try seed("{ damaged again (placeholder)")
         let old = inode(file)
-        let result = ClaudeSettingsFile.replaceDamaged(showLock: false, at: file, now: Self.fixedNow,
+        let result = ClaudeSettingsFile.replaceDamaged(at: file, now: Self.fixedNow,
                                                        link: { _, _ in errno = ENOTSUP; return -1 }, warn: warnings.add)
         XCTAssertEqual(result, .replaced(keptAs: "claude.json.damaged-20261209T155221Z-2"))
         let copied = dir.appendingPathComponent("claude.json.damaged-20261209T155221Z-2")
@@ -597,13 +597,13 @@ final class SettingsFileLockTests: XCTestCase {
         XCTAssertNotEqual(inode(copied), old, "a copy, not a link")
         let mode = (try FileManager.default.attributesOfItem(atPath: copied.path)[.posixPermissions] as? NSNumber)?.intValue
         XCTAssertEqual(mode, 0o600, "owner-only, as the file it copies")
-        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), false)
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true)
         XCTAssertEqual(warnings.all, [])
     }
 
     func testATakenNameIsNeverWrittenOverAndNoFreeNameChangesNothing() throws {
         let damaged = try seed("{ damaged (placeholder)")
-        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow,
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(at: file, now: Self.fixedNow,
                                                          link: { _, _ in errno = EEXIST; return -1 }, warn: warnings.add), .failed)
         XCTAssertEqual(try Data(contentsOf: file), damaged)
         XCTAssertEqual(leftovers(), ["claude.json.lock"], "the fresh temporary file is gone again")
@@ -616,7 +616,7 @@ final class SettingsFileLockTests: XCTestCase {
     /// copy, which is the same bytes). (A fresh file that can't be written: the test above.)
     func testAFailedKeepOrReplaceLeavesClaudeJsonAsItWas() throws {
         let damaged = try seed("{ damaged (placeholder)")
-        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow,
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(at: file, now: Self.fixedNow,
                                                          moveIntoPlace: { _, _ in errno = EBUSY; return -1 }, warn: warnings.add), .failed)
         XCTAssertEqual(try Data(contentsOf: file), damaged)
         XCTAssertTrue(ClaudeSettingsFile.isDamaged(at: file))
@@ -625,7 +625,7 @@ final class SettingsFileLockTests: XCTestCase {
 
         // No hard link here, and the damaged file can't be read to copy it.
         chmod(file.path, 0o000)
-        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow,
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(at: file, now: Self.fixedNow,
                                                          link: { _, _ in errno = ENOTSUP; return -1 }, warn: warnings.add), .failed)
         chmod(file.path, 0o600)
         XCTAssertEqual(try Data(contentsOf: file), damaged)
@@ -639,7 +639,7 @@ final class SettingsFileLockTests: XCTestCase {
     func testAFolderWhereClaudeJsonShouldBeIsLeftAsItIs() throws {
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
         try Data("x".utf8).write(to: file.appendingPathComponent("placeholder"))
-        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow, warn: warnings.add), .failed)
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(at: file, now: Self.fixedNow, warn: warnings.add), .failed)
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.appendingPathComponent("placeholder").path))
         XCTAssertEqual(leftovers(), ["claude.json.lock"])
         XCTAssertEqual(warnings.all.count, 1)
@@ -649,7 +649,7 @@ final class SettingsFileLockTests: XCTestCase {
     /// The doc's replace step, run by the Python reference as a second process, does what the launcher does.
     func testThePythonReferenceReplacesADamagedFileAsTheLauncherDoes() throws {
         let damaged = try seed("{ damaged (placeholder)")
-        let child = try PythonChild.start(["replace", file.path, "on", "20261209T155221Z"])
+        let child = try PythonChild.start(["replace", file.path, "20261209T155221Z"])
         defer { child.stop() }
         XCTAssertTrue(child.waitForExit(seconds: 30))
         let said = child.output()
@@ -662,7 +662,7 @@ final class SettingsFileLockTests: XCTestCase {
         XCTAssertEqual((d["apps"] as? [String: Any])?.count, 0)
         // And the launcher, on the next damage in the same second, takes the next name.
         _ = try seed("{ damaged again (placeholder)")
-        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(showLock: true, at: file, now: Self.fixedNow, warn: warnings.add),
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(at: file, now: Self.fixedNow, warn: warnings.add),
                        .replaced(keptAs: "claude.json.damaged-20261209T155221Z-2"))
     }
 
@@ -683,6 +683,226 @@ final class SettingsFileLockTests: XCTestCase {
         XCTAssertNotEqual(inode(kept), before, "a copy, not a link")
         XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), true)
         XCTAssertEqual(leftovers(), ["claude.json.damaged-20261209T155221Z", "claude.json.lock"])
+    }
+
+    // MARK: - every reading rule (docs/settings-file-lock.md, "Reading claude.json"), on both readers
+
+    /// Files a JSON parser might take but every reader of claude.json must take as damaged, and some it must still read.
+    /// (name, the file's text, readable?)
+    static let readingRules: [(String, String, Bool)] = {
+        func nest(_ n: Int) -> String {   // the top-level object is 1; n levels in all
+            #"{"schema": 1, "x": "# + String(repeating: "[", count: n - 1) + String(repeating: "]", count: n - 1) + "}"
+        }
+        return [
+            ("plain", #"{"schema": 1, "showLock": false, "apps": {"placeholder-app": {"showLock": false}}}"#, true),
+            ("NaN", #"{"schema": 1, "showLock": false, "x": NaN}"#, false),
+            ("Infinity", #"{"schema": 1, "showLock": false, "x": Infinity}"#, false),
+            ("-Infinity", #"{"schema": 1, "showLock": false, "x": -Infinity}"#, false),
+            ("1e400", #"{"schema": 1, "showLock": false, "x": 1e400}"#, false),
+            ("-1e400", #"{"schema": 1, "showLock": false, "x": -1e400}"#, false),
+            ("a 400-digit integer", #"{"schema": 1, "showLock": false, "x": "# + String(repeating: "9", count: 400) + "}", false),
+            ("1e-400 (rounds to 0)", #"{"schema": 1, "showLock": false, "x": 1e-400}"#, true),
+            ("1.7976931348623157e308", #"{"schema": 1, "showLock": false, "x": 1.7976931348623157e308}"#, true),
+            ("a name twice", #"{"schema": 1, "showLock": false, "showLock": false}"#, false),
+            ("a name twice, once escaped", #"{"schema": 1, "showLock": false, "showLock": false}"#, false),
+            ("a name twice, NFC and NFD", #"{"schema": 1, "showLock": false, "café": 1, "café": 2}"#, false),
+            ("a name twice in an app", #"{"schema": 1, "apps": {"placeholder-app": {"showLock": false, "showLock": true}}}"#, false),
+            ("an app twice", #"{"schema": 1, "apps": {"placeholder-app": {}, "placeholder-app": {}}}"#, false),
+            ("a name twice in an array's object", #"{"schema": 1, "x": [{"a": 1, "a": 1}]}"#, false),
+            ("the same name in two objects", #"{"schema": 1, "apps": {"a": {"showLock": true}, "b": {"showLock": true}}}"#, true),
+            ("a lone high surrogate", #"{"schema": 1, "x": "\ud800"}"#, false),
+            ("a lone low surrogate", #"{"schema": 1, "x": "\udc00 placeholder"}"#, false),
+            ("a reversed pair", #"{"schema": 1, "x": "\ude00\ud83d"}"#, false),
+            ("a lone surrogate in a name", #"{"schema": 1, "\ud800": 1}"#, false),
+            ("a surrogate pair", #"{"schema": 1, "x": "😀"}"#, true),
+            ("64 deep", nest(64), true),
+            ("65 deep", nest(65), false),
+            ("600 deep", nest(600), false),
+            ("apps null", #"{"schema": 1, "apps": null}"#, false),
+            ("apps an array", #"{"schema": 1, "apps": []}"#, false),
+            ("apps a string", #"{"schema": 1, "apps": "placeholder"}"#, false),
+            ("an app that is a number", #"{"schema": 1, "apps": {"placeholder-app": 5}}"#, false),
+            ("an app that is null", #"{"schema": 1, "apps": {"placeholder-app": null}}"#, false),
+            ("an app that is true", #"{"schema": 1, "apps": {"placeholder-app": true}}"#, false),
+            ("no apps", #"{"schema": 1}"#, true),
+        ]
+    }()
+
+    func testEveryReadingRule() throws {
+        for (what, text, readable) in Self.readingRules {
+            _ = try seed(text)
+            if case .document = ClaudeSettingsFile.load(at: file) { XCTAssertTrue(readable, what) } else { XCTAssertFalse(readable, what) }
+            XCTAssertEqual(ClaudeSettingsFile.isDamaged(at: file), !readable, what)
+            XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), readable ? false : nil, "\(what): damaged = no value (taken as on)")
+            XCTAssertEqual(InstallLock.reason(launcherLock: false, claude: file), readable ? nil : .damaged, what)
+            if !readable { XCTAssertNil(ClaudeSettingsFile.appShowLocks(at: file), what) }
+        }
+    }
+
+    /// A damaged file under any of these rules is never written over by an edit, and is replaced when asked.
+    func testAFileDamagedByAReadingRuleIsLeftAsItIsAndCanBeReplaced() throws {
+        for (what, text, readable) in Self.readingRules where !readable {
+            let before = try seed(text)
+            XCTAssertFalse(ClaudeSettingsFile.setAppShowLock("placeholder-new", true, at: file, warn: { _ in }), what)
+            XCTAssertEqual(try Data(contentsOf: file), before, what)
+            guard case .replaced(let kept) = ClaudeSettingsFile.replaceDamaged(at: file, warn: { _ in }) else {
+                XCTFail("\(what): not replaced"); continue
+            }
+            XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent(kept)), before, what)
+            try FileManager.default.removeItem(at: dir.appendingPathComponent(kept))
+        }
+    }
+
+    /// The doc's Python reference, run as a second process, takes every one of these files as the launcher does.
+    func testThePythonReferenceFollowsEveryReadingRuleAsTheLauncherDoes() throws {
+        var paths: [String] = []
+        for (i, (_, text, _)) in Self.readingRules.enumerated() {
+            let p = dir.appendingPathComponent("rule-\(i).json")
+            try Data(text.utf8).write(to: p)
+            paths.append(p.path)
+        }
+        let dangling = dir.appendingPathComponent("rule-dangling.json")
+        try FileManager.default.createSymbolicLink(atPath: dangling.path, withDestinationPath: dir.appendingPathComponent("nothing-here").path)
+        let linked = dir.appendingPathComponent("rule-linked.json")
+        try FileManager.default.createSymbolicLink(atPath: linked.path, withDestinationPath: paths[0])
+        paths += [dangling.path, linked.path, dir.appendingPathComponent("rule-missing.json").path]
+        let child = try PythonChild.start(["schema"] + paths)
+        defer { child.stop() }
+        XCTAssertTrue(child.waitForExit(seconds: 60))
+        let said = child.output().split(separator: "\n").map(String.init)
+        XCTAssertEqual(child.status, 0, said.joined(separator: "\n"))
+        let launcher = paths.map { path -> String in
+            switch ClaudeSettingsFile.load(at: URL(fileURLWithPath: path)) {
+            case .document: return "ok"
+            case .missing: return "missing"
+            case .unreadable: return "unreadable"
+            }
+        }
+        XCTAssertEqual(said, launcher)
+        XCTAssertEqual(Array(launcher.prefix(Self.readingRules.count)), Self.readingRules.map { $0.2 ? "ok" : "unreadable" })
+        XCTAssertEqual(Array(launcher.suffix(3)), ["unreadable", "ok", "missing"])
+    }
+
+    /// The doc's Python on Windows: a read refused on every try (another program has the file) is Busy after
+    /// BUSY_TRIES reads, never damaged, as the Windows launcher's reader (Core.Tests runs the same driver against it).
+    func testThePythonReferenceCallsAReadRefusedOnEveryTryBusy() throws {
+        _ = try seed()
+        let child = try PythonChild.start(["busy", file.path])
+        defer { child.stop() }
+        XCTAssertTrue(child.waitForExit(seconds: 30))
+        XCTAssertEqual(child.status, 0, child.output())
+        XCTAssertEqual(child.output().trimmingCharacters(in: .whitespacesAndNewlines), "busy 5")
+    }
+
+    // MARK: - links at claude.json
+
+    /// A link to nothing is damaged (show lock on), never "missing" (which a write would fill with a fresh file, through
+    /// the link); a link to a readable file is read; Replace refuses any link and leaves it as it is.
+    func testALinkToNothingIsDamagedAndReplaceNeverTouchesALink() throws {
+        let target = dir.appendingPathComponent("elsewhere.json")
+        try FileManager.default.createSymbolicLink(atPath: file.path, withDestinationPath: target.path)
+        guard case .unreadable(let why) = ClaudeSettingsFile.load(at: file) else { return XCTFail("a link to nothing read") }
+        XCTAssertTrue(why.contains("link"), why)
+        XCTAssertTrue(ClaudeSettingsFile.isDamaged(at: file))
+        XCTAssertEqual(InstallLock.reason(launcherLock: false, claude: file), .damaged)
+        XCTAssertFalse(ClaudeSettingsFile.setAppShowLock("placeholder-new", true, at: file, warn: warnings.add))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path), "nothing written through the link")
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(at: file, now: Self.fixedNow, warn: warnings.add), .failed)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: file.path), target.path, "the link is left")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+        XCTAssertTrue(warnings.all.last?.contains("is a link") == true, warnings.all.last ?? "")
+        // A link to a damaged file: refused too, and the file it points to is untouched.
+        let damaged = Data("{ damaged (placeholder)".utf8)
+        try damaged.write(to: target)
+        XCTAssertEqual(ClaudeSettingsFile.replaceDamaged(at: file, now: Self.fixedNow, warn: warnings.add), .failed)
+        XCTAssertEqual(try Data(contentsOf: target), damaged)
+        // A link to a readable file: read as that file.
+        try Data(#"{"schema": 1, "showLock": false}"#.utf8).write(to: target)
+        XCTAssertEqual(ClaudeSettingsFile.suiteShowLock(at: file), false)
+        XCTAssertEqual(leftovers(), ["claude.json.lock", "elsewhere.json"])
+    }
+
+    /// The doc's Python refuses to replace a link, as the launcher does.
+    func testThePythonReferenceRefusesToReplaceALink() throws {
+        let target = dir.appendingPathComponent("elsewhere.json")
+        let damaged = Data("{ damaged (placeholder)".utf8)
+        try damaged.write(to: target)
+        try FileManager.default.createSymbolicLink(atPath: file.path, withDestinationPath: target.path)
+        let child = try PythonChild.start(["replace", file.path, "20261209T155221Z"])
+        defer { child.stop() }
+        XCTAssertTrue(child.waitForExit(seconds: 30))
+        let said = child.output()
+        XCTAssertNotEqual(child.status, 0, said)
+        XCTAssertTrue(said.contains("is a link"), said)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: file.path), target.path)
+        XCTAssertEqual(try Data(contentsOf: target), damaged)
+        XCTAssertEqual(leftovers().filter { $0.contains("damaged-") }, [])
+    }
+
+    // MARK: - temporary files a crashed writer left
+
+    private func strayTemporaryFiles(oldAt old: Date, newAt new: Date) throws -> (old: [String], kept: [String]) {
+        let old_ = ["claude.json.placeholder1.tmp", ".claude.json.placeholder2.tmp"]
+        let kept = ["claude.json.placeholder3.tmp",          // new: maybe a writer at work
+                    "claude.json.damaged-20200101T000000Z",   // a kept copy, however old
+                    "other.json.placeholder.tmp",             // not claude.json's
+                    "claude.json.placeholder-folder.tmp",     // a folder
+                    "claude.json.placeholder-link.tmp"]       // a link
+        for n in old_ + kept.prefix(3) { try Data("placeholder".utf8).write(to: dir.appendingPathComponent(n)) }
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent(kept[3]), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: dir.appendingPathComponent(kept[4]).path, withDestinationPath: "nothing")
+        for n in old_ + [kept[1], kept[2], kept[3]] {
+            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: dir.appendingPathComponent(n).path)
+        }
+        try FileManager.default.setAttributes([.modificationDate: new], ofItemAtPath: dir.appendingPathComponent(kept[0]).path)
+        return (old_, kept)
+    }
+
+    func testAnEditAndAReplaceRemoveOnlyOldTemporaryFiles() throws {
+        _ = try seed()
+        let now = Date()
+        var (old, kept) = try strayTemporaryFiles(oldAt: now.addingTimeInterval(-2 * 24 * 3600), newAt: now.addingTimeInterval(-3600))
+        XCTAssertTrue(ClaudeSettingsFile.setAppShowLock("placeholder-new", true, at: file, warn: warnings.add))
+        XCTAssertEqual(leftovers(), (kept + ["claude.json.lock"]).sorted())
+        for n in old { XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent(n).path), n) }
+        // And the replace step does the same.
+        _ = try seed("{ damaged (placeholder)")
+        for n in kept { try? FileManager.default.removeItem(at: dir.appendingPathComponent(n)) }
+        (old, kept) = try strayTemporaryFiles(oldAt: now.addingTimeInterval(-2 * 24 * 3600), newAt: now.addingTimeInterval(-3600))
+        guard case .replaced(let copy) = ClaudeSettingsFile.replaceDamaged(at: file, warn: warnings.add) else { return XCTFail("not replaced") }
+        XCTAssertEqual(leftovers(), (kept + ["claude.json.lock", copy]).sorted())
+        XCTAssertEqual(warnings.all, [])
+    }
+
+    /// The doc's Python removes the same files the launcher does, by the same age.
+    func testThePythonReferenceRemovesTheSameTemporaryFiles() throws {
+        let now = Date(timeIntervalSince1970: 1_796_831_541)
+        let (_, kept) = try strayTemporaryFiles(oldAt: now.addingTimeInterval(-24 * 3600 - 1), newAt: now.addingTimeInterval(-24 * 3600 + 60))
+        let child = try PythonChild.start(["cleanup", file.path, String(now.timeIntervalSince1970)])
+        defer { child.stop() }
+        XCTAssertTrue(child.waitForExit(seconds: 30))
+        XCTAssertEqual(child.status, 0, child.output())
+        let python = leftovers()
+        XCTAssertEqual(python, kept.sorted())
+        // The launcher, on a fresh set at the same ages, leaves the same names.
+        for n in python { try? FileManager.default.removeItem(at: dir.appendingPathComponent(n)) }
+        _ = try strayTemporaryFiles(oldAt: now.addingTimeInterval(-24 * 3600 - 1), newAt: now.addingTimeInterval(-24 * 3600 + 60))
+        ClaudeSettingsFile.removeStaleTemporaryFiles(beside: file, now: now)
+        XCTAssertEqual(leftovers(), python)
+    }
+
+    // MARK: - replace damaged: the words
+
+    /// The question and the done message are the doc's words.
+    func testTheReplaceWordsAreTheDocs() throws {
+        let doc = try InstallLockTests.docText()
+        let done = ClaudeSettingsFile.replacedMessage(keptAs: "claude.json.damaged-20261209T155221Z")
+        XCTAssertTrue(done.hasPrefix("Show lock is on for apps, as it was while the file was damaged. Turn it off in the launcher when you're ready."))
+        XCTAssertTrue(done.hasSuffix("claude.json.damaged-20261209T155221Z."), done)
+        XCTAssertTrue(doc.contains("\"Show lock is on for apps, as it was while the file was damaged. Turn it off in the launcher when you're ready.\""))
+        XCTAssertTrue(ClaudeSettingsFile.replaceQuestion.contains("A new file will have show lock on for apps and Claude switched off."),
+                      ClaudeSettingsFile.replaceQuestion)
+        XCTAssertTrue(doc.contains("(\"A new file will have show lock on for apps and Claude switched off. …\")"))
     }
 
     // MARK: - the write itself
@@ -787,11 +1007,40 @@ final class PythonChild {
             real_replace(src, dst)
         os.replace = watched
         now = datetime.datetime.strptime(sys.argv[3], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
-        print("kept", replace_damaged(path, True, now=now), flush=True)
+        print("kept", replace_damaged(path, now=now), flush=True)
     elif mode == "replace":
-        on = sys.argv[3] == "on"
-        now = datetime.datetime.strptime(sys.argv[4], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
-        print("kept", replace_damaged(path, on, now=now), flush=True)
+        now = datetime.datetime.strptime(sys.argv[3], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+        try:
+            print("kept", replace_damaged(path, now=now), flush=True)
+        except Unreadable as e:
+            print("refused", e, flush=True)
+    elif mode == "cleanup":
+        remove_stale_temporary_files(path, now=float(sys.argv[3]))
+        print("cleaned", flush=True)
+    elif mode == "busy":
+        # Every read refused, as Windows refuses one while another program (an antivirus scan) has the file: on Windows
+        # that is Busy after BUSY_TRIES reads, never "damaged". os.name is set to "nt" for the read alone.
+        import builtins
+        tries = [0]
+        def refused(p, *args, **kwargs):
+            if os.path.abspath(p) == os.path.abspath(path):
+                tries[0] += 1
+                raise PermissionError(13, "placeholder: in use", p)
+            return builtins.open(p, *args, **kwargs)
+        globals()["open"] = refused
+        real_name = os.name
+        os.name = "nt"
+        try:
+            try:
+                load(path)
+                print("read", flush=True)
+            except Busy:
+                print("busy", tries[0], flush=True)
+            except Unreadable:
+                print("unreadable", flush=True)
+        finally:
+            os.name = real_name
+            del globals()["open"]
 
     """
 

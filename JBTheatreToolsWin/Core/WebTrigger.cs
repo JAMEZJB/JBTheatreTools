@@ -153,7 +153,7 @@ public sealed class WebTriggerServer
     private static readonly JsonSerializerOptions JsonOut = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     private readonly Runner _run;
-    private readonly Func<IReadOnlyList<(string Id, string Name)>> _listing;
+    private readonly Func<IReadOnlyList<(string Id, string Name)>?> _listing;
     private readonly Func<string> _expected;
     private readonly Action<string> _log;
     private readonly SemaphoreSlim _connections = new(MaxConnections, MaxConnections);
@@ -174,7 +174,8 @@ public sealed class WebTriggerServer
         try { return _expected() ?? ""; } catch (Exception) { return ""; }
     }
 
-    public WebTriggerServer(Runner run, Func<IReadOnlyList<(string Id, string Name)>> listing, Func<string> expected,
+    /// <param name="listing">The actions GET /actions lists; null = the app couldn't list them just now (502).</param>
+    public WebTriggerServer(Runner run, Func<IReadOnlyList<(string Id, string Name)>?> listing, Func<string> expected,
                             Action<string>? log = null, string product = "JB Theatre Tools")
     {
         _run = run;
@@ -474,6 +475,13 @@ public sealed class WebTriggerServer
         if (path == "/actions")
         {
             var items = _listing();
+            // Not listed (the app was busy): an error, never an empty list that reads as "no saved actions".
+            if (items == null)
+                return (502, new JsonObject
+                {
+                    ["ok"] = false, ["error"] = $"{Product} is busy and couldn't list its actions. Try again in a moment.",
+                    ["summary"] = "launcher busy",
+                });
             var arr = new JsonArray();
             foreach (var (id, name) in items) arr.Add(new JsonObject { ["id"] = id, ["name"] = name });
             return (200, new JsonObject

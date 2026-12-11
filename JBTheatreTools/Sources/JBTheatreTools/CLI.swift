@@ -145,7 +145,11 @@ enum CLI {
         AppLog.shared.writeStartHeader(mode: "command line", detail: AppLog.maskedArguments(args))
         // Show lock (set in the app) pauses installs, updates and uninstalls — the command line honours it too, and
         // refuses before touching the Keychain. A damaged claude.json counts as show lock on (fail closed).
-        if let why = showLockRefusal(cmd, launcherLock: UserDefaults.standard.bool(forKey: AppState.showLockKey)) {
+        // The backup harness's test home (`JBTT_BACKUP_TEST_HOME`) has its own claude.json: the real one is never read.
+        let testHomeClaude = ProcessInfo.processInfo.environment["JBTT_BACKUP_TEST_HOME"]
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).appendingPathComponent("claude.json") }
+        if let why = showLockRefusal(cmd, launcherLock: UserDefaults.standard.bool(forKey: AppState.showLockKey),
+                                     claude: testHomeClaude ?? ClaudeSettingsFile.url) {
             AppLog.shared.log("cli: \(cmd) refused: \(why)")
             fputs("error: \(why)\n", stderr)
             exit(ExitCode.showLock)
@@ -742,6 +746,13 @@ enum CLI {
                 }
                 let staged = try await SelfUpdate.download(s, target: target, client: client)
                 defer { SelfUpdate.discard(staged) }
+                // Read again after the download, right before the swap: show lock turned on, or claude.json damaged,
+                // while it downloaded swaps nothing (the same refusal and exit code as before it started).
+                if let why = showLockRefusal("--self-update", launcherLock: UserDefaults.standard.bool(forKey: AppState.showLockKey)) {
+                    AppLog.shared.log("cli: --self-update \(target.tagName) downloaded but not installed: \(why)")
+                    SelfUpdate.discard(staged)
+                    exit(fail(ExitCode.showLock, why))
+                }
                 let old = try SelfUpdate.swap(newBundle: staged.bundle, into: bundle)
                 AppLog.shared.log("cli: self-update \(current) -> \(target.tagName) at \(bundle.path)")
                 // CONTRACT: Stagehand parses this line and "… is up to date." (same wording as Windows); change both together.
