@@ -4,6 +4,9 @@ using System.Reflection;
 
 namespace JBTheatreTools;
 
+/// <summary>An installed edition other than the chosen one: its id, its name, and the tag an update would install (or null).</summary>
+public sealed record OtherEdition(string? Vid, string Label, string? UpdateTag);
+
 public enum RowStatus { Unknown, Checking, NoRelease, MissingAsset, NotInstalled, Installed, UpToDate, UpdateAvailable, Error }
 
 /// <summary>A status badge drawn as a rounded "pill": a tinted rounded background with the label on top,
@@ -226,6 +229,11 @@ public sealed class AppRowControl : UserControl
     public Func<AppRowControl, bool>? CanChooseX64Query;
     public Func<AppRowControl, bool>? PrefersX64Query;
     public Func<AppRowControl, bool>? RunsEmulatedQuery;
+    /// <summary>The installed editions other than the one chosen for download (the row stays in the list for them): the
+    /// ⋯ menu offers Launch for each, and an update for one that has a newer build.</summary>
+    public Func<AppRowControl, IReadOnlyList<OtherEdition>>? OtherEditionsQuery;
+    public event Action<AppRowControl, string?>? LaunchEditionRequested;
+    public event Func<AppRowControl, string?, Task>? UpdateEditionRequested;
     public event Func<AppRowControl, bool, Task>? X64ToggleRequested;
     private bool IsHeld => IsHeldQuery?.Invoke(this) ?? false;
 
@@ -566,6 +574,31 @@ public sealed class AppRowControl : UserControl
         if (menu.Items.Count > before) menu.Items.Add(new ToolStripSeparator());
     }
 
+    /// <summary>Launch (and Update) for each installed edition other than the chosen one, named: with Light chosen and
+    /// only Full installed the row would otherwise offer nothing to open.</summary>
+    private void AddOtherEditionItems(ContextMenuStrip menu)
+    {
+        var others = OtherEditionsQuery?.Invoke(this);
+        if (others == null || others.Count == 0) return;
+        foreach (var o in others)
+        {
+            var edition = o.Vid;
+            var open = new ToolStripMenuItem($"Launch {App.Name} ({o.Label})");
+            open.Click += (_, _) => LaunchEditionRequested?.Invoke(this, edition);
+            menu.Items.Add(open);
+            if (o.UpdateTag != null)
+            {
+                var update = new ToolStripMenuItem($"Update {o.Label} to {VersionCompare.Display(o.UpdateTag)}") { Enabled = !_locked };
+                update.Click += async (_, _) =>
+                {
+                    if (UpdateEditionRequested != null) await UpdateEditionRequested(this, edition);
+                };
+                menu.Items.Add(update);
+            }
+        }
+        menu.Items.Add(new ToolStripSeparator());
+    }
+
     /// <summary>Opens <paramref name="menu"/> from the ⋯ button when that's how it was asked for (a click, or Space / Enter
     /// on it), else at the pointer (a right-click). A list row's ⋯ is at its right edge, so the menu drops to the left;
     /// a grid tile's is at its top-left corner, so the menu drops to the right — either way over the row it belongs to.</summary>
@@ -649,6 +682,7 @@ public sealed class AppRowControl : UserControl
             return;
         }
         if (_compact) AddPrimaryItems(menu);
+        AddOtherEditionItems(menu);
         bool pinned = IsPinnedQuery?.Invoke(this) ?? false;
         var pin = new ToolStripMenuItem(pinned ? "Unpin from top" : "Pin to top");
         pin.Click += (_, _) => PinToggleRequested?.Invoke(this);
@@ -724,13 +758,17 @@ public sealed class AppRowControl : UserControl
             if (offered.Count > 0)
             {
                 var versions = new ToolStripMenuItem("Install version") { Enabled = !_locked };
+                var shownAsset = SelectedAssetQuery?.Invoke(this);
+                var edition = App.HasVariants ? App.VariantLabel(SelectedVariantQuery?.Invoke(this)) : null;
+                var platform = VersionChoice.PlatformWords(Platform.OsIsArm64, RunsEmulatedQuery?.Invoke(this) ?? false);
                 foreach (var rel in offered)
                 {
-                    var label = rel.TagName
-                        + (rel.Prerelease ? " (pre-release)" : "")
-                        + (Installed != null && VersionCompare.Equal(rel.TagName, Installed) ? "  ✓ installed" : "");
+                    // A release with no file for this edition on this PC is listed but can't be picked, and says why.
+                    bool hasBuild = VersionChoice.HasBuild(rel.Assets.Select(a => a.Name), shownAsset);
+                    var label = VersionChoice.Caption(rel.TagName, rel.Prerelease,
+                        Installed != null && VersionCompare.Equal(rel.TagName, Installed), hasBuild, edition, platform);
                     var tag = rel.TagName;
-                    var item = new ToolStripMenuItem(label);
+                    var item = new ToolStripMenuItem(label) { Enabled = hasBuild };
                     item.Click += async (_, _) =>
                     {
                         if (InstallPickedVersionRequested != null) await InstallPickedVersionRequested(this, tag);
@@ -889,8 +927,9 @@ public sealed class AppRowControl : UserControl
     {
         _compact = compact;
         _tilePressed = false;
-        // A tile's ⋯ stays on while busy (its menu then has Cancel and Details); a list row's goes off (it has buttons).
-        _more.Enabled = !IsBusy || compact;
+        // ⋯ stays on while busy, in the list as in the grid: its menu is then the short one (Launch while it is only
+        // downloading, Cancel, Details), so Details is always one button away.
+        _more.Enabled = true;
         // Tab follows the screen, each stop with an index of its own: a tile has ⋯ (top-left) and then the edition picker;
         // a row runs left to right: edition picker, Install/Update, Launch, Cancel, ⋯.
         var tabOrder = compact ? new Control[] { _more, _variant, _install, _launch, _cancel }
@@ -1161,7 +1200,7 @@ public sealed class AppRowControl : UserControl
         if (!busy) _cancellable = false;
         _install.Enabled = !busy;
         RefreshLaunch();
-        _more.Enabled = !busy || _compact;   // a tile's ⋯ is its only keyboard route to Cancel
+        _more.Enabled = true;   // busy: the short menu (Launch, Cancel, Details), in the list as in the grid
         _progress.Visible = busy;
         if (!busy)
         {
@@ -1197,8 +1236,7 @@ public sealed class AppRowControl : UserControl
             RowStatus.Installed => ("Installed", Theme.Sub(_dark)),
             RowStatus.NoRelease => ("No release", Theme.Sub(_dark)),
             // A development release has Mac and Android builds only, so say why there's nothing here.
-            RowStatus.MissingAsset => (Latest != null && VersionCompare.IsDev(Latest)
-                ? "No Windows build in this development release" : "No Windows build", Theme.Warn),
+            RowStatus.MissingAsset => (MissingBuildText(), Theme.Warn),
             RowStatus.Error => (ErrorBusy ? "Server busy" : "Error", Theme.Danger),
             RowStatus.Checking => ("Checking…", Theme.Sub(_dark)),
             _ => ("", Theme.Sub(_dark)),
@@ -1231,6 +1269,16 @@ public sealed class AppRowControl : UserControl
         _more.Visible = true;   // reordering lives here, so every row keeps its ⋯ menu
 
         LayoutControls();
+    }
+
+    /// <summary>What the row says when the newest release has no file for the shown edition on this PC: the edition and the
+    /// build named ("No Full build for Windows ARM64 in v2.1.0"), as the version list and the installer say it.</summary>
+    private string MissingBuildText()
+    {
+        if (Latest != null && VersionCompare.IsDev(Latest)) return "No Windows build in this development release";
+        var edition = App.HasVariants ? App.VariantLabel(SelectedVariantQuery?.Invoke(this)) : null;
+        var platform = VersionChoice.PlatformWords(Platform.OsIsArm64, RunsEmulatedQuery?.Invoke(this) ?? false);
+        return VersionChoice.MissingInRelease(edition, platform, Latest == null ? null : VersionCompare.Display(Latest));
     }
 
     /// <summary>Launch works whenever the slot isn't being verified / installed / removed (see LaunchBlockedQuery);

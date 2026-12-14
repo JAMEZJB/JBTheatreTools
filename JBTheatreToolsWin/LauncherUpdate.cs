@@ -16,6 +16,13 @@ public static class LauncherUpdate
     /// lists for it (the swap re-checks its copy against that).</summary>
     public sealed record Staged(string Path, string Tag, string AssetName, string Sha256);
 
+    /// <summary>The newest build isn't the one that was offered (the channel or the releases changed since). Nothing was
+    /// downloaded or replaced; <see cref="Tag"/> is what is on offer now.</summary>
+    public sealed class TargetChangedException(string tag) : Exception($"{tag} is now the newest build, not the one that was shown.")
+    {
+        public string Tag { get; } = tag;
+    }
+
     private const string AfterUpdateVar = SelfReplace.AfterUpdateVar;
 
     /// <summary>What the previous launcher told this one (null unless this start is the restart after an update).</summary>
@@ -28,12 +35,17 @@ public static class LauncherUpdate
 
     /// <summary>Downloads the newest launcher build for this machine and verifies it strictly.</summary>
     /// <remarks>`client` is disposed here. Throws "You're up to date." when there's nothing newer.</remarks>
+    /// <param name="expectedTag">The release the person was shown, when they were shown one: if the newest build is a
+    /// different one now, nothing is downloaded and <see cref="TargetChangedException"/> says which.</param>
+    /// <param name="devChannel">The channel to pick for; null = this PC's saved one.</param>
     public static async Task<Staged> DownloadAsync(SelfInfo self, GitHubClient client, string currentVersion,
-                                                   IProgress<double>? progress = null)
+                                                   IProgress<double>? progress = null, string? expectedTag = null,
+                                                   bool? devChannel = null)
     {
         using var _ = client;
-        var info = await Versions.LauncherTargetAsync(client, self, currentVersion)
+        var info = await Versions.LauncherTargetAsync(client, self, currentVersion, devChannel)
             ?? throw new Exception("You're up to date.");
+        if (expectedTag != null && !Versions.Equal(info.TagName, expectedTag)) throw new TargetChangedException(info.TagName);
         if (!self.Assets.TryGetValue(Platform.AssetKey, out var assetName))
             throw new Exception("No Windows asset configured for this platform.");
         var asset = info.Assets.FirstOrDefault(a => a.Name == assetName)
@@ -74,8 +86,9 @@ public static class LauncherUpdate
             throw new IOException("The update changed after it was verified — it wasn't saved. Try again.");
         var downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
         Directory.CreateDirectory(downloads);
-        var dest = Path.Combine(downloads, staged.AssetName);
-        File.Move(staged.Path, dest, overwrite: true);
+        // Never over a file that's already there (an older copy, or something that just shares the name).
+        var dest = SavedName.Unique(downloads, staged.AssetName);
+        File.Move(staged.Path, dest, overwrite: false);
         try { Process.Start("explorer.exe", $"/select,\"{dest}\""); } catch { /* non-fatal */ }
         return dest;
     }

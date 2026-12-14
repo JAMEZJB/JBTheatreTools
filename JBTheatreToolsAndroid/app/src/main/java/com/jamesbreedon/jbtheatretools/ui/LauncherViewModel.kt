@@ -10,6 +10,8 @@ import com.jamesbreedon.jbtheatretools.core.ActivityEvent
 import com.jamesbreedon.jbtheatretools.core.AppLog
 import com.jamesbreedon.jbtheatretools.core.AppFilter
 import com.jamesbreedon.jbtheatretools.core.AppLayout
+import com.jamesbreedon.jbtheatretools.core.BatchCount
+import com.jamesbreedon.jbtheatretools.core.BatchPlan
 import com.jamesbreedon.jbtheatretools.core.BatchRules
 import com.jamesbreedon.jbtheatretools.core.BatchSlot
 import com.jamesbreedon.jbtheatretools.core.ByteSize
@@ -34,6 +36,7 @@ import com.jamesbreedon.jbtheatretools.core.SafeReinstall
 import com.jamesbreedon.jbtheatretools.core.SetupPlanner
 import com.jamesbreedon.jbtheatretools.core.KeptBuild
 import com.jamesbreedon.jbtheatretools.core.KeptLedger
+import com.jamesbreedon.jbtheatretools.core.LatestOnly
 import com.jamesbreedon.jbtheatretools.core.SetupProfile
 import com.jamesbreedon.jbtheatretools.core.StatusFilter
 import com.jamesbreedon.jbtheatretools.core.UpdateAnnouncer
@@ -264,10 +267,10 @@ data class LauncherUiState(
     val appUpdateCount: Int get() = statuses.count { it.updatePending }
     /** Everything with an update — the apps plus the launcher itself (status row, nav badge, Update all). */
     val updateCount: Int get() = appUpdateCount + (if (launcherUpdate != null) 1 else 0)
-    /** The download size of every pending app update (Update all's label). */
-    val updateBytes: Long get() = com.jamesbreedon.jbtheatretools.core.ByteSize.sum(
-        statuses.filter { it.updatePending && it.canInstall }.map { it.apkSizeBytes }
-    )
+    /** Apps a kept build holds back from Update all and Install every app (its retry, or an unanswered removal). */
+    val keptHolding: Set<String> get() = reinstallRetries.filter { it.value.record.holdsApp(System.currentTimeMillis()) }.keys
+    /** What Update all and Install every app would do now: their labels, sizes and visibility, and the tap itself. */
+    val batchPlan: BatchPlan get() = BatchPlan.of(statuses, keptHolding, launcherUpdate != null)
     val anyInstallRunning: Boolean get() = busyAll || progress.values.any { it.isActive }
 
     /** A passphrase or token is saved. */
@@ -276,12 +279,6 @@ data class LauncherUiState(
     val showDevSwitch: Boolean get() = DownloadAccess.showDevSwitch(devRevealed, devChannel, hasCredential)
     /** The line under the switch when it's on with nothing that could deliver a development build. */
     val devSwitchHint: String? get() = DownloadAccess.devSwitchHint(devChannel, hasCredential)
-
-    /** Install every app's work: everything with an Android build not installed yet, plus the pending updates. */
-    val installAllWork: List<AppStatus> get() = BatchRules.installAllWork(statuses)
-    val installAllBytes: Long get() = ByteSize.sum(installAllWork.map { it.apkSizeBytes })
-    /** Apps with an Android build that aren't installed (Install every app is offered while there are any). */
-    val notInstalledCount: Int get() = statuses.count { !it.isInstalled && it.canInstall && !it.hidden }
 
     /** A search or status filter narrows the list: sections show open and reordering is paused. */
     val filtering: Boolean get() = AppFilter.isActive(search, statusFilter)
@@ -369,6 +366,8 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     private var notesJob: Job? = null
     /** Apps handed to the system uninstaller, with the version they had — recorded once they're gone (guarded by itself). */
     private val pendingRemovals = HashMap<String, String?>()
+    /** Overlapping installed-app re-reads: only the newest one's result is shown ([refreshInstalledOnly]). */
+    private val refreshes = LatestOnly()
 
     /** Kept builds: re-read, Delete and its warning, the refusal of a second downgrade, a batch's skips. */
     private val kept = KeptBuildActions(_state, object : KeptBuildActions.Env {
@@ -481,7 +480,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     private fun runAutoUpdate() {
         val s = _state.value
         if (!s.autoInstallUpdates || s.showLock || s.busyAll || !repo.canCheck()) return
-        val pending = AutoUpdatePolicy.candidates(s.statuses, repo.settings.heldApps, ActiveInstalls.ids())
+        val pending = AutoUpdatePolicy.candidates(s.statuses, repo.settings.heldApps, ActiveInstalls.ids(), s.keptHolding)
         if (pending.isEmpty()) return
         stopRequested = false
         batchIds.clear()
@@ -750,26 +749,31 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun startBatch(installAll: Boolean) {
         if (_state.value.busyAll || blockedByLock()) return
-        if (!repo.canRequestInstalls()) {
-            _state.update { it.copy(snackbar = "Allow JB Theatre Tools to install apps, then try again.") }
-            repo.openInstallPermissionSettings()
-            return
-        }
         stopRequested = false
         // Re-derived when the list runs out, so an update found (or a hold released) meanwhile is picked up too.
         val skipped = LinkedHashMap<String, ReinstallRetry>()
         val derive: () -> List<BatchSlot> = {
-            val s = _state.value.statuses
+            val s = _state.value
             // An app with a kept build waits for that exact version (its own button), never "the latest" — and one
             // whose removal still awaits Android's answer is left alone, until that wait has expired. Either way the
             // batch says so when it ends.
-            val all = if (installAll) BatchRules.installAllWork(s) else BatchRules.updateWork(s)
-            kept.batchSkips(all.map { it.app.id }).forEach { skipped[it.request.app.id] = it }
-            all.filter { it.app.id !in skipped }.map(BatchRules::slotOf)
+            val candidates = if (installAll) BatchRules.installAllWork(s.statuses) else BatchRules.updateWork(s.statuses)
+            kept.batchSkips(candidates.map { it.app.id }).forEach { skipped[it.request.app.id] = it }
+            BatchPlan.of(s.statuses, skipped.keys, false).let { plan -> if (installAll) plan.installApps else plan.updateApps }
+                .map(BatchRules::slotOf)
         }
+        // Looked at again on the tap, BEFORE asking for install permission: the button was drawn from an earlier
+        // list, and a tap with nothing left to run says why instead of doing nothing (or opening settings).
         val work = derive()
         if (work.isEmpty() && (installAll || _state.value.launcherUpdate == null)) {
-            ReinstallRetry.skipNote(skipped.values.toList())?.let { note -> _state.update { it.copy(snackbar = note) } }
+            val note = ReinstallRetry.skipNote(skipped.values.toList())
+                ?: BatchPlan.of(_state.value.statuses, emptySet(), false).nothingToDo(installAll)
+            _state.update { it.copy(snackbar = note) }
+            return
+        }
+        if (!repo.canRequestInstalls()) {
+            _state.update { it.copy(snackbar = "Allow JB Theatre Tools to install apps, then try again.") }
+            repo.openInstallPermissionSettings()
             return
         }
         batchIds.clear()
@@ -795,15 +799,17 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
                 it.copy(
                     busyAll = false,
                     // An app that was already installing from its own row isn't counted either way.
-                    snackbar = (if (count.attempted == 0) skipNote ?: it.snackbar
+                    snackbar = (if (count.attempted == 0) skipNote ?: (if (count.serverBusy) "The server is busy: nothing was started. Try again in a little while." else it.snackbar)
                     else (if (installAll) "Installed ${count.done} of ${count.attempted}"
                     else "Updated ${count.done} of ${count.attempted}") +
-                        (if (count.notStarted > 0) " · ${count.notStarted} not started: the server is busy" else "") +
+                        (if (count.notStarted > 0) " · ${count.notStarted} not started: the server is busy"
+                        else if (count.serverBusy) " · stopped: the server is busy" else "") +
                         (skipNote?.let { n -> " · $n" } ?: "")),
                 )
             }
             // The launcher goes LAST: replacing it ends this process, so every app update must be done first.
-            if (!installAll && _state.value.launcherUpdate != null && !stopRequested && !_state.value.showLock) runLauncherUpdate()
+            // A busy server is asked nothing more, not even for the launcher's own update.
+            if (!installAll && _state.value.launcherUpdate != null && !stopRequested && !_state.value.showLock && !count.serverBusy) runLauncherUpdate()
         }
     }
 
@@ -921,6 +927,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
      * lookups and any history write run off the main thread.
      */
     fun refreshInstalledOnly() {
+        val generation = refreshes.begin()
         viewModelScope.launch {
             val ids = repo.catalog.apps.map { it.id }
             val (installedNow, recorded) = withContext(Dispatchers.IO) {
@@ -938,6 +945,11 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
             val previous = ids.mapNotNull { id -> repo.settings.previousVersion(id)?.let { id to it } }.toMap()
             // The kept builds, as their records on disk say (they outlive the screen and the process).
             val reread = withContext(Dispatchers.IO) { kept.reread(installedNow) }
+            // A newer re-read began while this one ran: its result is the one to show, never this older picture.
+            if (!refreshes.isLatest(generation)) {
+                if (recorded) reloadHistory()
+                return@launch
+            }
             _state.update { s ->
                 kept.apply(s, reread).copy(
                     previousVersions = previous,

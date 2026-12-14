@@ -297,13 +297,22 @@ struct ImportPreviewView: View {
             }
             HStack {
                 Spacer()
-                Button("Cancel") { state.activeSheet = nil }
-                    .keyboardShortcut(.cancelAction)
-                Button(model.plan.toInstall.isEmpty ? "Apply" : "Install") {
-                    let apply = applyLayout
-                    Task { await state.runImport(model, applyLayout: apply) }
+                let primary = SetupPlanner.primaryAction(model.plan, hasLayout: model.layout != nil)
+                if primary == .close {
+                    // Nothing in the file can be applied: one Close button, nothing to confirm.
+                    Button("Close") { state.activeSheet = nil }
+                        .keyboardShortcut(.cancelAction)
+                } else {
+                    Button("Cancel") { state.activeSheet = nil }
+                        .keyboardShortcut(.cancelAction)
+                    Button(primary == .install ? "Install" : "Apply") {
+                        let apply = applyLayout
+                        Task { await state.runImport(model, applyLayout: apply) }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    // With only the file's list layout to apply, Apply waits for that option to be ticked.
+                    .disabled(!SetupPlanner.primaryEnabled(model.plan, hasLayout: model.layout != nil, layoutTicked: applyLayout))
                 }
-                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(22)

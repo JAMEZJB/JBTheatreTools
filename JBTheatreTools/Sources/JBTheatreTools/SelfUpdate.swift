@@ -270,11 +270,24 @@ enum SelfUpdate {
             throw Failure.changedAfterVerify
         }
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
-        let dest = downloads.appendingPathComponent(PathSafe.component(staged.assetName))
-        try? FileManager.default.removeItem(at: dest)
+        // Never over (or instead of) a file that's already there: an older copy, or something that just shares the name.
+        let dest = uniqueDestination(in: downloads, name: PathSafe.component(staged.assetName))
         try FileManager.default.moveItem(at: staged.zip, to: dest)
         NSWorkspace.shared.activateFileViewerSelecting([dest])
         return dest
+    }
+
+    /// A path in `folder` for `name` that isn't taken: the name as it is, else "name (2).ext", "name (3).ext" and so on.
+    static func uniqueDestination(in folder: URL, name: String, exists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) -> URL {
+        let first = folder.appendingPathComponent(name)
+        if !exists(first) { return first }
+        let ext = (name as NSString).pathExtension
+        let stem = (name as NSString).deletingPathExtension
+        for n in 2..<10_000 {
+            let candidate = folder.appendingPathComponent(ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)")
+            if !exists(candidate) { return candidate }
+        }
+        return folder.appendingPathComponent(UUID().uuidString + "-" + name)
     }
 
     /// Removes this process's staging files (after a swap, or a failure).

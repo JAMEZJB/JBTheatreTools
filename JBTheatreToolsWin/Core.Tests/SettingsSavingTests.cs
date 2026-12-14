@@ -34,9 +34,12 @@ internal sealed class FakeTriggerStore : IWebTriggerStore
         return SaveResult.Ok;
     }
 
+    public bool MarkerWhenApplied;
+
     public string Apply()
     {
         Applies++;
+        MarkerWhenApplied = Marker;
         Steps.Add("apply");
         Running = Enabled;
         return "";
@@ -61,6 +64,12 @@ internal sealed class FakeTriggerStore : IWebTriggerStore
     }
 
     public void TokenChanged() => TokenChanges++;
+
+    public bool Marker, RefuseMarker, MarkerCannotBeDeleted;
+    public bool OffPending => Marker;
+    public bool MarkOffPending() { if (RefuseMarker) return false; Marker = true; return true; }
+    public void ClearOffPending() { if (!MarkerCannotBeDeleted) Marker = false; }
+    public bool? StoredEnabled() => Disk.Enabled;
 }
 
 /// <summary>The shipping decisions behind Settings' saves (Core/SettingsSaving.cs, which SettingsDialog.cs calls): the
@@ -74,6 +83,35 @@ public class SettingsSavingTests : IDisposable
     public void Dispose()
     {
         try { Directory.Delete(_dir, true); } catch (Exception) { }
+    }
+
+    [Fact]
+    public void SwitchingOffWritesTheMarkerBeforeTheListenerStopsAndASavedOffClearsIt()
+    {
+        var store = new FakeTriggerStore(enabled: true);
+        new WebTriggerPanel(store).Save(wantOn: false, "127.0.0.1", "8787", "");
+        Assert.True(store.MarkerWhenApplied);   // the marker was down before the listener stopped
+        Assert.False(store.Marker);      // the committed save cleared it
+    }
+
+    [Fact]
+    public void SwitchingOnIsRefusedWhenTheOffMarkerCannotBeDeleted()
+    {
+        var store = new FakeTriggerStore(enabled: true) { RefuseSave = true };
+        var panel = new WebTriggerPanel(store);
+        panel.Save(wantOn: false, "127.0.0.1", "8787", "");           // Off refused: marker written
+        Assert.True(store.Marker);
+        store.MarkerCannotBeDeleted = true;
+        store.RefuseSave = false;
+        int savesBefore = store.Saves;
+        var o = panel.Save(wantOn: true, "127.0.0.1", "8787", "");
+        Assert.False(o.Checked);
+        Assert.Contains(WebTriggerPanel.OnMarkerStuck, o.Error);
+        Assert.Contains(WebTriggerPanel.OnMarkerStuck, panel.Error);
+        Assert.True(store.Marker);
+        Assert.Equal(savesBefore, store.Saves);                       // nothing saved
+        Assert.False(store.Enabled);
+        Assert.False(store.Running);
     }
 
     // ── The on/off box ───────────────────────────────────────────────────────────────────────────────────────────
@@ -275,6 +313,10 @@ public class SettingsSavingTests : IDisposable
             Files.Remove(from);
         }
         public void Delete(string path) => Files.Remove(path);
+        public bool Exists(string path) => Files.ContainsKey(path);
+        public string ReadAllText(string path) => Files[path];
+        public void Copy(string from, string to) => Files[to] = Files[from];
+        public string[] List(string dir, string pattern) => Array.Empty<string>();
     }
 
     private const string File1 = "/placeholder/settings.json";

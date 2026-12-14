@@ -194,8 +194,14 @@ enum SetupPlanner {
 
     /// `allowDevTags` false (Development builds off here): an entry held at a development build is skipped — listed
     /// under Skipped, not installed and not held — so the preview never promises what the import won't do.
+    ///
+    /// `canInstall` is asked for each edition that is not installed here (app id, edition id, nil = the default): false
+    /// when this platform has no build of it. That slot is skipped (`unavailable` says why) before anything else is
+    /// decided for it, so it never adds an app-wide hold: a hold is added only for a slot that can be installed, or is
+    /// installed already.
     static func build(_ profile: SetupProfile, catalog: [CatalogEntry], installedKeys: Set<String>,
-                      supportsVariants: Bool = true, allowDevTags: Bool = true) -> Plan {
+                      supportsVariants: Bool = true, allowDevTags: Bool = true,
+                      canInstall: ((String, String?) -> Bool)? = nil, unavailable: String = "not available here") -> Plan {
         var byId: [String: CatalogEntry] = [:]
         for c in catalog where byId[c.id] == nil { byId[c.id] = c }
         var plan = Plan(toInstall: [], alreadyInstalled: [], skipped: [], holdIds: [])
@@ -219,6 +225,10 @@ enum SetupPlanner {
                 plan.skipped.append("\(label) \(VersionDisplay.display(v)) — a development build (not switched on here)")
                 continue
             }
+            if !installedKeys.contains(key), let canInstall, !canInstall(app.id, variant) {
+                plan.skipped.append("\(label) — \(unavailable)")
+                continue
+            }
             if e.held && !plan.holdIds.contains(app.id) { plan.holdIds.append(app.id); plan.holdNames.append(app.name) }
             if installedKeys.contains(key) { plan.alreadyInstalled.append(label); continue }
             plan.toInstall.append(Install(appId: app.id, variantId: variant, tag: e.held ? e.version : nil, label: label))
@@ -226,11 +236,30 @@ enum SetupPlanner {
         return plan
     }
 
+    /// What the preview's main button does: Install (something installs), Apply (a hold or the file's list layout
+    /// changes), or Close (nothing in the file can be applied: there is nothing to confirm).
+    enum Primary { case install, apply, close }
+
+    static func primaryAction(_ plan: Plan, hasLayout: Bool) -> Primary {
+        if !plan.toInstall.isEmpty { return .install }
+        return !plan.holdIds.isEmpty || hasLayout ? .apply : .close
+    }
+
+    /// The main button can be pressed: an install or a hold always can; with only the file's list layout to apply, it can
+    /// once that option is ticked.
+    static func primaryEnabled(_ plan: Plan, hasLayout: Bool, layoutTicked: Bool) -> Bool {
+        !plan.toInstall.isEmpty || !plan.holdIds.isEmpty || (hasLayout && layoutTicked) || primaryAction(plan, hasLayout: hasLayout) == .close
+    }
+
     /// The preview text shown before an import runs.
     static func summary(_ plan: Plan) -> String {
         var s = ""
-        if plan.toInstall.isEmpty { s += "Nothing to install — this machine already has every app in the file." }
-        else {
+        if plan.toInstall.isEmpty {
+            // Said as it is: nothing in the file fits here (all skipped), or what fits is there already.
+            if plan.alreadyInstalled.isEmpty, !plan.skipped.isEmpty { s += "Nothing in this file can be applied on this machine." }
+            else if !plan.skipped.isEmpty { s += "Nothing to install — every app in the file that fits this machine is already installed." }
+            else { s += "Nothing to install — this machine already has every app in the file." }
+        } else {
             s += "Install \(plan.toInstall.count) app\(plan.toInstall.count == 1 ? "" : "s"):"
             for i in plan.toInstall {
                 s += "\n  • " + i.label + (i.tag.map { " \(VersionDisplay.display($0)) (held)" } ?? "")

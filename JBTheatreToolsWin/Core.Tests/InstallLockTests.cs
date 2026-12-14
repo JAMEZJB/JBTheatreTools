@@ -62,6 +62,51 @@ public sealed class InstallLockTests : IDisposable
         Assert.Equal(InstallLock.Reason.ShowLock, InstallLock.Check(true, Claude));
     }
 
+    /// <summary>The suite-wide show lock in a readable claude.json refuses what the command line refuses, with the
+    /// launcher's own lock off: Stagehand can turn it on while the window is in the background. An app's own show lock
+    /// doesn't (it only leaves that app out of Update All and automatic updates).</summary>
+    [Fact]
+    public void AReadableFileWithShowLockOnRefusesAndTheCommandLineAgrees()
+    {
+        var cases = new (string Text, bool Locked)[]
+        {
+            ("""{"schema": 1, "showLock": true, "apps": {}}""", true),
+            ("""{"schema": 1, "showLock": 1}""", true),                      // not a JSON boolean: counts as on (fail closed)
+            ("""{"schema": 1, "showLock": "placeholder"}""", true),
+            ("""{"schema": 1, "showLock": null}""", true),
+            ("""{"schema": 1, "showLock": false}""", false),
+            ("""{"schema": 1}""", false),
+            ("""{"schema": 1, "showLock": false, "apps": {"placeholder-app": {"showLock": true}}}""", false),   // one app's own lock
+        };
+        foreach (var (text, locked) in cases)
+        {
+            File.WriteAllText(Claude, text);
+            Assert.Equal(locked ? InstallLock.Reason.ShowLock : InstallLock.Reason.None, InstallLock.Check(false, Claude));
+            foreach (var verb in new[] { "--install", "--install-file", "--uninstall", "--self-update" })
+                Assert.Equal(locked, Cli.ShowLockRefusal(verb, false, Claude) != null);
+        }
+        // Turned off again elsewhere: the very next action goes ahead.
+        File.WriteAllText(Claude, cases[0].Text);
+        Assert.Equal(InstallLock.Reason.ShowLock, InstallLock.Check(false, Claude));
+        File.WriteAllText(Claude, cases[4].Text);
+        Assert.Equal(InstallLock.Reason.None, InstallLock.Check(false, Claude));
+    }
+
+    /// <summary>--install reads the lock before the download and again after the checks, right before the install, as
+    /// --self-update does.</summary>
+    [Fact]
+    public void TheCommandLineInstallReadsTheLockAgainRightBeforeInstalling()
+    {
+        var file = File.ReadAllText(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!, "Cli.cs"));
+        int start = file.IndexOf("private static async Task<int> InstallAsync(", StringComparison.Ordinal);
+        Assert.True(start > 0);
+        var text = file[start..file.IndexOf("private static int Uninstall(", start, StringComparison.Ordinal)];
+        int verify = text.IndexOf("VerifyDownloadAsync", StringComparison.Ordinal);
+        int again = text.IndexOf("ShowLockRefusal(\"--install\"", StringComparison.Ordinal);
+        int doInstall = text.IndexOf("InstallManager.Shared.Install(", StringComparison.Ordinal);
+        Assert.True(verify > 0 && again > verify && doInstall > again, $"{verify} {again} {doInstall}");
+    }
+
     /// <summary>Mended elsewhere (Stagehand): the very next action goes ahead; nothing is remembered from the read before.</summary>
     [Fact]
     public void AMendedFileUnblocksAtOnce()
@@ -247,7 +292,9 @@ public sealed class InstallLockTests : IDisposable
     public void TheInstallRunsTheStepsWithTheFreshRead()
     {
         var core = Source("MainForm.cs").Member("private async Task<Exception?> InstallDownloadedCoreAsync(Downloaded d, bool interactive)")!;
-        int steps = core.IndexOf("step = await InstallSteps.AfterVerifyAsync(() => BlockedByLock(what), running.Length > 0, d.Unattended,");
+        int steps = core.IndexOf("step = await InstallSteps.AfterVerifyAsync(");
+        Assert.True(core.Contains("InstallSteps.AfterVerifyAsync(InstallSteps.BlockedFor(() => BlockedByLock(what), d.Tag == null, () => AppLockedNow(row.App.Id)),"),
+            "BlockedFor is the argument the steps run, so they read the app's own show lock too, for an update to the latest");   // BlockedFor is the argument the steps run, so they read the app's own show lock too, for an update to the latest
         int blocked = core.IndexOf("case InstallSteps.Outcome.Blocked:");
         int install = core.IndexOf("InstallManager.Shared.Install(appRef, tagRef, cache, assetName, toApps, variantId,");
         Assert.True(steps >= 0 && blocked > steps && install > blocked, $"{steps} {blocked} {install}");
@@ -277,7 +324,7 @@ public sealed class InstallLockTests : IDisposable
     [Fact]
     public void TheLaunchersOwnUpdateReadsTheLockAgainBeforeTheSwap()
     {
-        var update = Source("MainForm.cs").Member("private async Task UpdateLauncherAsync()")!;
+        var update = Source("MainForm.cs").Member("private async Task UpdateLauncherAsync(string? expectedTag = null)")!;
         int before = update.IndexOf("if (InstallLock.Message(InstallLockReason(), \"Show lock is on — turn it off to update JB Theatre Tools.\") is { } refused)");
         int download = update.IndexOf("var staged = await LauncherUpdate.DownloadAsync(");
         int again = update.IndexOf("if (InstallLock.Message(InstallLockReason(), \"Show lock is on — turn it off to update JB Theatre Tools.\") is { } refusedNow)");

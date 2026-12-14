@@ -185,13 +185,18 @@ final class AppState: ObservableObject {
         /// Convert app calls itself "Convert to it!", Network Port Map's bundle is "Build Port Map", Show
         /// Dashboard's is "ShowDashboard"), and the catalog name is the suite's curated name.
         var displayName: String { app.name + variantSuffix }
+        /// Some edition of the app is installed, whichever one is chosen for download: the row stays in the list (with
+        /// Launch for that edition) even when the chosen one isn't installed and there is no download access.
+        var anyEditionInstalled: Bool {
+            InstalledEditions.any(app.variants?.map(\.id)) { InstallManager.shared.installedVersion(app.installKey(variantId: $0)) != nil }
+        }
         /// The error text when the row is in `.error`, else nil (the row shows it as a tooltip).
         var errorMessage: String? { if case .error(let m) = status { return m } else { return nil } }
         /// Shown once we know a row is relevant: anything installed locally, or any app whose repo
         /// the token is confirmed to reach. Not-yet-checked / inaccessible not-installed rows stay
         /// hidden, so inaccessible apps never flash into view and back out during a refresh.
         var isVisible: Bool {
-            if installed != nil { return true }
+            if installed != nil || anyEditionInstalled { return true }
             switch status == .checking ? settledStatus : status {
             case .unknown, .checking, .noAccess: return false
             // Nothing released on this Mac's channel (an app with only development builds so far, or none):
@@ -854,6 +859,44 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// The shown edition's name for messages ("Full"), or nil for an app with one edition.
+    func editionLabel(_ row: Row) -> String? { row.app.hasVariants ? selectedVariantLabel(row.app) : nil }
+
+    /// This release lists the file the row's shown edition installs on this Mac (the version list dims the others).
+    func hasBuild(_ rel: ReleaseInfo, for row: Row) -> Bool {
+        VersionChoice.hasBuild(rel.assets.map(\.name), assetName: macAsset(for: row.app))
+    }
+
+    /// The row's message when the newest release has no file for the shown edition: "No Full build for macOS in v2.1.0".
+    func missingBuildText(_ row: Row) -> String {
+        VersionChoice.missingInRelease(edition: editionLabel(row), platform: "macOS", tag: row.latest.map(VersionDisplay.display))
+    }
+
+    /// An installed edition other than the one chosen for download, as the row's menu offers it.
+    struct OtherEdition: Identifiable {
+        let variant: String?
+        let label: String
+        /// The tag an update would install (nil: current, held, locked or no build here).
+        let updateTag: String?
+        var id: String { variant ?? "" }
+    }
+
+    /// The installed editions other than the chosen one: the row stays in the list for them, with Launch naming each.
+    func otherEditions(_ row: Row) -> [OtherEdition] {
+        InstalledEditions.others(row.app.variants?.map(\.id), chosen: selectedVariantId(row.app),
+                                 isInstalled: { InstallManager.shared.installedVersion(row.app.installKey(variantId: $0)) != nil })
+            .map { vid in
+                var tag: String?
+                if let name = row.app.macAssetName(variantId: vid),
+                   let latest = Self.latest(from: row.releases, for: name),
+                   latest.assets.contains(where: { $0.name == name }),
+                   let installed = InstallManager.shared.installedVersion(row.app.installKey(variantId: vid)),
+                   !isHeld(row.app.id), !isAppLocked(row.app.id),
+                   Self.versionIsNewer(latest.tagName, than: installed) { tag = latest.tagName }
+                return OtherEdition(variant: vid, label: row.app.variantLabel(vid) ?? vid ?? "", updateTag: tag)
+            }
+    }
+
     /// True when any catalog app ships a Full edition (a second variant) — gates the "incl. Full" option.
     var hasFullVariants: Bool { rows.contains { ($0.app.variants?.count ?? 0) > 1 } }
 
@@ -989,7 +1032,13 @@ final class AppState: ObservableObject {
         displayGroups.first { $0.key == key }?.rows.map(\.id) ?? []
     }
 
-    /// Commits a full category-section order (from the list's live section drag), persisting it per-machine.
+    /// Commits the order of the VISIBLE sections (from the list's live section drag): they take the slots the visible
+    /// sections held in the saved order, and a category with nothing to show keeps its place.
+    func setVisibleCategoryOrder(_ visible: [String]) {
+        setCategoryOrder(SectionOrder.applyVisibleOrder(full: fullCategoryOrder, newVisible: visible))
+    }
+
+    /// Commits a full category-section order (a setup file's layout), persisting it per-machine.
     func setCategoryOrder(_ order: [String]) {
         categoryOrder = order
         UserDefaults.standard.set(order, forKey: Self.categoryOrderKey)
@@ -1007,6 +1056,8 @@ final class AppState: ObservableObject {
         order.remove(at: from)
         guard let ti = order.firstIndex(of: target) else { return }
         order.insert(key, at: movedForward ? ti + 1 : ti)
+        // The visible sections take the slots they held in the full order: a category with nothing to show keeps its place.
+        order = SectionOrder.applyVisibleOrder(full: fullCategoryOrder, newVisible: order)
         categoryOrder = order
         UserDefaults.standard.set(order, forKey: Self.categoryOrderKey)
         AppLog.shared.log("reordered category sections")
@@ -1447,16 +1498,13 @@ final class AppState: ObservableObject {
         }
         func skipReason(_ i: Int) -> String? {
             let slot = work[i]
-            // Held after the batch started: an update (latest, already installed) leaves it where it is.
-            if heldNow(slot) { return "is held" }
-            let now = installedVersion(slot)
-            if slot.tag == nil, installedAtStart[i] != nil, now == nil { return "was removed meanwhile" }
-            if let now, let app = rows.first(where: { $0.id == slot.id })?.app {
-                let target = slot.tag ?? rows.first(where: { $0.id == slot.id })
-                    .flatMap { Self.latest(from: $0.releases, for: app.macAssetName(variantId: slot.variant)) }?.tagName
-                if let target, VersionDisplay.equal(now, target) { return "is already at \(VersionDisplay.display(target))" }
-            }
-            return nil
+            let row = rows.first(where: { $0.id == slot.id })
+            let target = slot.tag ?? row.flatMap { Self.latest(from: $0.releases, for: $0.app.macAssetName(variantId: slot.variant)) }?.tagName
+            // One rule, asked at every step: a hold, an app's own show lock (read from claude.json now, not as it was when
+            // the list was built), a removal or an update made by hand since then.
+            return BatchEligibility.check(latestSlot: slot.tag == nil, installedAtStart: installedAtStart[i],
+                                          installedNow: installedVersion(slot), held: isHeld(slot.id),
+                                          appLocked: appLockedNow(slot.id), target: target).map(BatchEligibility.words)
         }
         var next: Task<Downloaded?, Never>? = nil
         var i = -1
@@ -1492,9 +1540,16 @@ final class AppState: ObservableObject {
                 // A network hiccup (never a verification failure, a cancel or show lock): one more try after a pause.
                 AppLog.shared.log("install \(slot.id): retrying once after a transient error")
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                if !batchStopRequested, !showLock,
-                   let rd = await downloadPhase(slot.id, tag: slot.tag, variantOverride: slot.variant, unattended: unattended) {
-                    await installPhase(rd, id: slot.id)
+                // Asked again after the wait: a hold, an app's own show lock, a removal or an update made meanwhile.
+                if !batchStopRequested, !showLock {
+                    if let reason = skipReason(i) {
+                        AppLog.shared.log("\(label): \(slot.id) \(reason) — retry skipped")
+                    } else if let rd = await downloadPhase(slot.id, tag: slot.tag, variantOverride: slot.variant, unattended: unattended) {
+                        if let reason = skipReason(i) {
+                            discard(rd)
+                            AppLog.shared.log("\(label): \(slot.id) \(reason) — retry skipped")
+                        } else { await installPhase(rd, id: slot.id) }
+                    }
                 }
             }
             if let after = installedVersion(slot), before.map({ !VersionDisplay.equal($0, after) }) ?? true,
@@ -1511,7 +1566,10 @@ final class AppState: ObservableObject {
                     next = nil
                 }
                 // The look-ahead download may have had the busy answer itself: its row keeps that line.
-                let rest = (i + 1 < work.count ? Array(work[(i + 1)...]) : []).filter { !heldNow($0) && !busyAnswerRows.contains($0.id) }
+                let rest = (i + 1 < work.count ? Array(work[(i + 1)...]) : []).filter {
+                    !BatchEligibility.keptWhereItIs(latestSlot: $0.tag == nil, installedNow: installedVersion($0), held: isHeld($0.id),
+                                                    appLocked: appLocks.contains($0.id)) && !busyAnswerRows.contains($0.id)
+                }
                 for s in rest { update(s.id) { $0.status = .error(ServerBusy.notStarted) } }
                 AppLog.shared.log("\(label): the download server is busy (\(busy)) — \(rest.count) slot(s) not started: \(rest.map(\.id).joined(separator: ", "))")
                 break
@@ -1537,9 +1595,11 @@ final class AppState: ObservableObject {
         AppLog.shared.log("batch: stop requested")
     }
 
-    /// A latest-version slot of an app that's held and already installed (a hold set after the batch started).
-    private func heldNow(_ slot: Slot) -> Bool {
-        slot.tag == nil && isHeld(slot.id) && installedVersion(slot) != nil
+    /// The app's own show lock as claude.json says now (or every app's, while it can't be read): read again, because
+    /// Stagehand or the app can switch it on while a batch runs with this window behind. The rows and banner follow.
+    private func appLockedNow(_ id: String) -> Bool {
+        refreshLockedApps()
+        return appLocks.contains(id)
     }
 
     /// Drops a downloaded slot that won't be installed.
@@ -1895,7 +1955,11 @@ final class AppState: ObservableObject {
         }
         guard let asset = rel.assets.first(where: { $0.name == app.macAssetName(variantId: variantId) }) else {
             AppLog.shared.warn("install", "\(id): not started, \(rel.tagName) has no \(app.macAssetName(variantId: variantId))")
-            update(id) { $0.status = .error("No macOS asset in \(rel.tagName).") }; endBusy(id); return nil
+            update(id) {
+                $0.status = .error(VersionChoice.missingError(edition: app.hasVariants ? app.variantLabel(variantId) : nil,
+                                                              platform: "macOS", tag: VersionDisplay.display(rel.tagName)))
+            }
+            endBusy(id); return nil
         }
         AppLog.shared.debug("install", "\(id): \(unattended ? "automatic update" : "asked for in the window") → \(rel.tagName) \(asset.name) (\(asset.size) bytes)\(tag != nil ? ", a chosen version" : ", the latest")\(lenient ? ", lenient check" : ", strict check")")
         let slotName = app.name + app.variantSuffix(variantId)
@@ -2053,6 +2117,18 @@ final class AppState: ObservableObject {
                 AppLog.shared.log("install \(app.id) \(rel.tagName): BLOCKED (strict) — \(reason)")
                 throw InstallError.unverified(reason: reason)
             }
+            // A hand-picked older version that can't be fully verified: ask first, before any app is quit or anything on
+            // disk changes. Cancel installs nothing and quits nothing.
+            if d.lenient, verification != .verified, !d.unattended {
+                let why = Self.strictFailureReason(verification, assetName: asset.name)
+                let name = app.name + app.variantSuffix(variantId)
+                if !(await Self.askToInstallUnverified(name, tag: rel.tagName, reason: why)) {
+                    Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
+                    AppLog.shared.log("install \(app.id) \(rel.tagName): not installed — unverified version declined (\(why))")
+                    return
+                }
+                AppLog.shared.log("install \(app.id) \(rel.tagName): unverified version accepted (\(why))")
+            }
             switch verification {
             case .verified:       AppLog.shared.log("verified \(app.id) \(rel.tagName) (signed sha256)")
             case .unsigned:       AppLog.shared.log("install \(app.id) \(rel.tagName): older tag — sha256 ok but manifest UNSIGNED")
@@ -2071,7 +2147,7 @@ final class AppState: ObservableObject {
             let running = InstallManager.shared.runningInstance(slotKey)
             let name = app.name + app.variantSuffix(variantId)
             let what = "install \(app.id) \(rel.tagName)"
-            switch await InstallSteps.afterVerify(blocked: { blockedByLock(what) }, appOpen: running != nil,
+            switch await InstallSteps.afterVerify(blocked: InstallSteps.blockedFor(general: { self.blockedByLock(what) }, latestSlot: d.tag == nil, appLocked: { self.appLockedNow(d.app.id) }), appOpen: running != nil,
                                                   unattended: d.unattended,
                                                   ask: { await Self.askToQuit(name) },
                                                   quit: { await Self.quitAndWait(running) }) {
@@ -2286,6 +2362,26 @@ final class AppState: ObservableObject {
         return answer == .alertFirstButtonReturn
     }
 
+    /// "Install an unverified version?" as a sheet on the launcher window. True = Install Anyway; Cancel is the default.
+    static func askToInstallUnverified(_ name: String, tag: String, reason: String) async -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Install an unverified version?"
+        alert.informativeText = VersionChoice.unsignedQuestion(appName: name, tag: tag, reason: reason)
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Install Anyway")
+        let answer: NSApplication.ModalResponse
+        if let window = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeKey }) {
+            NSApp.activate(ignoringOtherApps: true)
+            answer = await withCheckedContinuation { cont in
+                alert.beginSheetModal(for: window) { cont.resume(returning: $0) }
+            }
+        } else {
+            answer = alert.runModal()
+        }
+        return answer == .alertSecondButtonReturn
+    }
+
     /// Asks the app to quit normally (it may show its own save prompt) and waits up to 15 s for it to exit. True when it
     /// has (or wasn't running).
     static func quitAndWait(_ running: NSRunningApplication?) async -> Bool {
@@ -2393,8 +2489,9 @@ final class AppState: ObservableObject {
 
     func matchesFilter(_ row: Row) -> Bool {
         AppFilter.matchesQuery(searchText, row.displayName, row.app.blurb, row.app.category, row.app.id)
-            && AppFilter.matchesStatus(statusFilter, installed: row.installed != nil,
-                                       updateAvailable: row.settledStatus == .updateAvailable && !isHeld(row.id),
+            && AppFilter.matchesStatus(statusFilter, installed: row.anyEditionInstalled,
+                                       updateAvailable: (row.settledStatus == .updateAvailable && !isHeld(row.id))
+                                           || !slotsToUpdate(row.app).isEmpty,
                                        installable: row.settledStatus == .notInstalled)
     }
 
@@ -2667,6 +2764,9 @@ final class AppState: ObservableObject {
     /// `InstallLock.reason` now, keeping `appLocks` (and so `installsLocked`) in step with the file it read.
     func installLockReason() -> InstallLock.Reason? {
         let reason = InstallLock.reason(launcherLock: showLock)
+        // The file says show lock is on while the window's own lock is off (set in Stagehand with this window in the
+        // background): take it now, as activation would, so the buttons, banner and any batch in flight follow.
+        if reason == .showLock, !showLock { adoptClaudeShowLock(initial: false) }
         if reason != .showLock, (reason == .damaged) != appLocks.everyApp { refreshLockedApps() }
         return reason
     }
@@ -2970,14 +3070,13 @@ final class AppState: ObservableObject {
                 SetupPlanner.CatalogEntry(id: r.id, name: r.app.name, variants: (r.app.variants ?? []).map { (id: $0.id, label: $0.label) })
             }
             let installedKeys = Set(InstallManager.shared.manifest().keys.filter { InstallManager.shared.installedVersion($0) != nil })
-            var plan = SetupPlanner.build(profile, catalog: catalog, installedKeys: installedKeys, allowDevTags: Self.devChannel)
-            // An edition with no macOS build for this Mac can't install here.
-            plan.toInstall = plan.toInstall.filter { item in
-                guard let app = rows.first(where: { $0.id == item.appId })?.app else { return false }
-                if app.macAssetName(variantId: item.variantId ?? app.variants?.first?.id) != nil { return true }
-                plan.skipped.append("\(item.label) — no macOS build")
-                return false
-            }
+            // An edition with no macOS build for this Mac can't install here: it is skipped before anything is decided for
+            // it, so it adds no app-wide hold either.
+            let plan = SetupPlanner.build(profile, catalog: catalog, installedKeys: installedKeys, allowDevTags: Self.devChannel,
+                                          canInstall: { [rows] appId, variant in
+                guard let app = rows.first(where: { $0.id == appId })?.app else { return false }
+                return app.macAssetName(variantId: variant ?? app.variants?.first?.id) != nil
+            }, unavailable: "no macOS build")
             activeSheet = .importPreview(ImportPreviewModel(source: url.lastPathComponent, summary: SetupPlanner.summary(plan),
                                                             plan: plan, layout: profile.layout))
         } catch {
@@ -3060,8 +3159,8 @@ final class AppState: ObservableObject {
         AppLog.shared.log("download cache cleared")
     }
 
-    /// The support report — versions, settings, every app's state and recent log lines; never a secret.
-    func diagnostics() -> String {
+    /// The support report: a summary of versions, settings and every app's state; `detailed` adds the recent log lines. Never a secret.
+    func diagnostics(detailed: Bool = false) -> String {
         let host: String? = Self.authMode == .server ? serverBase.flatMap { URL(string: $0)?.host } : nil
         let apps = rows.map { row -> Diagnostics.AppLine in
             let status: String
@@ -3086,13 +3185,14 @@ final class AppState: ObservableObject {
             arch: MacArch.isAppleSilicon ? "Apple silicon" : "Intel",
             authMode: Self.authMode.label, relayHost: host, devChannel: Self.devChannel, showLock: showLock,
             installLocation: UserDefaults.standard.bool(forKey: "theatre.installToApplications") ? "Applications folder" : "Launcher",
-            apps: apps, logTail: AppLog.shared.tail(Diagnostics.logLines), now: Date()))
+            apps: apps, logTail: detailed ? AppLog.shared.tail(Diagnostics.logLines) : [], now: Date()),
+            detailed: detailed, home: NSHomeDirectory())
     }
 
-    func copyDiagnostics() {
+    func copyDiagnostics(detailed: Bool = false) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(diagnostics(), forType: .string)
-        AppLog.shared.log("diagnostics copied")
+        NSPasteboard.general.setString(diagnostics(detailed: detailed), forType: .string)
+        AppLog.shared.log(detailed ? "detailed log copied" : "diagnostics copied")
     }
 
     // MARK: - Quick launch (the menu-bar extra)
@@ -3101,12 +3201,9 @@ final class AppState: ObservableObject {
     var installedSlotsForLaunch: [(key: String, name: String)] {
         let ordered = rows.filter { pinnedIds.contains($0.id) } + rows.filter { !pinnedIds.contains($0.id) }
         return ordered.flatMap { row -> [(key: String, name: String)] in
-            let vids: [String?] = row.app.hasVariants ? (row.app.variants ?? []).map { Optional($0.id) } : [nil]
-            return vids.compactMap { vid in
-                let key = row.app.installKey(variantId: vid)
-                guard InstallManager.shared.installedVersion(key) != nil else { return nil }
-                return (key: key, name: row.app.name + row.app.variantSuffix(vid))
-            }
+            InstalledEditions.installed(row.app.variants?.map(\.id)) {
+                InstallManager.shared.installedVersion(row.app.installKey(variantId: $0)) != nil
+            }.map { vid in (key: row.app.installKey(variantId: vid), name: row.app.name + row.app.variantSuffix(vid)) }
         }
     }
 
@@ -3272,6 +3369,10 @@ final class AppState: ObservableObject {
         }
     }
 
+    nonisolated static func sameVersion(_ a: String, _ b: String) -> Bool {
+        a.trimmingCharacters(in: CharacterSet(charactersIn: "vV")) == b.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+    }
+
     /// The launcher release to offer, or nil when there's nothing to do. Dev channel ON: the highest release
     /// including the launcher's own dev builds (`vX.Y.Z-dev.N`; a dev build reports its full tag as
     /// CFBundleShortVersionString, stamped by build.sh from JBTT_VERSION). OFF: the latest release — and when
@@ -3298,7 +3399,9 @@ final class AppState: ObservableObject {
     /// name, so the Dock and Launchpad keep finding it) and restart into it — apps that are open keep running. Refused
     /// under show lock and while installs run (the restart would end them). If the new build quits before its window
     /// shows, this version is put back. A folder this user can't change (or a translocated copy): saved to Downloads.
-    func updateLauncher() async {
+    /// `expectedTag`: the release the person was shown. If the newest build is another one by now (the channel or the
+    /// releases changed), nothing is downloaded or replaced and the new one is named.
+    func updateLauncher(expectedTag: String? = nil) async {
         if launcherPendingRestart != nil { await restartLauncher(); return }   // already swapped: just restart
         guard let s = selfInfo, !launcherDownloading else { return }
         if let reason = installLockReason() {   // as the command line's --self-update
@@ -3317,6 +3420,12 @@ final class AppState: ObservableObject {
         do {
             guard let target = try await launcherTarget(client: client, owner: s.owner, repo: s.repo) else {
                 launcherDownloadMessage = "You're up to date."
+                return
+            }
+            if let expected = expectedTag, !Self.sameVersion(target.tagName, expected) {
+                launcherDownloadMessage = "\(target.tagName) is now the newest build, not \(expected). Nothing was changed. Check for Updates again to take \(target.tagName)."
+                AppLog.shared.log("self-update: \(target.tagName) is the newest now, not \(expected); nothing changed")
+                launcherUpdateAvailable = target.tagName
                 return
             }
             staged = try await SelfUpdate.download(s, target: target, client: client)

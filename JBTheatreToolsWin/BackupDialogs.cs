@@ -610,6 +610,15 @@ internal sealed class RestoreAllDialog : Form
         UpdateState();
     }
 
+    /// <summary>The review's editors (the app list with its Install first / Skip choices and the launcher's settings, the
+    /// saved-passwords option and the passphrase field) are locked while a run is going.</summary>
+    private void SetEditable(bool on)
+    {
+        _list.Enabled = on;
+        _restoreSecrets.Enabled = on;
+        _pass.Enabled = on;
+    }
+
     private static bool IsOpen(BackupTarget t) => t.Slots.Any(s => InstallManager.Shared.RunningInstances(s.InstallKey).Length > 0);
 
     private void RefreshOpen()
@@ -673,6 +682,8 @@ internal sealed class RestoreAllDialog : Form
         _pass.Box.Text = "";
         _busy = true;
         _restore.Enabled = _cancel.Enabled = _checkAgain.Enabled = false;
+        // The plan is frozen when the run starts (RestoreAllRun.Freeze): the editors stay locked until it ends.
+        SetEditable(false);
         void Say(string s) { _note.Visible = true; _note.Text = s; _note.ForeColor = Theme.Sub(Theme.CurrentDark); }
         var fx = new RestoreAllRun.Effects(
             Install: async p =>
@@ -690,13 +701,19 @@ internal sealed class RestoreAllDialog : Form
             {
                 try
                 {
-                    var o = LauncherSettings.Restore(_launcherData!, new WinLauncherPrefs(_settings), new CredentialLauncherSecrets(), pw, secrets);
-                    _settings.Save();
-                    LauncherRestored = true;
-                    Log.Write("launcher settings restored from a backup");
-                    return new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName,
+                    var prefs = new WinLauncherPrefs(_settings);
+                    var before = LauncherRestoreSave.Snapshot(prefs);
+                    var o = LauncherSettings.Restore(_launcherData!, prefs, new CredentialLauncherSecrets(), pw, secrets);
+                    // An explicit restore may replace a damaged file (its copy is kept first); a refused save is a failure,
+                    // and the settings in memory go back to what they were so a later save doesn't write the restored ones.
+                    var saved = _settings.SaveReplacingDamaged();
+                    LauncherRestored = saved.Committed;
+                    if (!saved.Committed) LauncherRestoreSave.Revert(prefs, before);
+                    if (saved.Committed) Log.Write("launcher settings restored from a backup");
+                    return LauncherRestoreSave.Line(saved, new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName,
                         o.Attention.Count == 0 ? LineState.Ok : LineState.Attention,
-                        SettingsCli.Lines(new JsonArray(o.Attention.Select(a => (JsonNode?)a.DeepClone()).ToArray())).Concat(o.Warnings).ToList());
+                        SettingsCli.Lines(new JsonArray(o.Attention.Select(a => (JsonNode?)a.DeepClone()).ToArray())).Concat(o.Warnings).ToList()),
+                        o.SecretsWritten, settingsPutBack: true);
                 }
                 catch (Exception ex)
                 {
@@ -705,7 +722,9 @@ internal sealed class RestoreAllDialog : Form
             },
             Say: Say,
             Log: Log.Write);
-        var result = await _run.RunAsync(pass, fx);
+        RestoreAllRun.Result result;
+        try { result = await _run.RunAsync(pass, fx); }
+        finally { SetEditable(true); }
         _busy = false;
         _cancel.Enabled = _checkAgain.Enabled = true;
         if (result == RestoreAllRun.Result.Refused && !_done)

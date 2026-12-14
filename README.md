@@ -34,7 +34,8 @@ The same features on every launcher (the few that don't apply to Android are mar
   scheduled checks and automatic updates, while launching still works (⌘L / Ctrl+L). Turning it off asks
   first. The command line honours it too.
 - **One-click roll back** — go back to the version you had before the last update; the app is
-  then held there. **Install version** picks any older release. Android can't install an older version over a
+  then held there. **Install version** picks any older release; on Windows and Mac a release with no build of the edition
+  shown for this computer is listed greyed out, with the reason. Android can't install an older version over a
   newer one, so there the app is removed first (asked first — its saved settings on the device are reset) and the
   older version installs straight after.
 - **Arrange the list** — pin apps to the top, hide apps from the list (Show hidden apps brings them back), move
@@ -76,10 +77,11 @@ The same features on every launcher (the few that don't apply to Android are mar
   first, become shortcuts on the launcher's icon.
 - **Keyboard shortcuts** *(desktop)* — refresh (⌘R / F5), find, update all (⌘U / Ctrl+U),
   show lock, activity, settings (⌘, / Ctrl+,) and list / grid view (⌘1 ⌘2 / Ctrl+1 Ctrl+2).
-- **Diagnostics** — one click copies (or on Android shares) a plain-text support report: versions,
-  settings, every app's state and recent log lines. The token and passphrase are never included, and
-  token-shaped strings in log lines are masked — read the report before sending it, as log lines can
-  contain file paths.
+- **Diagnostics** — one click copies (or on Android shares) a plain-text support summary: versions,
+  settings and every app's state, with no log lines and no download host. On Windows and Mac, a
+  separate Copy detailed log adds the recent log lines (read it before sending, as log lines can
+  contain file names); your home folder is shown as `~` in either. The token and passphrase are never
+  included, and token-shaped strings in log lines are masked.
 - **The launcher updates itself** — Update in the banner (or Settings) downloads and verifies the new build like any
   app, puts it in place of the running launcher — same folder, same name, so the Dock, Launchpad, shortcuts and pins
   keep working — and restarts into it; apps that are open keep running. If the new version doesn't start, the old one is
@@ -173,7 +175,7 @@ The same features on every launcher (the few that don't apply to Android are mar
 | Show Control Tools | `JAMEZJB/ShowControlTools` | `ShowControlTools-macOS.zip`, `ShowControlTools-Windows-{x64,arm64}.exe` |
 | ShowNet Scanner | `JAMEZJB/ShowNetScanner` | `ShowNetScanner-macOS.zip`, `ShowNetScanner-Windows-{x64,arm64}.exe` |
 | Timecode Tools | `JAMEZJB/TimecodeTools` | `TimecodeTools-macOS.zip`, `TimecodeTools-Windows-{x64,arm64}.exe` |
-| PDF Tools | `JAMEZJB/PDFTools` | Light: `PDFTools-macOS.zip`, `PDFTools-Windows-x64.exe` · Full: `PDFTools-Full-macOS-{arm64,x64}.zip` (no Windows Full yet) |
+| PDF Tools | `JAMEZJB/PDFTools` | Light: `PDFTools-macOS.zip`, `PDFTools-Windows-x64.exe` · Full: `PDFTools-Full-macOS-{arm64,x64}.zip`, `PDFTools-Full-Windows-x64.zip` |
 | Stagehand | `JAMEZJB/Stagehand` | `Stagehand-macOS.zip`, `Stagehand-Windows-{x64,arm64}.exe` (desktop only) |
 | Drive Atlas | `JAMEZJB/DriveAtlas` | `DriveAtlas-macOS.zip`, `DriveAtlas-Windows-{x64,arm64}.exe` (desktop only) |
 
@@ -191,7 +193,8 @@ launcher — naming that exact release. A tampered download, a swapped file, or 
 with that key is refused. On macOS and Windows the download is checked against the signed hash once more right
 before it is unpacked, so a file changed while the launcher waited (for an open app to be closed, say) is never
 installed. Installing an older version from the version picker still requires a valid
-signature when one is published; releases that predate signing are allowed with an "unsigned" warning.
+signature when one is published; releases that predate signing are allowed; on Windows and Mac a warning comes first (before any app is closed,
+with Cancel as the safe answer) saying it can't be fully verified.
 (This logic is unit-tested against a real signed release: `swift test` in `JBTheatreTools/`, and
 `dotnet test JBTheatreToolsWin/Core.Tests`.)
 

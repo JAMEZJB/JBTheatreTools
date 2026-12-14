@@ -767,7 +767,8 @@ class LauncherRepository private constructor(private val context: Context) {
 
             if (cancelled(app, stop)) throw DownloadCancelledException()
             onProgress(InstallProgress(app.id, InstallProgress.Phase.DOWNLOADING, 0.0))
-            apk = File(cache, assetName)
+            // A private file for this attempt (never a name the feed chose): only this exact file is ever deleted.
+            apk = File(cache, "${app.id}-${PathSafe.component(release.tagName)}-${java.util.UUID.randomUUID()}.apk")
             downloadChecked(client, app, asset, apk, onProgress, stop)
             downloaded = true
 
@@ -1046,12 +1047,6 @@ class LauncherRepository private constructor(private val context: Context) {
     }
 
     /**
-     * What a batch did: [done] installed, out of [attempted] (a held or already-running app isn't attempted);
-     * [notStarted] apps were left after the download server said it was busy.
-     */
-    data class BatchCount(val done: Int, val attempted: Int, val notStarted: Int = 0)
-
-    /**
      * Runs a batch — Update all, Install every app, a setup import — one PackageInstaller session at a time; a failure
      * never blocks the rest. Each slot is re-checked just before its turn ([BatchRules.skipReason]); a download that
      * failed on a network or I/O hiccup is tried ONCE more after a short pause (never a verification failure, a cancel
@@ -1069,61 +1064,26 @@ class LauncherRepository private constructor(private val context: Context) {
         title: String = "batch",
     ): BatchCount {
         val queue = BatchQueue(work) { it.app.id }
-        var done = 0
-        var attempted = 0
-        val topUp: (() -> List<BatchSlot>)? = refill?.let { r ->
-            {
-                if (shouldStop() || settings.showLock) emptyList()
-                else r().also { more ->
-                    val fresh = more.filter { it.app.id !in queue.keys }
-                    if (fresh.isNotEmpty()) {
-                        log.log("$title: ${fresh.size} more app(s) added while it ran")
-                        onAdded(fresh.map { it.app.id })
-                    }
-                }
-            }
-        }
-        var notStarted = 0
-        while (true) {
-            if (shouldStop() || settings.showLock) break
-            val slot = queue.next(topUp) ?: break
-            val id = slot.app.id
-            fun skip(): String? = BatchRules.skipReason(slot, installedVersionFor(id), id in settings.heldApps)
-            val reason = skip()
-            if (reason != null) {
-                log.log("$title: $id $reason — skipped")
-            } else {
-                if (id !in ActiveInstalls.running) clearCancel(id)
-                var result = install(slot.app, onProgress, slot.tag, stop = shouldStop)
-                if (result == InstallResult.NOT_INSTALLED && ServerBusyStop.isBusy(lastFailure[id])) {
-                    // The download server is busy: start nothing more (asking again now only adds to its load). Each app
-                    // left says so in its row; the batch's own message counts them.
-                    attempted++
-                    val rest = queue.rest().filter { BatchRules.skipReason(it, installedVersionFor(it.app.id), it.app.id in settings.heldApps) == null }
-                    notStarted = rest.size
-                    rest.forEach { onProgress(InstallProgress(it.app.id, InstallProgress.Phase.FAILED, message = ServerBusy.NOT_STARTED)) }
-                    log.log("$title: the download server is busy (${lastFailure[id]?.message}) — ${rest.size} app(s) not started: ${rest.joinToString { it.app.id }}")
-                    break
-                }
-                if (result == InstallResult.NOT_INSTALLED && TransientError.isTransient(lastFailure[id]) &&
-                    !shouldStop() && !settings.showLock && skip() == null
-                ) {
-                    log.log("install $id: retrying once after a transient error: ${lastFailure[id]?.message}")
-                    delay(2_000)
-                    if (!shouldStop() && !settings.showLock) {
-                        clearCancel(id)
-                        result = install(slot.app, onProgress, slot.tag, stop = shouldStop)
-                    }
-                }
-                when (result) {
-                    InstallResult.INSTALLED -> { done++; attempted++ }
-                    InstallResult.ALREADY_RUNNING -> Unit
-                    else -> attempted++
-                }
-            }
-        }
-        log.log("$title ${if (shouldStop() || settings.showLock) "stopped" else if (notStarted > 0) "stopped (the server is busy)" else "complete"} ($done of $attempted installed)")
-        return BatchCount(done, attempted, notStarted)
+        return BatchRunner(
+            installedVersion = ::installedVersionFor,
+            isHeld = { id -> id in settings.heldApps },
+            showLock = { settings.showLock },
+            install = { slot, retry ->
+                val id = slot.app.id
+                if (retry || id !in ActiveInstalls.running) clearCancel(id)
+                install(slot.app, onProgress, slot.tag, stop = shouldStop)
+            },
+            failureOf = { id -> lastFailure[id] },
+            pause = { ms -> delay(ms) },
+            log = { line -> log.log(line) },
+            onNotStarted = { id -> onProgress(InstallProgress(id, InstallProgress.Phase.FAILED, message = ServerBusy.NOT_STARTED)) },
+        ).run(queue, refill, shouldStop, onAdded, title)
+    }
+
+    /** Apps a kept build holds back from batches and automatic updates, as the records say right now. */
+    fun keptHoldingNow(): Set<String> {
+        val now = System.currentTimeMillis()
+        return ledger.all().filter { it.holdsApp(now) }.map { it.appId }.toSet()
     }
 
     /** What an automatic update run did: [updated] (name, version) and the apps Android would only update after asking. */
@@ -1144,7 +1104,7 @@ class LauncherRepository private constructor(private val context: Context) {
         val needsUser = mutableListOf<String>()
         if (!AutoUpdatePolicy.available(Build.VERSION.SDK_INT) || !settings.autoInstallUpdates) return AutoUpdateResult(updated, needsUser)
         // Only what's installing right now is skipped — not the queue, which is this very run (the launcher queues it).
-        for (status in AutoUpdatePolicy.candidates(statuses, settings.heldApps, ActiveInstalls.running.toSet())) {
+        for (status in AutoUpdatePolicy.candidates(statuses, settings.heldApps, ActiveInstalls.running.toSet(), keptHoldingNow())) {
             if (settings.showLock || !settings.autoInstallUpdates || stop()) break
             val now = installedVersionFor(status.app.id)
             if (now == null || (status.latestVersion != null && VersionCompare.equal(now, status.latestVersion))) continue

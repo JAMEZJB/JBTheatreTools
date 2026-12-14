@@ -8,7 +8,7 @@ namespace JBTheatreTools;
 
 public sealed class MainForm : Form
 {
-    private readonly AppSettings _settings = AppSettings.Load();
+    private readonly AppSettings _settings = AppSettings.LoadHonouringOff();   // an Off that couldn't be saved last time counts as Off, and is saved again
     private Catalog _catalog = new();
     private readonly List<AppRowControl> _rows = new();
 
@@ -154,6 +154,7 @@ public sealed class MainForm : Form
         ? "No apps are reachable right now  —  check the passphrase in Settings, or ask whoever set up your access."
         : "This token can’t access any apps  —  check its repository access, or ask whoever set up your access.";
     // Download server without a passphrase: there is no passphrase to check.
+    private const string AllHiddenMsg = EmptyListNotice.AllHiddenText;
     private const string NoAccessFullReleasesMsg = "No apps are reachable right now  —  try again in a moment.";
 
     public MainForm()
@@ -214,6 +215,8 @@ public sealed class MainForm : Form
         Shown += async (_, _) =>
         {
             StartupLog.Header("window");
+            if (_settings.DamagedNote is { Length: > 0 } damagedNote)
+                OfferStartFresh(damagedNote);
             // Again once visible: on Windows 11 (26100) DWM didn't honour the dark title bar set before the first show.
             Theme.ApplyTitleBar(this, Theme.IsDark(_settings.Appearance));
             // Start in the search box (house plan: type to find an app), not on the first header button.
@@ -234,6 +237,21 @@ public sealed class MainForm : Form
                 await CheckLauncherUpdateAsync();
             }
         };
+    }
+
+    /// <summary>The start-up question for a damaged settings.json: Start fresh keeps the damaged copy and writes default
+    /// settings; the other button leaves it (saves stay refused until it is repaired).</summary>
+    private void OfferStartFresh(string note)
+    {
+        var answer = HouseMessage.Ask(this, "Settings File Damaged", note,
+            new[] { ("Start fresh", DialogResult.Yes), ("Leave it", DialogResult.No) },
+            defaultResult: DialogResult.No, cancelResult: DialogResult.No, MessageBoxIcon.Warning, primaryResult: DialogResult.Yes);
+        if (answer != DialogResult.Yes) return;
+        var result = _settings.StartFresh();
+        HouseMessage.Show(this, result.Committed
+            ? "Done. The launcher is using default settings, and your damaged file is kept as a copy."
+            : $"Couldn't start fresh, so the damaged file is as it was: {result.Reason}",
+            "Settings File Damaged", MessageBoxButtons.OK, result.Committed ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
     }
 
     // --- Installing the launcher itself (it's a portable exe, often first run from Downloads) ---
@@ -869,6 +887,9 @@ public sealed class MainForm : Form
             row.CanChooseX64Query = r => r.App.CanChooseX64(SelectedVariant(r.App));
             row.PrefersX64Query = r => _settings.X64Slots.Contains(InstallKey(r.App));
             row.RunsEmulatedQuery = RunsEmulated;
+            row.OtherEditionsQuery = OtherEditionsOf;
+            row.LaunchEditionRequested += LaunchEdition;
+            row.UpdateEditionRequested += UpdateEditionAsync;
             row.X64ToggleRequested += SetX64Async;
             row.SetLocked(InstallsLocked);
             row.SetSelectedVariant(SelectedVariant(app));
@@ -878,7 +899,7 @@ public sealed class MainForm : Form
             row.SetPinned(IsPinned(app.Id));
             // Installed apps are eligible immediately (launchable pre-refresh); not-installed rows stay hidden
             // until a refresh confirms the token can reach them, so inaccessible apps never flash in.
-            if (installed != null) _eligible.Add(app.Id);
+            if (AnyEditionInstalled(app)) _eligible.Add(app.Id);
             row.Visible = false;   // ReindexList sets displayed visibility from eligibility + collapse
             _rows.Add(row);
             _list.Controls.Add(row);
@@ -914,7 +935,7 @@ public sealed class MainForm : Form
         foreach (var r in _rows)
         {
             r.SetPinned(IsPinned(r.App.Id));
-            if (InstallManager.Shared.InstalledVersion(InstallKey(r.App)) != null) _eligible.Add(r.App.Id);
+            if (AnyEditionInstalled(r.App)) _eligible.Add(r.App.Id);
         }
         ReindexList();
     }
@@ -984,6 +1005,8 @@ public sealed class MainForm : Form
 
     /// <summary>Re-reads installed.json and updates every row whose slot changed. A row this window is busy with is left
     /// alone: its own install or removal shows when it ends.</summary>
+    private readonly Dictionary<string, string> _editionSignature = new();
+
     private void ReloadInstalledFromDisk()
     {
         InstallManager.Shared.Refresh();
@@ -992,6 +1015,15 @@ public sealed class MainForm : Form
         {
             var key = InstallKey(row.App);
             if (row.IsBusy || _slotsInFlight.Contains(key)) continue;
+            // A sibling edition installed or removed on its own changes which rows stay and what the filters show.
+            var signature = string.Join(",", InstalledEditionSlots(row.App).Select(v => v ?? ""));
+            bool siblingChanged = _editionSignature.TryGetValue(row.App.Id, out var before) && before != signature;
+            _editionSignature[row.App.Id] = signature;
+            if (siblingChanged)
+            {
+                if (AnyEditionInstalled(row.App)) _eligible.Add(row.App.Id);
+                changed++;
+            }
             var now = InstallManager.Shared.InstalledVersion(key);
             if (now == row.Installed) continue;
             row.SetState(now, row.Latest, row.LatestAssetId, row.Status);
@@ -1025,6 +1057,43 @@ public sealed class MainForm : Form
     /// <summary>The install-manifest key of the row's SELECTED variant slot. Every variant is its own
     /// slot, so Light and Full can both be installed; the toggle just picks which slot the row shows.</summary>
     private string InstallKey(CatalogApp app) => app.InstallKey(SelectedVariant(app));
+
+    private IReadOnlyList<string>? VariantIds(CatalogApp app) => app.Variants?.Select(v => v.Id).ToList();
+
+    private bool EditionInstalled(CatalogApp app, string? vid) => InstallManager.Shared.InstalledVersion(app.InstallKey(vid)) != null;
+
+    /// <summary>Every installed edition of the app, whichever one is chosen for download (the one enumeration the list,
+    /// the filters, the tray and the row's Launch all use).</summary>
+    private IReadOnlyList<string?> InstalledEditionSlots(CatalogApp app) =>
+        InstalledEditions.Installed(VariantIds(app), v => EditionInstalled(app, v));
+
+    /// <summary>Some edition is installed: the row stays in the list. Choosing the other edition for download changes
+    /// nothing here, and is not saved because of it.</summary>
+    private bool AnyEditionInstalled(CatalogApp app) => InstalledEditions.Any(VariantIds(app), v => EditionInstalled(app, v));
+
+    /// <summary>The installed editions other than the chosen one, as the row's menu offers them: the edition's name, and
+    /// the version an update would bring (null: current, held, locked or no build here).</summary>
+    private IReadOnlyList<OtherEdition> OtherEditionsOf(AppRowControl row)
+    {
+        var list = new List<OtherEdition>();
+        foreach (var vid in InstalledEditions.Others(VariantIds(row.App), SelectedVariant(row.App), v => EditionInstalled(row.App, v)))
+        {
+            var name = AssetFor(row.App, vid);
+            var rel = Versions.LatestFor(row.Releases, name);
+            var installed = InstallManager.Shared.InstalledVersion(row.App.InstallKey(vid));
+            string? update = rel != null && installed != null && name != null && rel.Assets.Any(a => a.Name == name)
+                             && !IsHeld(row.App.Id) && !AppLocked(row.App.Id)
+                             && Versions.IsNewer(rel.TagName, installed) ? rel.TagName : null;
+            list.Add(new OtherEdition(vid, row.App.VariantLabel(vid) ?? vid ?? "", update));
+        }
+        return list;
+    }
+
+    /// <summary>Launches an installed edition other than the chosen one (the row's own Launch is for the chosen one).</summary>
+    private void LaunchEdition(AppRowControl row, string? vid) =>
+        LaunchKey(row.App.InstallKey(vid), row.App.Name + row.App.VariantSuffix(vid));
+
+    private Task UpdateEditionAsync(AppRowControl row, string? vid) => InstallSlotAsync(row, null, vid);
 
     // ── x64 build on ARM64 PCs (Windows runs it through its built-in emulation) ─────────────
 
@@ -1214,8 +1283,8 @@ public sealed class MainForm : Form
 
     private bool MatchesFilter(AppRowControl r) =>
         AppFilter.MatchesQuery(_search.Text, r.DisplayName, r.App.Blurb, r.App.Category, r.App.Id)
-        && AppFilter.MatchesStatus(CurrentFilter, r.Installed != null,
-                                   r.Status == RowStatus.UpdateAvailable && !IsHeld(r.App.Id),
+        && AppFilter.MatchesStatus(CurrentFilter, AnyEditionInstalled(r.App),
+                                   (r.Status == RowStatus.UpdateAvailable && !IsHeld(r.App.Id)) || SlotsToUpdate(r).Any(),
                                    r.Status == RowStatus.NotInstalled);
 
     // ── Hold (keep an app at its installed version) ────────────────────────────────────────────
@@ -1427,8 +1496,11 @@ public sealed class MainForm : Form
     private void AdoptClaudeShowLock(bool initial)
     {
         var before = _lockedApps;
+        int waitingBefore = _appLockWrites.Failed.Count;
         RefreshLockedApps(apply: false);
-        if (!initial && !before.SameAs(_lockedApps)) ApplyLock();
+        // A waiting app switch the file now agrees with is cleared: its warning and Retry go too, though the set of locked
+        // apps is the same (a lock-on that failed already counted as on).
+        if (!initial && (!before.SameAs(_lockedApps) || waitingBefore != _appLockWrites.Failed.Count)) ApplyLock();
         if (initial)
         {
             // A launcher lock the apps don't have yet is written in the background; the banner follows its result.
@@ -1504,6 +1576,9 @@ public sealed class MainForm : Form
     private InstallLock.Reason InstallLockReason()
     {
         var reason = InstallLock.Check(Locked);
+        // The file says show lock is on while the window's own lock is off (set in Stagehand with this window in the
+        // background): take it now, as activation would, so the buttons, banner and any batch in flight follow.
+        if (reason == InstallLock.Reason.ShowLock && !Locked) AdoptClaudeShowLock(initial: false);
         if (reason != InstallLock.Reason.ShowLock && (reason is InstallLock.Reason.Damaged or InstallLock.Reason.Busy) != _lockedApps.EveryApp) RefreshLockedApps();
         return reason;
     }
@@ -1629,6 +1704,7 @@ public sealed class MainForm : Form
         int total = _rows.Count(WouldShow);
         _filterCount.Text = filtering ? $"{placed.Count} of {total} app{(total == 1 ? "" : "s")}"
                                       : $"{total} app{(total == 1 ? "" : "s")}";
+        UpdateAllHiddenNotice();
         _list.ResumeLayout();
     }
 
@@ -1657,12 +1733,11 @@ public sealed class MainForm : Form
 
     private void MoveSection(string key, bool up)
     {
-        if (key == PinnedKey) return;
-        var order = DisplayGroups().Select(g => g.key).Where(k => k != PinnedKey).ToList();
-        int i = order.IndexOf(key);
-        int j = up ? i - 1 : i + 1;
-        if (i < 0 || j < 0 || j >= order.Count) return;
-        (order[i], order[j]) = (order[j], order[i]);
+        if (key == PinnedKey || FilterActive) return;
+        // The visible neighbours swap in the slots they held in the full order: a category with nothing to show now keeps its place.
+        var visible = DisplayGroups().Select(g => g.key).Where(k => k != PinnedKey).ToList();
+        var order = SectionOrder.Move(EffectiveCategoryOrder(_rows), visible, key, up);
+        if (order == null) return;
         _settings.CategoryOrder = order;
         _settings.Save();
         ReindexList();
@@ -1879,6 +1954,7 @@ public sealed class MainForm : Form
                 {
                     case FetchKind.Releases:
                         accessible = true;
+                        _reachable.Add(row.App.Id);
                         row.SetReleases(res.Releases!);
                         var assetName = AssetFor(row.App, SelectedVariant(row.App));
                         var latest = Versions.LatestFor(res.Releases!, assetName);
@@ -1895,8 +1971,9 @@ public sealed class MainForm : Form
                             row.SetState(installed, latest.TagName, asset?.Id, ComputeStatus(installed, latest.TagName, asset != null));
                         }
                         break;
-                    case FetchKind.Unauthorized: unauthorized = true; accessible = false; _uncheckedIds.Add(row.App.Id); break;
+                    case FetchKind.Unauthorized: unauthorized = true; accessible = false; _reachable.Remove(row.App.Id); _uncheckedIds.Add(row.App.Id); break;
                     case FetchKind.NoRelease:
+                        _reachable.Add(row.App.Id);
                         accessible = Versions.DevChannel; row.SetReleases(new List<ReleaseInfo>());
                         row.SetState(installed, null, null, RowStatus.NoRelease); break;
                     case FetchKind.Error:
@@ -1910,11 +1987,11 @@ public sealed class MainForm : Form
                         Log.Write($"refresh {row.App.Id} error{(quiet ? " (scheduled check — row left as it was)" : "")}: {res.ErrorMsg}"); break;
                     case FetchKind.Skipped:
                         accessible = _eligible.Contains(row.App.Id); _uncheckedIds.Add(row.App.Id); break;
-                    default: accessible = false; break;   // NoAccess: token can't see this repo → hidden
+                    default: accessible = false; _reachable.Remove(row.App.Id); break;   // NoAccess: token can't see this repo → hidden
                 }
                 // Eligible iff installed locally OR the token reached the repo. ReindexList turns that (minus
                 // hidden/collapsed) into displayed visibility.
-                if (installed != null || accessible) _eligible.Add(row.App.Id); else _eligible.Remove(row.App.Id);
+                if (AnyEditionInstalled(row.App) || accessible) _eligible.Add(row.App.Id); else _eligible.Remove(row.App.Id);
             }
             ReindexList();   // re-group and set displayed visibility now that eligibility settled
 
@@ -1930,8 +2007,15 @@ public sealed class MainForm : Form
             if (unauthorized && anonymous)
                 { ShowNotice(DownloadAccess.PassphraseNeeded); Log.Write("refresh: the download server wants the passphrase (none saved)"); }
             else if (unauthorized) { ShowNotice(BadCredsMsg); Log.Write($"refresh: credentials rejected ({_settings.AuthMode} mode)"); }
-            else if (!_rows.Any(WouldShow)) ShowNotice(anonymous ? NoAccessFullReleasesMsg : NoAccessMsg);
-            else ShowNotice(null);
+            else
+            {
+                switch (EmptyListNotice.Decide(false, anonymous, AnyReachableHidden(), _rows.Any(WouldShow)))
+                {
+                    case EmptyListNotice.Kind.AllHidden: ShowNotice(AllHiddenMsg); break;
+                    case EmptyListNotice.Kind.NoAccess: ShowNotice(anonymous ? NoAccessFullReleasesMsg : NoAccessMsg); break;
+                    default: ShowNotice(null); break;
+                }
+            }
         }
         finally
         {
@@ -1951,7 +2035,7 @@ public sealed class MainForm : Form
         bool show = _batchRunning
                     || (!InstallsLocked && _rows.Any(WouldShow)
                         && AuthClient.CanDownload(_settings, _catalog.DownloadServer)
-                        && (updates > 0 || HasAnyToDownload(false)));
+                        && BatchEditions.ShowsMenu(updates, HasAnyToDownload(false), HasFullVariants && HasAnyToDownload(true)));
         bool stopping = _batchRunning && _batchCts?.IsCancellationRequested == true;
         _downloadAll.Text = stopping ? "Stopping…" : _batchRunning ? "Stop" : updates > 0 ? $"Update All ({updates})" : "Download All";
         _downloadAll.Chevron = !_batchRunning;   // a menu opens only when it isn't the Stop button
@@ -1993,7 +2077,8 @@ public sealed class MainForm : Form
             menu.Items.Add(upd);
             menu.Items.Add(new ToolStripSeparator());
         }
-        var all = new ToolStripMenuItem($"Install every app{SizeSuffix(DownloadWork(false))}");
+        var all = new ToolStripMenuItem($"Install every app{SizeSuffix(DownloadWork(false))}")
+            { Enabled = BatchEditions.OrdinaryActionEnabled(HasAnyToDownload(false)) };
         all.Click += async (_, _) => await DownloadAllAsync(false);
         menu.Items.Add(all);
         if (HasFullVariants)
@@ -2074,7 +2159,7 @@ public sealed class MainForm : Form
             var installed = InstallManager.Shared.InstalledVersion(slot);
             row.SetReleases(new List<ReleaseInfo>());
             row.SetState(installed, null, null, installed != null ? RowStatus.Installed : RowStatus.Unknown);
-            if (installed != null) _eligible.Add(row.App.Id); else _eligible.Remove(row.App.Id);
+            if (AnyEditionInstalled(row.App)) _eligible.Add(row.App.Id); else _eligible.Remove(row.App.Id);
         }
         ReindexList();
     }
@@ -2116,6 +2201,26 @@ public sealed class MainForm : Form
     {
         if (text != null) _tokenBannerText.Text = text;
         _tokenBanner.Visible = text != null;
+        _allHiddenNoticeUp = text == AllHiddenMsg;
+    }
+
+    /// <summary>The notice up now is the "all apps are hidden" one (so it can be taken down again, and nothing else is).</summary>
+    private bool _allHiddenNoticeUp;
+
+    /// <summary>Apps the download access reached at the last check (an answer came back, even "no release for this PC yet").
+    /// An installation alone is no proof that access works, so only these count when everything shown is hidden.</summary>
+    private readonly HashSet<string> _reachable = new();
+
+    private bool AnyReachableHidden() => _rows.Any(r => _reachable.Contains(r.App.Id) && IsHidden(r.App.Id));
+
+    /// <summary>Keeps the "all apps are hidden" notice in step with the list at once (Hide from list, Show hidden apps, a
+    /// setup import): up when every app the access reached is hidden, down when one shows again. A real access notice
+    /// already on screen is never replaced, and is never taken down here.</summary>
+    private void UpdateAllHiddenNotice()
+    {
+        bool allHidden = EmptyListNotice.Decide(false, false, AnyReachableHidden(), _rows.Any(WouldShow)) == EmptyListNotice.Kind.AllHidden;
+        if (allHidden && !_tokenBanner.Visible) ShowNotice(AllHiddenMsg);
+        else if (!allHidden && _allHiddenNoticeUp) ShowNotice(null);
     }
 
     // --- Close behaviour (quit vs. keep running in the system tray) ---
@@ -2185,13 +2290,8 @@ public sealed class MainForm : Form
     {
         foreach (var r in _rows.OrderBy(r => IsPinned(r.App.Id) ? 0 : 1))
         {
-            IEnumerable<string?> vids = r.App.HasVariants && r.App.Variants != null
-                ? r.App.Variants.Select(v => (string?)v.Id) : new string?[] { null };
-            foreach (var vid in vids)
-            {
-                var key = r.App.InstallKey(vid);
-                if (InstallManager.Shared.InstalledVersion(key) != null) yield return (key, r.App.Name + r.App.VariantSuffix(vid));
-            }
+            foreach (var vid in InstalledEditionSlots(r.App))
+                yield return (r.App.InstallKey(vid), r.App.Name + r.App.VariantSuffix(vid));
         }
     }
 
@@ -2248,7 +2348,20 @@ public sealed class MainForm : Form
             return;
         }
         _scheduler.Stop();
-        TriggerRegistration.ClearWindow(Environment.ProcessId, TriggerRegistration.StateDir());
+        _settings.RetryPendingOff();   // an Off that couldn't be saved is tried once more before the hidden copy takes over
+        if (_settings.HandOverSafe)
+            TriggerRegistration.ClearWindow(Environment.ProcessId, TriggerRegistration.StateDir());
+        else
+        {
+            // Off is still unsaved and no marker could be written anywhere: the hidden copy would read On from the file and
+            // start the listener. The window's mark stays and the background copy's registration is removed again.
+            var stateDir = TriggerRegistration.StateDir();
+            TriggerRegistration.Unregister(stateDir);
+            bool still = File.Exists(TriggerRegistration.RegistrationPath(stateDir));
+            Log.Write(still
+                ? "web trigger: Off couldn't be saved and no marker could be written, and the background copy's registration couldn't be removed, so it may still take the port"
+                : "web trigger: Off couldn't be saved and no marker could be written, so the background copy isn't handed the port");
+        }
         _triggerOwner?.Stop();   // the port closes with the app, and nothing keeps trying (kept running in the tray, it stays open)
         _tray.Visible = false;
         _tray.Dispose();
@@ -2306,8 +2419,16 @@ public sealed class MainForm : Form
         finally { row.RefreshCancellation(); }
     }
 
-    /// <summary>A latest-version slot of an app that's held and already installed (a hold set after the batch started).</summary>
-    private bool HeldNow(AppRowControl row, string? tag, string? installed) => tag == null && installed != null && IsHeld(row.App.Id);
+    /// <summary>The app's own show lock as claude.json says now (or every app's, while it can't be read): read again,
+    /// because Stagehand or the app can switch it on while a batch runs with this window behind. The rows and banner
+    /// follow if it changed.</summary>
+    private bool AppLockedNow(string id)
+    {
+        var before = _lockedApps;
+        RefreshLockedApps(apply: false);
+        if (!before.SameAs(_lockedApps)) ApplyLock();
+        return AppLocked(id);
+    }
 
     /// <summary>Stops a running batch: cancels the download in flight and starts nothing more (a slot that has
     /// already downloaded still finishes installing).</summary>
@@ -2394,8 +2515,11 @@ public sealed class MainForm : Form
                 : Versions.LatestFor(releases, assetName);   // per edition
             if (rel == null) throw new Exception($"Version {tag ?? "latest"} not found.");
             if (tag != null) tag = rel.TagName;   // the release's real tag from here on
-            var asset = rel.Assets.FirstOrDefault(a => a.Name == assetName)
-                ?? throw new Exception($"No Windows asset in {rel.TagName}.");
+            // The same answer as the ⋯ version list (VersionChoice): a release without this edition's file for this PC.
+            var asset = rel.Assets.FirstOrDefault(a => VersionChoice.HasBuild(new[] { a.Name }, assetName))
+                ?? throw new Exception(VersionChoice.MissingError(
+                    row.App.HasVariants ? row.App.VariantLabel(variantId) : null,
+                    VersionChoice.PlatformWords(Platform.OsIsArm64, RunsEmulated(row)), VersionCompare.Display(rel.TagName)));
             // A strict install (everything but the hand-picked version list) needs signed checksums: say so now
             // rather than after downloading 300–450 MB that could never pass.
             if (!lenient && !Versions.HasSignedManifest(rel))
@@ -2406,7 +2530,7 @@ public sealed class MainForm : Form
             var shortfall = DiskSpace.Shortfall(DiskSpace.Required(asset.Size, assetName), InstallManager.Shared.FreeSpace());
             if (shortfall != null) throw new Exception(shortfall);
 
-            var cache = Path.Combine(InstallManager.Shared.CacheDir, $"{row.App.Id}-{rel.TagName}-{assetName}");
+            var cache = Path.Combine(InstallManager.Shared.CacheDir, PathSafe.CacheFile(row.App.Id, rel.TagName, assetName));
             var progress = new Progress<double>(p => row.SetProgress(p));
             await client.DownloadAssetAsync(row.App.Owner, row.App.Repo, asset.Id, cache, progress, cts.Token,
                                             DownloadLimits.MaxFor(asset.Name, asset.Size), asset.Name);
@@ -2507,6 +2631,23 @@ public sealed class MainForm : Form
                 Log.Write($"install {row.App.Id} {rel.TagName}: BLOCKED (strict) — {reason}");
                 throw new Exception($"Couldn't verify the download — {reason}. Install aborted for safety.");
             }
+            // A hand-picked older version that can't be fully verified: ask first, before any app is closed or anything
+            // on disk changes. No installs nothing and closes nothing.
+            if (d.Lenient && verification != VerifyResult.Verified && !d.Unattended)
+            {
+                var why = InstallManager.StrictFailureReason(verification, assetName);
+                row.SetPhase("Waiting…", indeterminate: true, cancellable: true);
+                var go = HouseMessage.Show(this, VersionChoice.UnsignedQuestion(row.App.Name + row.App.VariantSuffix(variantId), rel.TagName, why),
+                    "Install an unverified version?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
+                if (!go)
+                {
+                    row.SetPhase(null);
+                    _ = Task.Run(() => InstallManager.TryDelete(cache));
+                    Log.Write($"install {row.App.Id} {rel.TagName}: not installed — unverified version declined ({why})");
+                    return null;
+                }
+                Log.Write($"install {row.App.Id} {rel.TagName}: unverified version accepted ({why})");
+            }
             // The app is open: ASK instead of failing with "file in use". Yes → close it (it may prompt to save) and wait
             // for it to exit; No → skip quietly, the row keeps its Update button. Show lock, or claude.json damaged or
             // busy (read afresh each time), before the question is raised (it brings the launcher to the front, over the
@@ -2518,7 +2659,9 @@ public sealed class MainForm : Form
             InstallSteps.Outcome step;
             try
             {
-                step = await InstallSteps.AfterVerifyAsync(() => BlockedByLock(what), running.Length > 0, d.Unattended,
+                // An update to the latest (a batch's slot) is also stopped by the app's own show lock, read again here.
+                step = await InstallSteps.AfterVerifyAsync(
+                    InstallSteps.BlockedFor(() => BlockedByLock(what), d.Tag == null, () => AppLockedNow(row.App.Id)), running.Length > 0, d.Unattended,
                     ask: () =>
                     {
                         row.SetPhase("Waiting…", indeterminate: true, cancellable: true);
@@ -2691,12 +2834,11 @@ public sealed class MainForm : Form
         {
             var (row, vid, tag) = work[i];
             var now = InstallManager.Shared.InstalledVersion(row.App.InstallKey(vid));
-            // Held after the batch started: an update (latest, already installed) leaves it where it is.
-            if (HeldNow(row, tag, now)) return "is held";
-            if (installedAtStart[i] != null && now == null) return "was removed meanwhile";
             var target = tag ?? Versions.LatestFor(row.Releases, AssetFor(row.App, vid))?.TagName;
-            if (now != null && target != null && VersionCompare.Equal(now, target)) return $"is already at {VersionCompare.Display(target)}";
-            return null;
+            // One rule, asked at every step: a hold, an app's own show lock (read from claude.json now, not as it was when
+            // the list was built), a removal or an update made by hand since then.
+            var skip = BatchEligibility.Check(tag == null, installedAtStart[i], now, IsHeld(row.App.Id), AppLockedNow(row.App.Id), target);
+            return BatchEligibility.Words(skip, target);
         }
         Task<Downloaded?>? next = null;
         try
@@ -2746,9 +2888,25 @@ public sealed class MainForm : Form
                 {
                     Log.Write($"install {row.App.Id}: retrying once after a transient error: {err.Message}");
                     await Task.Delay(2000);
-                    var rd = await DownloadSlotAsync(row, tag, vid, interactive: false, unattended, token);
-                    err = rd != null ? await InstallDownloadedAsync(rd, interactive: false)
-                                     : (_lastFailure.TryGetValue(key, out var re) ? re : null);
+                    // Asked again after the wait: a hold, an app's own show lock, a removal or an update made meanwhile.
+                    if (token.IsCancellationRequested || Locked) err = null;
+                    else if (SkipReason(i) is { } afterWait)
+                    {
+                        Log.Write($"{title}: {row.App.Id} {afterWait} — retry skipped");
+                        err = null;
+                    }
+                    else
+                    {
+                        var rd = await DownloadSlotAsync(row, tag, vid, interactive: false, unattended, token);
+                        if (rd != null && SkipReason(i) is { } lateRetry)
+                        {
+                            DiscardDownloaded(rd);
+                            Log.Write($"{title}: {row.App.Id} {lateRetry} — retry skipped");
+                            err = null;
+                        }
+                        else err = rd != null ? await InstallDownloadedAsync(rd, interactive: false)
+                                              : (_lastFailure.TryGetValue(key, out var re) ? re : null);
+                    }
                 }
                 if (err != null)
                     failures.Add((vid == null ? row.DisplayName : $"{row.DisplayName} ({row.App.VariantLabel(vid)})", err.Message));
@@ -2766,7 +2924,8 @@ public sealed class MainForm : Form
                         if (dropped != null) DiscardDownloaded(dropped);
                         next = null;
                     }
-                    var rest = work.Skip(i + 1).Where(w => !HeldNow(w.row, w.tag, InstallManager.Shared.InstalledVersion(w.row.App.InstallKey(w.vid)))).ToList();
+                    var rest = work.Skip(i + 1).Where(w => !BatchEligibility.KeptWhereItIs(w.tag == null, InstallManager.Shared.InstalledVersion(w.row.App.InstallKey(w.vid)),
+                                                                                       IsHeld(w.row.App.Id), AppLocked(w.row.App.Id))).ToList();
                     foreach (var (rrow, rvid, _) in rest)
                         failures.Add((rvid == null ? rrow.DisplayName : $"{rrow.DisplayName} ({rrow.App.VariantLabel(rvid)})", ServerBusy.NotStarted));
                     // Each row left out says so ("Server busy"), unless it is at work or already shows its own busy answer.
@@ -2951,7 +3110,9 @@ public sealed class MainForm : Form
     /// file name, so shortcuts keep working) and restart into it. Apps that are open keep running. Refused under show lock
     /// and while installs run (the restart would end them); a folder Windows won't let us change gets the old
     /// saved-to-Downloads route.</summary>
-    private async Task UpdateLauncherAsync()
+    /// <param name="expectedTag">The release Settings showed: if the newest build is another one by now, it is named and
+    /// nothing is replaced (the person presses Update again to take it).</param>
+    private async Task UpdateLauncherAsync(string? expectedTag = null)
     {
         if (_catalog.Self == null || _launcherUpdating) return;
         // As the command line's --self-update: show lock, or a damaged claude.json (read afresh).
@@ -2975,7 +3136,7 @@ public sealed class MainForm : Form
         {
             var progress = new Progress<double>(p => button.Text = $"Downloading… {Math.Clamp(p, 0, 1) * 100:0}%");
             var staged = await LauncherUpdate.DownloadAsync(_catalog.Self, AuthClient.SelfUpdate(_settings, _catalog.DownloadServer),
-                                                            CurrentVersion(), progress);
+                                                            CurrentVersion(), progress, expectedTag, _settings.DevChannel);
             // Read again after the download, right before the swap: show lock turned on, or claude.json damaged, while it
             // downloaded swaps nothing.
             if (InstallLock.Message(InstallLockReason(), "Show lock is on — turn it off to update JB Theatre Tools.") is { } refusedNow)
@@ -3028,6 +3189,12 @@ public sealed class MainForm : Form
             }
             _reallyQuit = true;   // the new launcher is up (or still starting after 45 s): this one steps aside
             Close();
+        }
+        catch (LauncherUpdate.TargetChangedException changed)
+        {
+            Log.Write($"self-update: {changed.Tag} is the newest now, not {expectedTag}; nothing changed");
+            _updateBannerText.Text = $"JB Theatre Tools {changed.Tag} is now the newest build, not {expectedTag}. Nothing was changed — press Update to take {changed.Tag}.";
+            _updateBanner.Visible = true;
         }
         catch (Exception ex)
         {
@@ -3124,7 +3291,7 @@ public sealed class MainForm : Form
         {
             _updateBannerText.Text = "Updating JB Theatre Tools…";
             _updateBanner.Visible = true;   // the progress shows on its button
-            _ = UpdateLauncherAsync();
+            _ = UpdateLauncherAsync(dlg.RequestedLauncherTag);
         }
     }
 
@@ -3606,7 +3773,8 @@ public sealed class MainForm : Form
         import.Click += async (_, _) => await ImportSetupAsync();
         menu.Items.Add(import);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Copy diagnostics", null, (_, _) => CopyDiagnostics(this));
+        menu.Items.Add("Copy diagnostics", null, (_, _) => CopyDiagnostics(this, false));
+        menu.Items.Add("Copy detailed log", null, (_, _) => CopyDiagnostics(this, true));
         menu.Items.Add("Open Log", null, (_, _) => OpenLogAction.Run(this));
         HouseMenu.Apply(menu, DeviceDpi);
         menu.Show(_moreBtn, new Point(0, _moreBtn.Height + S(4)));
@@ -3704,18 +3872,18 @@ public sealed class MainForm : Form
         var installedKeys = new HashSet<string>(AllSlots().Where(x => InstallManager.Shared.InstalledVersion(x.key) != null).Select(x => x.key));
         // A development build named in the file installs only with Development builds on here: otherwise the preview
         // lists it under Skipped rather than promising it.
-        var plan = SetupPlanner.Build(profile, catalog, installedKeys, allowDevTags: Versions.DevChannel);
-        // An edition with no Windows build (a Mac-only Full edition) can't install here.
-        foreach (var i in plan.ToInstall.ToList())
-        {
-            var app = _catalog.Apps.First(a => a.Id == i.AppId);
-            if (AssetFor(app, i.VariantId ?? app.Variants?.FirstOrDefault()?.Id) != null) continue;
-            plan.ToInstall.Remove(i);
-            plan.Skipped.Add($"{i.Label} — no Windows build");
-        }
+        // An edition with no Windows build (a Mac-only Full edition) can't install here: it is skipped before anything is
+        // decided for it, so it adds no app-wide hold either.
+        var plan = SetupPlanner.Build(profile, catalog, installedKeys, allowDevTags: Versions.DevChannel,
+            canInstall: (appId, vid) =>
+            {
+                var app = _catalog.Apps.First(a => a.Id == appId);
+                return AssetFor(app, vid ?? app.Variants?.FirstOrDefault()?.Id) != null;
+            },
+            unavailable: "no Windows build");
         bool dark = Theme.IsDark(_settings.Appearance);
-        using var preview = new ImportPreviewDialog(SetupPlanner.Summary(plan), profile.AppLayout != null,
-                                                    plan.ToInstall.Count > 0, Path.GetFileName(ofd.FileName), dark);
+        using var preview = new ImportPreviewDialog(SetupPlanner.Summary(plan), plan, profile.AppLayout != null,
+                                                    Path.GetFileName(ofd.FileName), dark);
         if (preview.ShowDialog(this) != DialogResult.OK) return;
         // Something may have started while the dialogs were open (an automatic update, show lock).
         if (InstallLock.Message(InstallLockReason(), "Show lock is on — turn it off to import a setup.") is { } refusedNow)
@@ -3730,17 +3898,25 @@ public sealed class MainForm : Form
             return;
         }
 
-        foreach (var id in plan.HoldIds) if (!_settings.HeldApps.Contains(id)) _settings.HeldApps.Add(id);
-        if (preview.ApplyLayout && profile.AppLayout is { } layout)
+        // Saved first; a refused save puts every list back, says why, and stops here (no row redraw, no downloads).
+        var imported = ImportSettings.Apply(
+            read: () => new ImportLists(_settings.HeldApps, _settings.PinnedApps, _settings.HiddenApps, _settings.AppOrder,
+                                        _settings.CategoryOrder, _settings.CollapsedCategories),
+            write: l =>
+            {
+                _settings.HeldApps = l.Held; _settings.PinnedApps = l.Pinned; _settings.HiddenApps = l.Hidden;
+                _settings.AppOrder = l.Order; _settings.CategoryOrder = l.CategoryOrder; _settings.CollapsedCategories = l.Collapsed;
+            },
+            save: _settings.Save,
+            holdIds: plan.HoldIds,
+            layout: preview.ApplyLayout ? profile.AppLayout : null,
+            knownApps: _catalog.Apps.Select(a => a.Id).ToHashSet());
+        if (!imported.Saved)
         {
-            var known = _catalog.Apps.Select(a => a.Id).ToHashSet();
-            _settings.PinnedApps = layout.Pinned.Where(known.Contains).Distinct().ToList();
-            _settings.HiddenApps = layout.Hidden.Where(known.Contains).Distinct().ToList();
-            _settings.AppOrder = layout.Order.Where(known.Contains).Distinct().ToList();
-            _settings.CategoryOrder = layout.CategoryOrder.Distinct().ToList();
-            _settings.CollapsedCategories = layout.Collapsed.Distinct().ToList();
+            Log.Write("import setup: not applied — the settings couldn't be saved");
+            HouseMessage.Show(this, imported.Problem, "Import setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
         }
-        _settings.Save();
         foreach (var r in _rows) r.RefreshHeld();
         ApplyRowOrder();   // re-reads pins / hidden / order
         RefreshDownloadAllButton();
@@ -3860,7 +4036,7 @@ public sealed class MainForm : Form
 
     // ── Diagnostics ─────────────────────────────────────────────────────────────────────────────
 
-    private string BuildDiagnostics()
+    private string BuildDiagnostics(bool detailed)
     {
         string? host = null;
         if (_settings.AuthMode == "server" && Uri.TryCreate(AuthClient.ResolveServerUrl(_settings, _catalog.DownloadServer),
@@ -3872,7 +4048,8 @@ public sealed class MainForm : Form
             CurrentVersion(), RuntimeInformation.OSDescription, RuntimeInformation.ProcessArchitecture.ToString(),
             _settings.AuthMode == "server" ? "Download server" : "GitHub token", host, _settings.DevChannel, Locked,
             _settings.InstallToApplications ? "Launcher, plus Start menu & Desktop shortcuts" : "Launcher, plus Start menu",
-            apps, Log.Tail(Diagnostics.LogLines), DateTimeOffset.UtcNow));
+            apps, detailed ? Log.Tail(Diagnostics.LogLines) : new List<string>(), DateTimeOffset.UtcNow),
+            detailed, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
     }
 
     private static string StatusText(RowStatus s) => s switch
@@ -3890,12 +4067,14 @@ public sealed class MainForm : Form
 
     /// <param name="owner">The window the confirmation sits on: the Settings dialog when it was asked for there (the
     /// main window is disabled under it), else this one.</param>
-    private void CopyDiagnostics(IWin32Window owner)
+    private void CopyDiagnostics(IWin32Window owner, bool detailed = false)
     {
         try
         {
-            Clipboard.SetText(BuildDiagnostics());
-            HouseMessage.Show(owner, "Diagnostics copied — paste them into a message when you ask for help. They contain no passwords or tokens.",
+            Clipboard.SetText(BuildDiagnostics(detailed));
+            HouseMessage.Show(owner, detailed
+                    ? "Detailed log copied. It includes recent log lines, which can name folders and files, so read it before you paste it. It contains no passwords or tokens."
+                    : "Summary copied — paste it into a message when you ask for help. It has versions and each app's state, with no log lines, and no passwords or tokens.",
                             "Copy diagnostics", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception ex)

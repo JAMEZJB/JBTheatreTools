@@ -1001,7 +1001,8 @@ public static class LauncherSettings
         catch (SettingsSeal.SealException e) { throw new SuiteBackup.Failure(SuiteBackup.FailureKind.Other, e.Message); }
     }
 
-    public sealed record Outcome(List<string> Restored, List<JsonObject> Attention, List<string> Warnings);
+    /// <param name="SecretsWritten">How many saved passwords the restore has already put in the password store.</param>
+    public sealed record Outcome(List<string> Restored, List<JsonObject> Attention, List<string> Warnings, int SecretsWritten = 0);
 
     /// <summary>Restores the launcher's settings from a file. A wrong passphrase changes nothing.</summary>
     public static Outcome Restore(byte[] data, ILauncherPrefs prefs, ILauncherSecrets secrets, string? passphrase, bool restoreSecrets)
@@ -1029,11 +1030,12 @@ public static class LauncherSettings
             restored.Add("Launcher settings");
         }
         var toWrite = new Dictionary<string, string>();
+        int secretsWritten = 0;
         foreach (var (k, v) in values)
             if (k.StartsWith(StorePrefix, StringComparison.Ordinal) && v.Length > 0) toWrite[k[StorePrefix.Length..]] = v;
         if (toWrite.Count > 0)
         {
-            try { secrets.Write(toWrite); } catch (Exception ex) { warnings.Add(ex.Message); }
+            try { secrets.Write(toWrite); secretsWritten = toWrite.Count; } catch (Exception ex) { warnings.Add(ex.Message); }
         }
         var haveNow = secrets.Present().Select(p => p.Name).ToHashSet();
         var missing = new List<string>();
@@ -1046,7 +1048,7 @@ public static class LauncherSettings
         }
         if (missing.Count > 0)
             attention.Add(new JsonObject { ["label"] = "Passwords", ["message"] = "Enter them again in Settings: " + string.Join("; ", missing) + "." });
-        return new Outcome(restored, attention, warnings);
+        return new Outcome(restored, attention, warnings, secretsWritten);
     }
 }
 
@@ -1935,14 +1937,24 @@ public sealed class RestoreAllRun
         if (line.State != LineState.Retry) _finished.Add(line.Id);
     }
 
+    /// <summary>The confirmed plan of one run, frozen when Restore is pressed: what each app does, whether the
+    /// launcher's own settings are restored, and whether saved passwords come back. Later changes to the review's
+    /// choices (the window also locks them while it runs) cannot add, drop or alter a step of that run.</summary>
+    public sealed record Plan(IReadOnlyDictionary<string, Step> Steps, bool Launcher, bool Secrets);
+
+    /// <summary>The plan the next run would follow, read now.</summary>
+    public Plan Freeze() =>
+        new(Parts.ToDictionary(p => p.Id, StepOf, StringComparer.Ordinal), LauncherPending, RestoreSecrets);
+
     /// <summary>One Restore or Try Again with <paramref name="pass"/> (null: none typed). The caller clears the typed
     /// passphrase after every attempt.</summary>
     public async Task<Result> RunAsync(string? pass, Effects fx)
     {
         PassError = null;
-        bool secrets = RestoreSecrets;
+        var plan = Freeze();
+        bool secrets = plan.Secrets;
         // A wrong passphrase stops before anything changes (checked on the launcher's own sealed passwords).
-        if (LauncherPending)
+        if (plan.Launcher)
         {
             try { fx.VerifyLauncher(pass, secrets); }
             catch (SuiteBackup.Failure ex) { PassError = ex.Message; return Result.Refused; }
@@ -1950,7 +1962,7 @@ public sealed class RestoreAllRun
         foreach (var p in Parts) p.Open = p.Target != null && fx.IsOpen(p.Target);
         foreach (var p in Parts)
         {
-            switch (StepOf(p))
+            switch (plan.Steps[p.Id])
             {
                 case Step.Finished or Step.NotChosen:
                     continue;
@@ -1991,9 +2003,9 @@ public sealed class RestoreAllRun
                 if (Lines.Count == 0) return Result.Refused;
                 // The results say what became of it and of every part not reached: each waits for Try Again.
                 SetLine(new BackupLine(p.Id, p.Name, LineState.Retry, new() { pass == null ? PassphraseNeededLine : WrongPassphraseLine }));
-                foreach (var rest in Parts.SkipWhile(x => x != p).Skip(1).Where(x => StepOf(x) is not (Step.Finished or Step.NotChosen)))
+                foreach (var rest in Parts.SkipWhile(x => x != p).Skip(1).Where(x => plan.Steps[x.Id] is not (Step.Finished or Step.NotChosen)))
                     SetLine(new BackupLine(rest.Id, rest.Name, LineState.Retry, new() { StoppedLine }));
-                if (LauncherPending)
+                if (plan.Launcher)
                     SetLine(new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName, LineState.Retry, new() { StoppedLine }));
                 return Result.Stopped;
             }
@@ -2005,7 +2017,7 @@ public sealed class RestoreAllRun
             }
             SetLine(SuiteBackup.Line(p.Id, p.Name, outcome));
         }
-        if (LauncherPending)
+        if (plan.Launcher)
         {
             fx.Say("Restoring JB Theatre Tools…");
             SetLine(fx.RestoreLauncher(pass, secrets));

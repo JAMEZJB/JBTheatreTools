@@ -233,7 +233,8 @@ struct ContentView: View {
                 .disabled(state.batchStopRequested)
                 .help("Stop after the app that's installing now — the download in progress is cancelled")
             } else if state.hasVisibleRows, state.hasCredentials, !state.installsLocked,
-               state.updatesAvailable > 0 || state.hasAnyToDownload(includeFull: false) {
+               BatchEditions.showsMenu(updates: state.updatesAvailable, ordinaryWork: state.hasAnyToDownload(includeFull: false),
+                                       inclusiveWork: state.hasFullVariants && state.hasAnyToDownload(includeFull: true)) {
                 let updates = state.updatesAvailable
                 Menu {
                     if updates > 0 {
@@ -245,6 +246,7 @@ struct ContentView: View {
                     Button {
                         Task { await downloadAllAction(includeFull: false) }
                     } label: { Label("Install every app\(sizeSuffix(state.downloadAllBytes(includeFull: false)))", systemImage: "square.and.arrow.down") }
+                    .disabled(!BatchEditions.ordinaryActionEnabled(ordinaryWork: state.hasAnyToDownload(includeFull: false)))
                     if state.hasFullVariants {
                         Button {
                             Task { await downloadAllAction(includeFull: true) }
@@ -302,6 +304,7 @@ struct ContentView: View {
                 .disabled(state.installsLocked || state.batchRunning)
             Divider()
             Button { state.copyDiagnostics() } label: { Label("Copy Diagnostics", systemImage: "doc.on.clipboard") }
+            Button { state.copyDiagnostics(detailed: true) } label: { Label("Copy Detailed Log", systemImage: "doc.text.magnifyingglass") }
             Button { AppLog.shared.open() } label: { Label("Open Log", systemImage: "doc.text") }
         } label: {
             // An HStack, not `Label`: the borderless popup renders a Label blank. Worded, like every header button
@@ -514,7 +517,7 @@ struct ContentView: View {
             }
             Spacer()
             Button {
-                Task { await state.updateLauncher() }
+                Task { await state.updateLauncher(expectedTag: version) }
             } label: {
                 if state.launcherDownloading { ProgressView().controlSize(.small) }
                 else { Text(state.launcherPendingRestart != nil ? "Restart" : "Update") }
@@ -960,13 +963,13 @@ struct ListSectionHeader: View {
                         cursor.point = CGPoint(x: slot.minX + 16, y: slot.minY + 14)
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + DragTiming.dropSettle) {
-                        state.setCategoryOrder(order)
+                        state.setVisibleCategoryOrder(order)
                         catOrder = nil
                         draggingCategory = nil
                         cursor.settling = false
                     }
                 } else {
-                    state.setCategoryOrder(order)
+                    state.setVisibleCategoryOrder(order)
                     catOrder = nil
                     draggingCategory = nil
                 }
@@ -1389,7 +1392,7 @@ struct AppRowView: View, Equatable {
         case .noRelease:
             badge("No release", color: .jbText2)
         case .missingAsset:
-            badge("No macOS build", color: .jbWarn)
+            badge(state.missingBuildText(row), color: .jbWarn)
         case .error(let msg):
             badge("Error", color: .jbDanger).help(msg)
         case .noAccess:
@@ -1460,7 +1463,6 @@ struct AppRowView: View, Equatable {
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(Color.selectorBlue)
             .padding(2)
-            .opacity(row.busy ? 0.45 : 1)
     }
 
     /// Overflow menu: pin/hide/reorder, pick a variant, install a specific (older) version, or uninstall.
@@ -1474,7 +1476,8 @@ struct AppRowView: View, Equatable {
         }
         .jbMenuPill(.icon)   // house rule 21: selectors/menus are slate-blue, not the purple accent
         .fixedSize()
-        .disabled(row.busy)
+        // On while the row is busy, as in the grid: Details stays one click away (the menu's installs and edition switch
+        // are off then).
         .help("Edition, reorder, other versions & uninstall")
     }
 
@@ -1617,6 +1620,7 @@ struct AppMenuButtons: View {
         Group {
             arrangeSection
             infoSection
+            otherEditionsSection
             variantSection
             archSection
             versionsSection
@@ -1653,6 +1657,24 @@ struct AppMenuButtons: View {
         }
     }
 
+    /// Launch (and Update) for each installed edition other than the chosen one, named: with Light chosen and only Full
+    /// installed the row would otherwise offer nothing to open.
+    @ViewBuilder private var otherEditionsSection: some View {
+        let others = state.otherEditions(row)
+        if !others.isEmpty {
+            Divider()
+            ForEach(others) { o in
+                Button("Launch \(row.app.name) (\(o.label))") { state.launchSlot(row.app.installKey(variantId: o.variant)) }
+                if let tag = o.updateTag {
+                    Button("Update \(o.label) to \(VersionDisplay.display(tag))") {
+                        Task { await state.install(row.id, variantOverride: o.variant) }
+                    }
+                    .disabled(state.installsLocked || row.busy)
+                }
+            }
+        }
+    }
+
     @ViewBuilder private var variantSection: some View {
         if row.app.hasVariants, let vs = row.app.variants {
             Divider()
@@ -1662,6 +1684,7 @@ struct AppMenuButtons: View {
             )) {
                 ForEach(vs) { Text($0.label).tag($0.id) }
             }
+            .disabled(row.busy)
         }
     }
 
@@ -1686,7 +1709,7 @@ struct AppMenuButtons: View {
                 ForEach(offered) { rel in
                     Button { Task { await state.install(row.id, tag: rel.tagName, lenient: true) } }
                         label: { Text(versionLabel(rel)) }
-                        .disabled(state.installsLocked || row.busy)
+                        .disabled(state.installsLocked || row.busy || !state.hasBuild(rel, for: row))
                 }
             }
         }
@@ -1712,10 +1735,8 @@ struct AppMenuButtons: View {
     }
 
     private func versionLabel(_ rel: ReleaseInfo) -> String {
-        var s = rel.tagName
-        if rel.prerelease { s += " (pre-release)" }
-        if rel.tagName == row.installed { s += "  ✓ installed" }
-        return s
+        VersionChoice.caption(tag: rel.tagName, prerelease: rel.prerelease, installed: rel.tagName == row.installed,
+                              hasBuild: state.hasBuild(rel, for: row), edition: state.editionLabel(row), platform: "macOS")
     }
 }
 
@@ -1865,7 +1886,7 @@ struct AppGridTile: View, Equatable {
         case .installed:       base = row.installed ?? "Installed"
         case .notInstalled:    base = "Install"
         case .noRelease:       base = "No release"
-        case .missingAsset:    base = "No macOS build"
+        case .missingAsset:    base = state.missingBuildText(row)
         case .checking:        base = "Checking…"
         case .error:           base = "Error"
         default:               base = row.installed ?? " "

@@ -48,14 +48,16 @@ public static class Versions
     /// PC's build: Dev channel ON, the highest including the launcher's own dev builds (a dev build reports its full tag
     /// via InformationalVersion, stamped by build-win.sh from JBTT_VERSION); OFF, the latest release — and when THIS copy
     /// is a dev build, that release even if it's older ("back to release"). See VersionCompare.PickLauncher.</summary>
-    public static async Task<ReleaseInfo?> LauncherTargetAsync(GitHubClient client, SelfInfo self, string current)
+    /// <param name="devChannel">The channel to pick for; null = this PC's saved one (<see cref="DevChannel"/>). Settings passes
+    /// the switch as it is shown right now, which the saved one only follows after Settings closes.</param>
+    public static async Task<ReleaseInfo?> LauncherTargetAsync(GitHubClient client, SelfInfo self, string current, bool? devChannel = null)
     {
         // Only a release that has THIS PC's build: a development build can be published for one platform only (a
         // Mac-only dev build was offered here and failed with "no asset named JBTheatreTools-Windows-x64.exe").
         self.Assets.TryGetValue(Platform.AssetKey, out var assetName);
         var releases = (await client.ReleasesAsync(self.Owner, self.Repo)).Where(r => !r.Draft);
         return VersionCompare.PickLauncher(releases, r => r.TagName, r => r.Prerelease,
-            r => assetName != null && r.Assets.Any(a => a.Name == assetName), current, DevChannel);
+            r => assetName != null && r.Assets.Any(a => a.Name == assetName), current, devChannel ?? DevChannel);
     }
 
     /// <summary>The releases a person is shown or offered (release notes, the ⋯ version list, Roll Back): development

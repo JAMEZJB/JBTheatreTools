@@ -69,7 +69,8 @@ object AndroidAsset {
         app.assets(variantId)[PLATFORM_KEY]?.let { out += it }
         prefix(app, variantId)?.let { out += "$it-v$v-android-arm64.apk" }
         out += "${app.repo}-v$v-android-arm64.apk"
-        return out.distinct()
+        // A name built from a release tag is only ever used if it is one plain file name (see [SafeFileName]).
+        return out.distinct().filter { SafeFileName.isPlainBaseName(it) }
     }
 
     /** The published asset name that matches one of [candidates], or null when the release has none. */
@@ -80,4 +81,23 @@ object AndroidAsset {
 
     /** The sidecar published beside the APK. */
     fun sha256SidecarName(apkName: String): String = "$apkName.sha256"
+}
+
+/**
+ * A file name taken from a release feed (a tag, an asset name) is only accepted as ONE plain base name: no path
+ * separator, no "..", no control character, and an allowed extension. Checked before anything is created, written or
+ * deleted under the downloads folder.
+ */
+object SafeFileName {
+    const val MAX_LENGTH = 160
+
+    fun isPlainBaseName(name: String, allowedExtensions: Set<String> = setOf(".apk")): Boolean {
+        if (name.isEmpty() || name.length > MAX_LENGTH) return false
+        if (name == "." || name.contains("..")) return false
+        if (name.any { it == '/' || it == '\\' || it.code < 0x20 || it.code == 0x7f }) return false
+        if (name != name.trim()) return false
+        val lower = name.lowercase()
+        val ext = allowedExtensions.firstOrNull { lower.endsWith(it.lowercase()) } ?: return false
+        return name.length > ext.length
+    }
 }

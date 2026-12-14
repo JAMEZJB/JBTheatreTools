@@ -580,13 +580,31 @@ final class RestoreAllModel: ObservableObject {
         await run(.live(state))
     }
 
+    /// The confirmed plan of one run, frozen when Restore is pressed: what each app does, whether the launcher's own
+    /// settings are restored, and whether saved passwords come back. A change to the choices while the run goes (the
+    /// sheet hides them then too) cannot add, drop or alter a step of that run. The same on Windows
+    /// (`RestoreAllRun.Plan`).
+    struct Plan: Equatable {
+        var steps: [String: RestoreStep]
+        var launcher: Bool
+        var secrets: Bool
+    }
+
+    /// The plan the next run would follow, read now.
+    func freeze() -> Plan {
+        Plan(steps: Dictionary(rows.map { ($0.id, step($0)) }, uniquingKeysWith: { a, _ in a }),
+             launcher: launcherPending, secrets: restoreSecrets)
+    }
+
     func run(_ fx: RestoreAllEffects) async {
         passError = nil
+        let plan = freeze()
+        let restoreSecrets = plan.secrets
         let pass = passphrase.isEmpty ? nil : passphrase
         // Cleared at every attempt, whatever it comes to: the typed passphrase is never kept to make a button work.
         passphrase = ""
         // A wrong passphrase stops before anything changes (checked on the launcher's own sealed passwords).
-        if launcherPending, let data = launcherData {
+        if plan.launcher, let data = launcherData {
             do { try fx.verifyLauncher(data, pass, restoreSecrets) }
             catch { passError = error.localizedDescription; return }
         }
@@ -595,7 +613,7 @@ final class RestoreAllModel: ObservableObject {
         for idx in rows.indices {
             let row = rows[idx]
             let name = row.catalogApp?.name ?? row.app.name
-            switch step(row) {
+            switch plan.steps[row.id] ?? step(row) {
             case .finished, .notChosen:
                 continue
             case .unreadable:
@@ -639,11 +657,11 @@ final class RestoreAllModel: ObservableObject {
                 // The results say what became of it and of every part not reached: each waits for Try Again.
                 setLine(SuiteBackupLine(id: row.id, name: name, state: .retry,
                                         detail: [pass == nil ? Self.passphraseNeededLine : Self.wrongPassphraseLine]))
-                for later in rows[(idx + 1)...] where ![.finished, .notChosen].contains(step(later)) {
+                for later in rows[(idx + 1)...] where ![.finished, .notChosen].contains(plan.steps[later.id] ?? step(later)) {
                     setLine(SuiteBackupLine(id: later.id, name: later.catalogApp?.name ?? later.app.name, state: .retry,
                                             detail: [Self.stoppedLine]))
                 }
-                if launcherPending {
+                if plan.launcher {
                     setLine(SuiteBackupLine(id: SuiteBackup.launcherId, name: SuiteBackup.launcherName, state: .retry,
                                             detail: [Self.stoppedLine]))
                 }
@@ -657,7 +675,7 @@ final class RestoreAllModel: ObservableObject {
             }
             setLine(SuiteBackup.line(id: row.id, name: name, outcome))
         }
-        if launcherPending, let data = launcherData {
+        if plan.launcher, let data = launcherData {
             phase = .running("Restoring JB Theatre Tools\u{2026}")
             setLine(fx.restoreLauncher(data, pass, restoreSecrets))
         }

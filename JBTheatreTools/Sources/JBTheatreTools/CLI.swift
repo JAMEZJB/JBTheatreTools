@@ -146,10 +146,8 @@ enum CLI {
         // Show lock (set in the app) pauses installs, updates and uninstalls — the command line honours it too, and
         // refuses before touching the Keychain. A damaged claude.json counts as show lock on (fail closed).
         // The backup harness's test home (`JBTT_BACKUP_TEST_HOME`) has its own claude.json: the real one is never read.
-        let testHomeClaude = ProcessInfo.processInfo.environment["JBTT_BACKUP_TEST_HOME"]
-            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).appendingPathComponent("claude.json") }
         if let why = showLockRefusal(cmd, launcherLock: UserDefaults.standard.bool(forKey: AppState.showLockKey),
-                                     claude: testHomeClaude ?? ClaudeSettingsFile.url) {
+                                     claude: lockCheckClaudeFile) {
             AppLog.shared.log("cli: \(cmd) refused: \(why)")
             fputs("error: \(why)\n", stderr)
             exit(ExitCode.showLock)
@@ -479,6 +477,14 @@ enum CLI {
                     fputs("error: refusing to install \(appName) \(rel.tagName) — \(reason). (Re-run with --tag \(rel.tagName) to install it anyway, unverified.)\n", stderr)
                     exit(1)
                 }
+                // Read again after the download and its checks, right before the install: show lock turned on, or
+                // claude.json damaged, while it downloaded installs nothing (the same refusal and exit code as before).
+                if let why = showLockRefusal("--install", launcherLock: UserDefaults.standard.bool(forKey: AppState.showLockKey),
+                                             claude: lockCheckClaudeFile) {
+                    try? FileManager.default.removeItem(at: zip)
+                    AppLog.shared.log("cli: install \(slot) \(rel.tagName) downloaded but not installed: \(why)")
+                    exit(fail(ExitCode.showLock, why))
+                }
                 switch verification {
                 case .verified:       print("Verified \(asset.name) (signed sha256).")
                 case .unsigned:       print("⚠︎ \(asset.name) installed: sha256 ok but the manifest is UNSIGNED (older tag).")
@@ -509,6 +515,14 @@ enum CLI {
         /// Show lock is on, or claude.json is damaged (which counts as show lock on): 1, as show lock has always exited
         /// here (`showLockRefusal`).
         static let showLock: Int32 = 1
+    }
+
+    /// The claude.json every show lock check in a command reads: the backup harness's test home has its own (the real one
+    /// is never read there), else the real file. One place, so the check before a download and the one after agree.
+    static var lockCheckClaudeFile: URL {
+        ProcessInfo.processInfo.environment["JBTT_BACKUP_TEST_HOME"]
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).appendingPathComponent("claude.json") }
+            ?? ClaudeSettingsFile.url
     }
 
     /// The verbs show lock pauses: they install, update or remove an app, update this launcher, or restore settings.
@@ -748,7 +762,8 @@ enum CLI {
                 defer { SelfUpdate.discard(staged) }
                 // Read again after the download, right before the swap: show lock turned on, or claude.json damaged,
                 // while it downloaded swaps nothing (the same refusal and exit code as before it started).
-                if let why = showLockRefusal("--self-update", launcherLock: UserDefaults.standard.bool(forKey: AppState.showLockKey)) {
+                if let why = showLockRefusal("--self-update", launcherLock: UserDefaults.standard.bool(forKey: AppState.showLockKey),
+                                             claude: lockCheckClaudeFile) {
                     AppLog.shared.log("cli: --self-update \(target.tagName) downloaded but not installed: \(why)")
                     SelfUpdate.discard(staged)
                     exit(fail(ExitCode.showLock, why))

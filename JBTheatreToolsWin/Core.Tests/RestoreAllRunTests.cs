@@ -75,6 +75,73 @@ public sealed class RestoreAllRunTests
 
     private static string[] States(RestoreAllRun r) => r.Lines.Select(l => $"{l.Id}:{l.State}").ToArray();
 
+    // ── The confirmed plan is frozen ────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task ChoicesChangedDuringARunDoNotChangeThatRun()
+    {
+        var fake = new Fake();
+        var run = Run(fake, false, new PartSpec("a"), new PartSpec("b", Installed: false), new PartSpec("c"));
+        // "b" is skipped (not installed), "c" is ticked; mid-run someone flips Skip to Install first, unticks "c", unticks
+        // the launcher and the saved passwords.
+        run.Parts[1].InstallFirst = false;
+        bool? secretsSeen = null;
+        var fx = fake.Effects() with
+        {
+            RestoreApp = (p, t, pass, secrets) =>
+            {
+                secretsSeen ??= secrets;
+                if (p.Id == "a")
+                {
+                    run.Parts[1].InstallFirst = true;
+                    run.Parts[2].Chosen = false;
+                    run.LauncherChosen = false;
+                    run.RestoreSecrets = false;
+                }
+                return fake.Effects().RestoreApp(p, t, pass, secrets);
+            },
+        };
+        await run.RunAsync(null, fx);
+        Assert.Equal(new[] { "a", "c" }, fake.Restored);          // c still restored; its untick came too late
+        Assert.Empty(fake.Installed);                              // b was Skip when Restore was pressed
+        Assert.Equal(1, fake.LauncherRestored);                    // the launcher's settings stay in the plan
+        Assert.Equal(1, fake.LauncherVerified);
+        Assert.Equal(new[] { "a:Ok", "b:Skipped", "c:Ok", SuiteBackup.LauncherId + ":Ok" }, States(run));
+    }
+
+    [Fact]
+    public async Task AnInstallChosenBeforeRestoreIsNotDroppedMidRun()
+    {
+        var fake = new Fake();
+        var run = Run(fake, null, new PartSpec("a"), new PartSpec("b", Installed: false));
+        var fx = fake.Effects() with
+        {
+            RestoreApp = (p, t, pass, secrets) =>
+            {
+                if (p.Id == "a") run.Parts[1].InstallFirst = false;
+                return fake.Effects().RestoreApp(p, t, pass, secrets);
+            },
+        };
+        await run.RunAsync(null, fx);
+        Assert.Equal(new[] { "b" }, fake.Installed);
+        Assert.Equal(new[] { "a", "b" }, fake.Restored);
+    }
+
+    [Fact]
+    public void FreezeIsACopyOfWhatTheNextRunWouldDo()
+    {
+        var fake = new Fake();
+        var run = Run(fake, true, new PartSpec("a"), new PartSpec("b", Installed: false));
+        var plan = run.Freeze();
+        run.Parts[0].Chosen = false;
+        run.LauncherChosen = false;
+        run.RestoreSecrets = false;
+        Assert.Equal(RestoreAllRun.Step.Restore, plan.Steps["a"]);
+        Assert.Equal(RestoreAllRun.Step.Install, plan.Steps["b"]);
+        Assert.True(plan.Launcher);
+        Assert.True(plan.Secrets);
+    }
+
     // ── An open app ──────────────────────────────────────────────────────────────────────────────
 
     [Fact]
@@ -417,6 +484,13 @@ public sealed class RestoreAllRunTests
                                      "_checkAgain.Click += (_, _) => { RefreshOpen(); UpdateState(); };",
                                      "Activated += (_, _) => { if (!_busy) { RefreshOpen(); UpdateState(); } };" })
             Assert.True(dialog.Contains(hook), hook);
+        // The editors are locked for the whole run and released afterwards.
+        Assert.True(run.Contains("SetEditable(false);"));
+        Assert.True(run.IndexOf("SetEditable(false);") < run.IndexOf("await _run.RunAsync(pass, fx);"));
+        Assert.True(run.Contains("finally { SetEditable(true); }"));
+        var lockMethod = dialog.Member("private void SetEditable(bool on)")!;
+        foreach (var hook in new[] { "_list.Enabled = on;", "_restoreSecrets.Enabled = on;", "_pass.Enabled = on;" })
+            Assert.True(lockMethod.Contains(hook), hook);
         // A hook that is only commented out is gone.
         Assert.False(CSharpSource.Parse("a(); // _restore.Visible = screen.Action;").Contains("_restore.Visible = screen.Action;"));
     }

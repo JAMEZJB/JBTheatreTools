@@ -108,6 +108,44 @@ final class RestoreAllModelTests: XCTestCase {
 
     private func states(_ m: RestoreAllModel) -> [String] { m.lines.map { "\($0.id):\($0.state)" } }
 
+    // MARK: - The confirmed plan is frozen
+
+    func testChoicesChangedDuringARunDoNotChangeThatRun() async throws {
+        let fake = Fake()
+        let m = try model([Part(id: "a"), Part(id: "b", installed: false), Part(id: "c")], launcherProtected: false, fake: fake)
+        m.rows[1].installFirst = false   // b is Skip when Restore is pressed
+        var fx = fake.effects()
+        let inner = fx.restoreApp
+        fx.restoreApp = { [unowned m] file, slots, pass, secrets in
+            if slots[0].installKey == "a" {
+                // Mid-run: Skip becomes Install first, c is unticked, the launcher and the saved passwords too.
+                m.rows[1].installFirst = true
+                m.rows[2].include = false
+                m.includeLauncher = false
+                m.restoreSecrets = false
+            }
+            return await inner(file, slots, pass, secrets)
+        }
+        await m.run(fx)
+        XCTAssertEqual(fake.restored, ["a", "c"])
+        XCTAssertEqual(fake.installed, [], "b was Skip when Restore was pressed")
+        XCTAssertEqual(fake.launcherRestored, 1, "the launcher's settings stay in the plan")
+        XCTAssertEqual(states(m), ["a:ok", "b:skipped", "c:ok", "\(SuiteBackup.launcherId):ok"])
+    }
+
+    func testFreezeIsACopyOfWhatTheNextRunWouldDo() throws {
+        let fake = Fake()
+        let m = try model([Part(id: "a"), Part(id: "b", installed: false)], launcherProtected: true, fake: fake)
+        let plan = m.freeze()
+        m.rows[0].include = false
+        m.includeLauncher = false
+        m.restoreSecrets = false
+        XCTAssertEqual(plan.steps["a"], .restore)
+        XCTAssertEqual(plan.steps["b"], .install)
+        XCTAssertTrue(plan.launcher)
+        XCTAssertTrue(plan.secrets)
+    }
+
     // MARK: - An open app
 
     func testAnOpenProtectedAppAsksForThePassphraseOnTryAgain() async throws {

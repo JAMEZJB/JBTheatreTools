@@ -74,11 +74,11 @@ internal static class TriggerHostMain
         // The token is read again on every pass (a change made in the window applies at once).
         string Token() { var t = HeadlessTrigger.Word(TokenStore.LoadTriggerToken); Log.RegisterSecret(t); return t; }
         var trigger = new LauncherTrigger(host,
-            HeadlessTrigger.Gate(() => AppSettings.Load().WebTriggerEnabled, InstallManager.Shared.Refresh), Token, L);
+            HeadlessTrigger.Gate(() => AppSettings.LoadHonouringOff().WebTriggerEnabled, InstallManager.Shared.Refresh), Token, L);
         var owner = new WebTriggerOwner(trigger.Server, log: L);
         var runner = new TriggerHostRunner(owner, () =>
         {
-            var s = AppSettings.Load();
+            var s = AppSettings.LoadHonouringOff();   // the user's Off holds even when saving it was refused
             return new TriggerSettings(s.WebTriggerEnabled, s.WebTriggerBind, s.WebTriggerPort);
         }, Token, TriggerRegistration.StateDir(), log: L,
             windowOpen: () => TriggerRegistration.WindowRunning(TriggerRegistration.StateDir(), Environment.ProcessId, pid =>

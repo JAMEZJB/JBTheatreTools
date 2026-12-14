@@ -207,13 +207,21 @@ final class InstallLockTests: XCTestCase {
         XCTAssertFalse(raised, "not locked: no question")
     }
 
+    /// An app's own show lock stops an update to the latest (a batch's slot) at the last step too; a hand-picked version isn't one.
+    func testTheStepsReadTheAppLockForTheLatestSlot() {
+        XCTAssertTrue(InstallSteps.blockedFor(general: { false }, latestSlot: true, appLocked: { true })())
+        XCTAssertFalse(InstallSteps.blockedFor(general: { false }, latestSlot: true, appLocked: { false })())
+        XCTAssertFalse(InstallSteps.blockedFor(general: { false }, latestSlot: false, appLocked: { true })())
+        XCTAssertTrue(InstallSteps.blockedFor(general: { true }, latestSlot: false, appLocked: { false })())
+    }
+
     // MARK: - The window's wiring (AppState and SwiftUI aren't run in tests: their source is read, comments taken out)
 
     /// The install runs the steps with `blockedByLock` (the file read afresh), never the launcher's lock alone.
     func testTheInstallRunsTheStepsWithTheFreshRead() throws {
         let state = try SwiftSource.read("AppState.swift")
         let phase = try state.body(of: "private func installPhase(_ d: Downloaded, id: String) async {")
-        XCTAssertEqual(phase.count(of: "switch await InstallSteps.afterVerify(blocked: { blockedByLock(what) }, appOpen: running != nil,"), 1)
+        XCTAssertEqual(phase.count(of: "switch await InstallSteps.afterVerify(blocked: InstallSteps.blockedFor(general: { self.blockedByLock(what) }, latestSlot: d.tag == nil, appLocked: { self.appLockedNow(d.app.id) }), appOpen: running != nil,"), 1)
         XCTAssertTrue(phase.contains("ask: { await Self.askToQuit(name) }, quit: { await Self.quitAndWait(running) }) {"))
         XCTAssertTrue(phase.contains("case .install: break"))
         XCTAssertEqual(phase.count(of: "showLock"), 0, "no check of the launcher's lock alone")
@@ -241,16 +249,55 @@ final class InstallLockTests: XCTestCase {
     /// The launcher's own update reads the lock again after the download, right before the swap: in the window and on
     /// the command line.
     func testTheLaunchersOwnUpdateReadsTheLockAgainBeforeTheSwap() throws {
-        let update = try SwiftSource.read("AppState.swift").body(of: "func updateLauncher() async {")
+        let update = try SwiftSource.read("AppState.swift").body(of: "func updateLauncher(expectedTag: String? = nil) async {")
         try XCTAssertInOrder(update, ["if let reason = installLockReason() { launcherDownloadMessage = InstallLock.message(",
                                       "staged = try await SelfUpdate.download(",
                                       "if let reason = installLockReason() { SelfUpdate.discard(staged)",
                                       "SelfUpdate.swap(newBundle: staged.bundle, into: current)"])
         let cli = try SwiftSource.read("CLI.swift").body(of: "private static func selfUpdate(catalog: Catalog, token: String?) {")
         try XCTAssertInOrder(cli, ["let staged = try await SelfUpdate.download(",
-                                   "if let why = showLockRefusal(\"--self-update\", launcherLock: UserDefaults.standard.bool(forKey: AppState.showLockKey)) {",
+                                   "if let why = showLockRefusal(\"--self-update\", launcherLock: UserDefaults.standard.bool(forKey: AppState.showLockKey), claude: lockCheckClaudeFile) {",
                                    "exit(fail(ExitCode.showLock, why))",
                                    "let old = try SelfUpdate.swap(newBundle: staged.bundle, into: bundle)"])
+    }
+
+    /// `--install` reads the lock before the download and again after the checks, right before the install, from the same
+    /// claude.json (the harness's test home when set, never the real file there), as `--self-update` does.
+    func testTheCommandLineInstallReadsTheLockAgainRightBeforeInstalling() throws {
+        let cli = try SwiftSource.read("CLI.swift").body(of: "private static func install(catalog: Catalog, token: String?, id: String?, tag: String?, edition: String?, toApplications: Bool) {")
+        try XCTAssertInOrder(cli, ["try await client.downloadVerified(",
+                                   "if let why = showLockRefusal(\"--install\", launcherLock: UserDefaults.standard.bool(forKey: AppState.showLockKey), claude: lockCheckClaudeFile) {",
+                                   "exit(fail(ExitCode.showLock, why))",
+                                   "try im.install(app: app,"])
+        let all = try SwiftSource.read("CLI.swift")
+        XCTAssertEqual(all.count(of: "showLockRefusal("), 4, "the definition, the first read, and the re-reads of --install and --self-update")
+        XCTAssertFalse(all.contains("showLockRefusal(\"--self-update\", launcherLock: UserDefaults.standard.bool(forKey: AppState.showLockKey)) {"),
+                       "never without the test-home file")
+    }
+
+    /// The suite-wide show lock in a readable claude.json refuses what the command line refuses, with the launcher's own
+    /// lock off (Stagehand can turn it on while the window is in the background). An app's own lock doesn't.
+    func testAReadableFileWithShowLockOnRefusesAndTheCommandLineAgrees() throws {
+        let cases: [(String, Bool)] = [
+            (#"{"schema": 1, "showLock": true, "apps": {}}"#, true),
+            (#"{"schema": 1, "showLock": 1}"#, true),
+            (#"{"schema": 1, "showLock": "placeholder"}"#, true),
+            (#"{"schema": 1, "showLock": null}"#, true),
+            (#"{"schema": 1, "showLock": false}"#, false),
+            (#"{"schema": 1}"#, false),
+            (#"{"schema": 1, "showLock": false, "apps": {"placeholder-app": {"showLock": true}}}"#, false),
+        ]
+        for (text, locked) in cases {
+            try Data(text.utf8).write(to: claude)
+            XCTAssertEqual(InstallLock.reason(launcherLock: false, claude: claude), locked ? .showLock : nil, text)
+            for verb in ["--install", "--uninstall", "--self-update"] {
+                XCTAssertEqual(CLI.showLockRefusal(verb, launcherLock: false, claude: claude) != nil, locked, "\(verb) \(text)")
+            }
+        }
+        try Data(cases[0].0.utf8).write(to: claude)
+        XCTAssertEqual(InstallLock.reason(launcherLock: false, claude: claude), .showLock)
+        try Data(cases[4].0.utf8).write(to: claude)
+        XCTAssertNil(InstallLock.reason(launcherLock: false, claude: claude), "turned off again elsewhere: the next action goes ahead")
     }
 
     /// Every install / update / removal / roll back / import / restore path goes through `blockedByLock`, which reads the

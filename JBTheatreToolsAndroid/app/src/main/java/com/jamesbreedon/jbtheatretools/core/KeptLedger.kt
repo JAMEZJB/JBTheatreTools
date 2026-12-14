@@ -139,14 +139,23 @@ class KeptLedger(
     fun settle(isInstalled: (String) -> Boolean, isInstalling: (String) -> Boolean): Settled = synchronized(lock) {
         val seen = HashMap<String, Boolean>()
         val review = review(all(), { id -> isInstalled(id).also { seen[id] = it } }, isInstalling)
+        // The delete is the one thing that can't be undone: the package is looked at ONCE MORE right before each
+        // one, and a build is deleted only while that look says "installed" and no install of the app is running.
+        // Anything else (a removal in progress, a lookup that now disagrees) leaves the build offered as it was.
+        val stillOffered = mutableListOf<KeptBuild>()
         for (record in review.discard) {
+            if (isInstalling(record.appId) || !isInstalled(record.appId)) {
+                stillOffered += record
+                log("reinstall ${record.appId}: kept build ${record.fileName} kept (the app's state changed while looking)")
+                continue
+            }
             discard(record)
             log("reinstall ${record.appId}: installed again; kept build ${record.fileName} deleted")
         }
         val removed = review.nowRemoved.map { record ->
             nowRemoved(record).also { log("reinstall ${record.appId}: removed after all; ${record.tag} is offered to install") }
         }
-        Settled(review.copy(nowRemoved = removed), seen)
+        Settled(review.copy(offered = review.offered + stillOffered, discard = review.discard - stillOffered.toSet(), nowRemoved = removed), seen)
     }
 
     /** What [settle] did: its [review] (with [Review.nowRemoved] as re-written) and whether each app was installed. */

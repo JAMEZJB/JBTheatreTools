@@ -16,4 +16,13 @@ public static class BatchEditions
         var picked = shown != null && variants.Contains(shown) ? shown : variants[0];
         return variants.Where(v => includeFull || v == picked || isInstalled(v)).Select(v => (string?)v).ToList();
     }
+
+    /// <summary>The header's Download All menu is there when an update waits, the ordinary list has work, or the
+    /// inclusive ("plus the Full editions") list has work: a Full edition can be the only thing left to fetch.</summary>
+    public static bool ShowsMenu(int updates, bool ordinaryWork, bool inclusiveWork) =>
+        updates > 0 || ordinaryWork || inclusiveWork;
+
+    /// <summary>"Install every app" keeps its own scope (the shown and installed editions); with only Full editions
+    /// left to fetch it has nothing to do and is shown dimmed.</summary>
+    public static bool OrdinaryActionEnabled(bool ordinaryWork) => ordinaryWork;
 }

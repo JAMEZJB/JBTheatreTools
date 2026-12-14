@@ -110,13 +110,20 @@ public static partial class Cli
 
         // Verify and install the same bytes: a private copy in the download cache, never the file a caller can change —
         // its own copy, so two of these running at once (Stagehand may start several) never share one.
-        var cache = Path.Combine(InstallManager.Shared.CacheDir, $"{app.Id}-{tagName}-{Guid.NewGuid():N}-{assetName}");
+        var cache = Path.Combine(InstallManager.Shared.CacheDir, PathSafe.CacheFile(app.Id, tagName, assetName));
         try
         {
             if (RefuseIfOpen(slot, appName, "install-file") is int open) return open;
             File.Copy(file, cache, overwrite: true);
             InstallManager.VerifyLocalFile(cache, assetName, sumsPath, app.Repo, tagName);
             Console.WriteLine($"Verified {assetName} (signed sha256, {app.Repo} {tagName}).");
+            // Read again after the check, right before the install, as --install does: show lock turned on, or claude.json
+            // damaged, while it verified installs nothing.
+            if (ShowLockRefusal("--install-file", AppSettings.Load().ShowLock) is { } refusedNow)
+            {
+                Log.Write($"cli: install-file {slot} {tagName} verified but not installed: {refusedNow.Message}");
+                return Fail(refusedNow.Code, refusedNow.Message);
+            }
             if (RefuseIfOpen(slot, appName, "install-file") is int openNow) return openNow;   // opened while it verified
             var before = InstallManager.Shared.InstalledVersion(slot);
             var dest = InstallManager.Shared.Install(app, tagName, cache, assetName, toApplications, variant);

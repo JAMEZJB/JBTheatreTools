@@ -150,8 +150,13 @@ public static class SetupPlanner
     /// <param name="allowDevTags">False when Development builds are off here: an entry held at a development build
     /// is skipped — listed under Skipped, not installed and not held — so the preview never promises what the
     /// import won't do.</param>
+    /// <param name="canInstall">Asked for each edition that is not installed here (app id, edition id, null = the default):
+    /// false when this platform has no build of it. That slot is skipped (<paramref name="unavailable"/> says why) before
+    /// anything else is decided for it, so it never adds an app-wide hold: a hold is added only for a slot that can be
+    /// installed, or is installed already.</param>
     public static Plan Build(SetupProfile profile, IReadOnlyList<CatalogEntry> catalog, ISet<string> installedKeys,
-                             bool supportsVariants = true, bool allowDevTags = true)
+                             bool supportsVariants = true, bool allowDevTags = true,
+                             Func<string, string?, bool>? canInstall = null, string unavailable = "not available here")
     {
         var byId = catalog.ToDictionary(c => c.Id, StringComparer.Ordinal);
         var toInstall = new List<Install>();
@@ -181,6 +186,11 @@ public static class SetupPlanner
                 skipped.Add($"{label} {VersionCompare.Display(e.Version)} — a development build (not switched on here)");
                 continue;
             }
+            if (!installedKeys.Contains(key) && canInstall != null && !canInstall(app.Id, variant))
+            {
+                skipped.Add($"{label} — {unavailable}");
+                continue;
+            }
             if (e.Held && !hold.Contains(app.Id)) hold.Add(app.Id);
             if (installedKeys.Contains(key)) { already.Add(label); continue; }
             toInstall.Add(new Install(app.Id, variant, e.Held ? e.Version : null, label));
@@ -188,11 +198,33 @@ public static class SetupPlanner
         return new Plan(toInstall, already, skipped, hold, hold.Select(id => byId.TryGetValue(id, out var c) ? c.Name : id).ToList());
     }
 
+    /// <summary>What the preview's main button does: Install (something installs), Apply (a hold or the file's list layout
+    /// changes), or Close (nothing in the file can be applied: there is nothing to confirm).</summary>
+    public enum Primary { Install, Apply, Close }
+
+    public static Primary PrimaryAction(Plan plan, bool hasLayout) =>
+        plan.ToInstall.Count > 0 ? Primary.Install
+        : plan.HoldIds.Count > 0 || hasLayout ? Primary.Apply
+        : Primary.Close;
+
+    /// <summary>The main button can be pressed: an install or a hold always can; with only the file's list layout to apply,
+    /// it can once that option is ticked (an unticked layout is nothing to apply).</summary>
+    public static bool PrimaryEnabled(Plan plan, bool hasLayout, bool layoutTicked) =>
+        plan.ToInstall.Count > 0 || plan.HoldIds.Count > 0 || (hasLayout && layoutTicked) || PrimaryAction(plan, hasLayout) == Primary.Close;
+
     /// <summary>The preview text shown before an import runs.</summary>
     public static string Summary(Plan plan)
     {
         var sb = new StringBuilder();
-        if (plan.ToInstall.Count == 0) sb.Append("Nothing to install — this machine already has every app in the file.");
+        if (plan.ToInstall.Count == 0)
+        {
+            // Said as it is: nothing in the file fits here (all skipped), or what fits is there already.
+            if (plan.AlreadyInstalled.Count == 0 && plan.Skipped.Count > 0)
+                sb.Append("Nothing in this file can be applied on this machine.");
+            else if (plan.Skipped.Count > 0)
+                sb.Append("Nothing to install — every app in the file that fits this machine is already installed.");
+            else sb.Append("Nothing to install — this machine already has every app in the file.");
+        }
         else
         {
             sb.Append($"Install {plan.ToInstall.Count} app{(plan.ToInstall.Count == 1 ? "" : "s")}:");

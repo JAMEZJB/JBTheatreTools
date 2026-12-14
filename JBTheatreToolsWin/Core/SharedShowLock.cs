@@ -15,15 +15,22 @@ public static class InstallLock
     /// <summary><c>Busy</c>: claude.json couldn't be read just now (<see cref="ClaudeSettingsFile.State.Busy"/>).</summary>
     public enum Reason { None, ShowLock, Damaged, Busy }
 
-    /// <summary>Why such an action is refused now: the launcher's own show lock, else claude.json damaged or busy, read
-    /// afresh.</summary>
-    public static Reason Check(bool launcherLock, string? claudePath = null) =>
-        launcherLock ? Reason.ShowLock : ClaudeSettingsFile.Load(claudePath).State switch
+    /// <summary>Why such an action is refused now: the launcher's own show lock, else the suite-wide show lock in a
+    /// readable claude.json (set in Stagehand while the window was in the background), else claude.json damaged or busy,
+    /// read afresh. The same set the command line refuses (<c>Cli.ShowLockRefusal</c>). An app's own show lock doesn't
+    /// count here: it only leaves that app out of Update All and automatic updates.</summary>
+    public static Reason Check(bool launcherLock, string? claudePath = null)
+    {
+        if (launcherLock) return Reason.ShowLock;
+        var (state, document, _) = ClaudeSettingsFile.Load(claudePath);
+        return state switch
         {
             ClaudeSettingsFile.State.Unreadable => Reason.Damaged,
             ClaudeSettingsFile.State.Busy => Reason.Busy,
+            ClaudeSettingsFile.State.Document when ClaudeSettingsFile.ShowLockOn(document!) => Reason.ShowLock,
             _ => Reason.None,
         };
+    }
 
     /// <summary>The refusal's words: the caller's own show lock words, the damaged-file or busy reason, or null.</summary>
     public static string? Message(Reason reason, string showLockWords) => reason switch
@@ -55,6 +62,11 @@ public static class InstallSteps
         /// <summary>The app didn't close when asked.</summary>
         StillRunning,
     }
+
+    /// <summary>The check an install makes at each step: the launcher-wide and suite-wide lock, and for an update to the
+    /// latest (a batch's slot) the app's own show lock too, each read afresh.</summary>
+    public static Func<bool> BlockedFor(Func<bool> general, bool latestSlot, Func<bool> appLocked) =>
+        () => general() || (latestSlot && appLocked());
 
     /// <param name="blocked">Reads the lock afresh (the window's <c>BlockedByLock</c>).</param>
     /// <param name="appOpen">The app is open now.</param>

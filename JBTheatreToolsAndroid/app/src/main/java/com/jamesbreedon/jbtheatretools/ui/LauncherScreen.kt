@@ -184,8 +184,11 @@ fun LauncherScreen(vm: LauncherViewModel, widthClass: WindowWidthSizeClass) {
         // While a batch runs its Stop stays here even under show lock (turning the lock on also stops it).
         // Update all is the primary; Install every app (the desktop "Download All" → "Install every app") sits under it
         // while some app with an Android build isn't installed yet — or is the primary itself when nothing needs updating.
-        val offerInstallAll = state.notInstalledCount > 0
-        if (state.tab == Tab.UPDATES && (state.busyAll || ((state.updateCount > 0 || offerInstallAll) && !state.showLock))) {
+        // One look at the work (the labels, sizes and visibility here, and the tap itself, use the same plan): an app
+        // whose kept build holds it is neither counted nor offered, and a line says so.
+        val plan = state.batchPlan
+        val offerInstallAll = plan.offerInstallAll
+        if (state.tab == Tab.UPDATES && (state.busyAll || ((plan.anyWork || plan.keptLine != null) && !state.showLock))) {
             Column(
                 Modifier.fillMaxWidth().background(c.surface)
                     .padding(start = gutter, end = gutter, top = 12.dp, bottom = 12.dp),
@@ -195,16 +198,19 @@ fun LauncherScreen(vm: LauncherViewModel, widthClass: WindowWidthSizeClass) {
                     // Stop: the download in flight is cancelled and nothing more starts.
                     SecondaryButton("Stop", Modifier.fillMaxWidth(), onClick = vm::stopAll)
                 } else {
-                    val installAllLabel = RowText.batchLabel("Install every app", state.installAllWork.size, state.installAllBytes)
-                    if (state.updateCount > 0) {
+                    val installAllLabel = RowText.batchLabel("Install every app", plan.installApps.size, plan.installBytes)
+                    if (plan.updateCount > 0) {
                         PrimaryButton(
-                            text = RowText.batchLabel("Update all", state.updateCount, state.updateBytes),
+                            text = RowText.batchLabel("Update all", plan.updateCount, plan.updateBytes),
                             modifier = Modifier.fillMaxWidth(),
                             onClick = vm::updateAll,
                         )
                         if (offerInstallAll) SecondaryButton(installAllLabel, Modifier.fillMaxWidth(), onClick = vm::installAll)
-                    } else {
+                    } else if (plan.installApps.isNotEmpty()) {
                         PrimaryButton(installAllLabel, Modifier.fillMaxWidth(), onClick = vm::installAll)
+                    }
+                    plan.keptLine?.let { line ->
+                        SmallText(line, Modifier.fillMaxWidth(), maxLines = 3)
                     }
                 }
             }

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Xunit;
 
 namespace JBTheatreTools.Tests;
@@ -39,5 +40,27 @@ public class BatchEditionsTests
     {
         Assert.Equal(new string?[] { "light" }, BatchEditions.ForDownloadAll(LightFull, null, false, Installed()));
         Assert.Equal(new string?[] { "light" }, BatchEditions.ForDownloadAll(LightFull, "gone", false, Installed()));
+    }
+
+    [Fact]
+    public void TheMenuShowsWhenOnlyFullEditionsHaveWork()
+    {
+        Assert.True(BatchEditions.ShowsMenu(updates: 0, ordinaryWork: false, inclusiveWork: true));
+        Assert.True(BatchEditions.ShowsMenu(2, false, false));
+        Assert.True(BatchEditions.ShowsMenu(0, true, false));
+        Assert.False(BatchEditions.ShowsMenu(0, false, false));
+        // "Install every app" keeps its scope and is dimmed when only the inclusive list has work.
+        Assert.False(BatchEditions.OrdinaryActionEnabled(false));
+        Assert.True(BatchEditions.OrdinaryActionEnabled(true));
+    }
+
+    private static string ThisFile([CallerFilePath] string path = "") => path;
+
+    [Fact]
+    public void TheHeaderUsesTheInclusiveListToShowTheMenu()
+    {
+        var win = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
+        var src = CSharpSource.Read(Path.Combine(win, "MainForm.cs"));
+        Assert.True(src.Contains("BatchEditions.ShowsMenu(updates, HasAnyToDownload(false), HasFullVariants && HasAnyToDownload(true))"));
     }
 }

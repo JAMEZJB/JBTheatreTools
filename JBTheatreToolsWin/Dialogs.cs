@@ -679,8 +679,9 @@ internal sealed class ImportPreviewDialog : Form
     /// <summary>Read after the dialog has closed — so not from <c>_layout.Visible</c>, which is false once the form is hidden.</summary>
     public bool ApplyLayout => _hasLayout && _layout.Checked;
 
-    public ImportPreviewDialog(string summary, bool hasLayout, bool installs, string source, bool dark)
+    public ImportPreviewDialog(string summary, SetupPlanner.Plan plan, bool hasLayout, string source, bool dark)
     {
+        var primary = SetupPlanner.PrimaryAction(plan, hasLayout);
         Text = "Import setup";
         DialogKit.Style(this, dark, new Size(540, 440), sizable: true);
         var text = new TextBox
@@ -704,11 +705,19 @@ internal sealed class ImportPreviewDialog : Form
         };
 
         var buttons = DialogKit.ButtonRow();
-        var cancel = DialogKit.Button("Cancel", DialogResult.Cancel);
-        var ok = DialogKit.Button(installs ? "Install" : "Apply", DialogResult.OK, primary: true);
+        // Nothing in the file can be applied: one Close button, nothing to confirm.
+        var cancel = DialogKit.Button(primary == SetupPlanner.Primary.Close ? "Close" : "Cancel", DialogResult.Cancel);
+        var ok = DialogKit.Button(primary == SetupPlanner.Primary.Install ? "Install" : "Apply", DialogResult.OK, primary: true);
         buttons.Controls.Add(cancel);
-        buttons.Controls.Add(ok);
-        AcceptButton = ok;
+        if (primary != SetupPlanner.Primary.Close)
+        {
+            buttons.Controls.Add(ok);
+            AcceptButton = ok;
+            // With only the file's list layout to apply, Apply waits for that option to be ticked.
+            void SyncApply() => ok.Enabled = SetupPlanner.PrimaryEnabled(plan, hasLayout, _layout.Checked);
+            _layout.CheckedChanged += (_, _) => SyncApply();
+            SyncApply();
+        }
         CancelButton = cancel;
         // House confirm rule: the safe choice (Cancel) starts with the focus, so a stray Enter doesn't start a batch of
         // installs. It used to start in the read-only summary — a blinking caret, and Enter pressed Install.

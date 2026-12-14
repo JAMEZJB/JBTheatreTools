@@ -85,9 +85,12 @@ object AutoUpdatePolicy {
 
     fun available(sdk: Int): Boolean = sdk >= MIN_SDK
 
-    /** What an automatic run may update: pending (not held), installable, and not already being installed. */
-    fun candidates(statuses: List<AppStatus>, held: Set<String>, busy: Set<String>): List<AppStatus> =
-        statuses.filter { it.updatePending && it.canInstall && it.isInstalled && it.app.id !in held && it.app.id !in busy }
+    /** What an automatic run may update: pending (not held), installable, not already being installed, and not held back by a kept build. */
+    fun candidates(statuses: List<AppStatus>, held: Set<String>, busy: Set<String>, keptHolding: Set<String> = emptySet()): List<AppStatus> =
+        statuses.filter {
+            it.updatePending && it.canInstall && it.isInstalled && it.app.id !in held && it.app.id !in busy &&
+                it.app.id !in keptHolding   // a kept build waits for its own version: an automatic update must not replace it
+        }
 
     /** The notification after a background run, or null when there's nothing to say. */
     fun notification(updated: List<Pair<String, String>>, needsUser: List<String>): Pair<String, String>? = when {

@@ -1067,10 +1067,17 @@ enum InstallLock {
 
     enum Reason: Equatable { case showLock, damaged }
 
-    /// Why such an action is refused now, or nil: the launcher's own show lock, else a damaged claude.json, read afresh.
+    /// Why such an action is refused now, or nil: the launcher's own show lock, else the suite-wide show lock in a
+    /// readable claude.json (set in Stagehand while the window was in the background), else a damaged claude.json, read
+    /// afresh. The same set the command line refuses; an app's own show lock doesn't count here (it only leaves that
+    /// app out of Update All and automatic updates).
     static func reason(launcherLock: Bool, claude: URL = ClaudeSettingsFile.url) -> Reason? {
         if launcherLock { return .showLock }
-        return ClaudeSettingsFile.isDamaged(at: claude) ? .damaged : nil
+        switch ClaudeSettingsFile.load(at: claude) {
+        case .unreadable: return .damaged
+        case .document(let d): return ClaudeSettingsFile.showLockOn(d["showLock"]) ? .showLock : nil
+        case .missing: return nil
+        }
     }
 
     /// The refusal's words: the caller's own show lock words, or the damaged-file reason.
@@ -1095,6 +1102,12 @@ enum InstallSteps {
         case postponed
         /// The app didn't quit when asked.
         case stillRunning
+    }
+
+    /// The check an install makes at each step: the launcher-wide and suite-wide lock, and for an update to the latest (a
+    /// batch's slot) the app's own show lock too, each read afresh.
+    static func blockedFor(general: @escaping () -> Bool, latestSlot: Bool, appLocked: @escaping () -> Bool) -> () -> Bool {
+        { general() || (latestSlot && appLocked()) }
     }
 
     /// `blocked` reads the lock afresh (AppState's `blockedByLock`); `appOpen` is whether the app is open now; `ask` raises

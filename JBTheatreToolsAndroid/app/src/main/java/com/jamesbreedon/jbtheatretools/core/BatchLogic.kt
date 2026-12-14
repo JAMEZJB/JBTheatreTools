@@ -96,6 +96,53 @@ object BatchRules {
     fun slotOf(s: AppStatus): BatchSlot = BatchSlot(s.app, null, s.installedVersion, s.latestVersion)
 }
 
+/**
+ * One look at what Update all and Install every app would do NOW, used by their labels, sizes, visibility and by the tap
+ * itself, so a button never shows work the tap then leaves undone. An app whose kept build holds it ([holding]: a retry
+ * of exactly one version, or a removal still awaiting Android's answer) is left out of both lists and counted in
+ * [keptApps]: an ordinary install would fetch the latest release instead of the version that was kept.
+ */
+class BatchPlan private constructor(
+    val updateApps: List<AppStatus>,
+    val installApps: List<AppStatus>,
+    /** Apps that would be in a list but for their kept build. */
+    val keptApps: List<AppStatus>,
+    val launcherUpdate: Boolean,
+) {
+    /** Update all's count: the eligible apps, plus the launcher itself. */
+    val updateCount: Int get() = updateApps.size + if (launcherUpdate) 1 else 0
+    val updateBytes: Long get() = ByteSize.sum(updateApps.map { it.apkSizeBytes })
+    val installBytes: Long get() = ByteSize.sum(installApps.map { it.apkSizeBytes })
+    /** The secondary Install every app button: some eligible app isn't installed yet. */
+    val offerInstallAll: Boolean get() = installApps.any { !it.isInstalled }
+    val anyWork: Boolean get() = updateCount > 0 || installApps.isNotEmpty()
+    fun anyFor(installAll: Boolean): Boolean = if (installAll) installApps.isNotEmpty() else updateCount > 0
+
+    /** The line under the buttons when kept builds hold apps back; null when none do. */
+    val keptLine: String? get() = when (keptApps.size) {
+        0 -> null
+        1 -> "One app has a kept build: open its details to install it"
+        else -> "${keptApps.size} apps have a kept build: open their details to install them"
+    }
+
+    /** Why a tap with nothing to run does nothing (plain words); never null. */
+    fun nothingToDo(installAll: Boolean): String = keptLine
+        ?: if (installAll) "Every app is already installed and up to date" else "Everything is up to date"
+
+    companion object {
+        fun of(statuses: List<AppStatus>, holding: Set<String>, launcherUpdate: Boolean): BatchPlan {
+            val updates = BatchRules.updateWork(statuses)
+            val installs = BatchRules.installAllWork(statuses)
+            val kept = (updates + installs).distinctBy { it.app.id }.filter { it.app.id in holding }
+            return BatchPlan(
+                updates.filter { it.app.id !in holding },
+                installs.filter { it.app.id !in holding },
+                kept, launcherUpdate,
+            )
+        }
+    }
+}
+
 /** The version an app had before its last install changed it — the one-click Roll back's target. */
 object PreviousVersion {
     /**

@@ -23,9 +23,24 @@ public static class Diagnostics
     private static readonly Regex Tokens = new(@"gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}");
     private static readonly Regex SchemeValues = new(@"\b(Bearer|Basic|token)\s+[A-Za-z0-9+/=._\-]{16,}", RegexOptions.IgnoreCase);
 
-    public static string Redact(string line) => SchemeValues.Replace(Tokens.Replace(line, "[redacted]"), "$1 [redacted]");
+    public static string Redact(string line, string? home = null) =>
+        HideHome(SchemeValues.Replace(Tokens.Replace(line, "[redacted]"), "$1 [redacted]"), home);
 
-    public static string Build(Info i)
+    /// <summary>Replaces the user's home folder (either slash direction, any letter case) with "~" so a copied report
+    /// doesn't carry the profile name. A longer folder that merely starts the same way (C:\Users\ab for C:\Users\a) is left alone.</summary>
+    public static string HideHome(string text, string? home)
+    {
+        home = home?.Trim().TrimEnd('\\', '/');
+        if (string.IsNullOrEmpty(home) || home.Length < 3) return text;
+        var parts = home.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries).Select(Regex.Escape);
+        var pattern = (home.StartsWith("//") || home.StartsWith("\\\\") ? @"[\\/]{2}" : home.StartsWith('/') ? "/" : "") +
+                      string.Join(@"[\\/]", parts) + @"(?![\p{L}\p{N}_.\-])";
+        return Regex.Replace(text, pattern, "~", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    }
+
+    /// <summary>The default copy: a summary for a support question. It leaves out the recent log lines (which can hold
+    /// folder and file names) and the download host. <paramref name="detailed"/> adds both, for when someone asks for them.</summary>
+    public static string Build(Info i, bool detailed = false, string? home = null)
     {
         var sb = new StringBuilder();
         sb.Append("JB Theatre Tools diagnostics — ")
@@ -33,7 +48,7 @@ public static class Diagnostics
         sb.Append("Launcher: v").Append(VersionCompare.Norm(i.LauncherVersion)).Append('\n');
         sb.Append("System: ").Append(i.Os).Append(" (").Append(i.Arch).Append(")\n");
         sb.Append("Downloads via: ").Append(i.AuthMode);
-        if (!string.IsNullOrEmpty(i.RelayHost)) sb.Append(" (").Append(i.RelayHost).Append(')');
+        if (detailed && !string.IsNullOrEmpty(i.RelayHost)) sb.Append(" (").Append(i.RelayHost).Append(')');
         sb.Append('\n');
         sb.Append("Install location: ").Append(i.InstallLocation).Append('\n');
         sb.Append("Show lock: ").Append(i.ShowLock ? "on" : "off")
@@ -47,10 +62,16 @@ public static class Diagnostics
             if (a.Translated) sb.Append(", runs translated");
             sb.Append('\n');
         }
+        if (!detailed)
+        {
+            sb.Append("\nSummary only: no log lines or folder names. Use Copy detailed log if you're asked for them.\n");
+            return HideHome(sb.ToString(), home);
+        }
         var tail = i.LogTail.Skip(Math.Max(0, i.LogTail.Count - LogLines)).ToList();
-        sb.Append("\nRecent log (").Append(tail.Count).Append(" lines):\n");
-        foreach (var l in tail) sb.Append("  ").Append(Redact(l)).Append('\n');
-        return sb.ToString();
+        sb.Append("\nDetailed log. It can include folder and file names; read it before you paste it.\n");
+        sb.Append("Recent log (").Append(tail.Count).Append(" lines):\n");
+        foreach (var l in tail) sb.Append("  ").Append(Redact(l, home)).Append('\n');
+        return HideHome(sb.ToString(), home);
     }
 }
 

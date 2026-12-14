@@ -313,6 +313,48 @@ class ReinstallRetryTest {
         assertNull("no retry sheet for an installed app", state.value.retrySheet)
     }
 
+    /**
+     * The stale-list interleaving for a retry that is NOT awaiting anything: an older re-read read the app as
+     * installed; then the downgrade ran, the app was removed and the replacement didn't install (the record became a
+     * plain retry). The older re-read carries on: it must look at the device itself, find the app gone, and leave the
+     * only retry alone.
+     */
+    @Test fun anOlderRereadWithTheAppSeenInstalledNeverDeletesTheOnlyRetry() {
+        val env = FakeEnv()
+        val a = actions(env)
+        env.keep(dmx, awaiting = true)
+        val first = Steps()
+        startReread(a, env, first)
+        main.runNext()
+        assertTrue("the older re-read read dmx as installed", first.runNext())
+        main.runNext()
+        // The downgrade's removal happened and the install didn't finish: the same build, now a plain retry.
+        env.installed["dmx"] = null
+        val retry = env.keep(dmx, awaiting = false)
+        drive(main, first)
+        assertTrue("the checked build is still there", File(env.dir, retry.fileName).isFile)
+        assertTrue("nothing was deleted", env.deleted.isEmpty())
+        assertEquals("the exact tag is still offered", "v1.2.0", state.value.reinstallRetries["dmx"]?.record?.tag)
+    }
+
+    @Test fun aRetryWhoseInstallIsRunningIsNeverDeletedByAReread() {
+        val env = FakeEnv()   // dmx reads as installed (before the removal), and its own install is running
+        val a = actions(env)
+        val retry = env.keep(dmx, awaiting = false)
+        env.installing += "dmx"
+        reread(a, env)
+        assertTrue(File(env.dir, retry.fileName).isFile)
+        assertTrue(env.deleted.isEmpty())
+    }
+
+    @Test fun aRetryForAnAppGenuinelyInstalledAgainIsStillDeleted() {
+        val env = FakeEnv()   // installed, nothing running, and the record is a plain retry: no longer needed
+        val a = actions(env)
+        val retry = env.keep(dmx, awaiting = false)
+        reread(a, env)
+        assertEquals(listOf(retry.fileName), env.deleted)
+    }
+
     // ── the warning after a re-read ──────────────────────────────────────────
 
     @Test fun aRereadKeepsTheWarningOnlyWhileTheRemovalStillAwaitsAndTheAppIsInstalled() {

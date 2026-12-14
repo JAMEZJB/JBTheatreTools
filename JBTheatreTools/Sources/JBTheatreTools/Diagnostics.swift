@@ -36,12 +36,25 @@ enum Diagnostics {
         pattern: #"\b(Bearer|Basic|token)\s+[A-Za-z0-9+/=._\-]{16,}"#, options: [.caseInsensitive])
     // swiftlint:enable force_try
 
-    static func redact(_ line: String) -> String {
+    static func redact(_ line: String, home: String? = nil) -> String {
         let a = tokens.stringByReplacingMatches(in: line, range: NSRange(line.startIndex..., in: line), withTemplate: "[redacted]")
-        return schemeValues.stringByReplacingMatches(in: a, range: NSRange(a.startIndex..., in: a), withTemplate: "$1 [redacted]")
+        return hideHome(schemeValues.stringByReplacingMatches(in: a, range: NSRange(a.startIndex..., in: a), withTemplate: "$1 [redacted]"), home: home)
     }
 
-    static func build(_ i: Info) -> String {
+    /// Replaces the user's home folder with "~" so a copied report doesn't carry the account name. A longer folder that
+    /// merely starts the same way (/Users/ab for /Users/a) is left alone.
+    static func hideHome(_ text: String, home: String?) -> String {
+        guard var h = home?.trimmingCharacters(in: .whitespaces) else { return text }
+        while h.hasSuffix("/") || h.hasSuffix("\\") { h.removeLast() }
+        guard h.count >= 3 else { return text }
+        let pattern = NSRegularExpression.escapedPattern(for: h) + #"(?![\p{L}\p{N}_.\-])"#
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return text }
+        return re.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "~")
+    }
+
+    /// The default copy is a summary for a support question: it leaves out the recent log lines (which can hold folder and
+    /// file names) and the download host. `detailed` adds both, for when someone asks for them.
+    static func build(_ i: Info, detailed: Bool = false, home: String? = nil) -> String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone(identifier: "UTC")
@@ -50,7 +63,7 @@ enum Diagnostics {
         s += "Launcher: v\(VersionDisplay.norm(i.launcherVersion))\n"
         s += "System: \(i.os) (\(i.arch))\n"
         s += "Downloads via: \(i.authMode)"
-        if let host = i.relayHost, !host.isEmpty { s += " (\(host))" }
+        if detailed, let host = i.relayHost, !host.isEmpty { s += " (\(host))" }
         s += "\n"
         s += "Install location: \(i.installLocation)\n"
         s += "Show lock: \(i.showLock ? "on" : "off") · Development builds: \(i.devChannel ? "on" : "off")\n"
@@ -61,9 +74,14 @@ enum Diagnostics {
             if a.translated { s += ", runs translated" }
             s += "\n"
         }
+        guard detailed else {
+            s += "\nSummary only: no log lines or folder names. Use Copy detailed log if you're asked for them.\n"
+            return hideHome(s, home: home)
+        }
         let tail = Array(i.logTail.suffix(logLines))
-        s += "\nRecent log (\(tail.count) lines):\n"
-        for l in tail { s += "  \(redact(l))\n" }
-        return s
+        s += "\nDetailed log. It can include folder and file names; read it before you paste it.\n"
+        s += "Recent log (\(tail.count) lines):\n"
+        for l in tail { s += "  \(redact(l, home: home))\n" }
+        return hideHome(s, home: home)
     }
 }

@@ -370,8 +370,55 @@ public class SettingsFieldsTests
         Assert.True(set.Contains("var outcome = TriggerPermissions.Set(_settings.WebTriggerApps, id, name, allow, _settings.Save);"));
         Assert.True(set.Contains("_trigPermSyncing = true;"));
         Assert.True(set.Contains("try { box.Checked = outcome.Allowed; }"));
-        Assert.True(set.Contains("SetShown(_trigPermRetry, !outcome.Committed);"));
-        Assert.True(Dialog.Value.Contains("_trigPermRetry.Click += (_, _) => _trigPermRetryAction?.Invoke();"));
+        // Each app keeps its own notice and Retry (one shared button lost a refused change when another app saved).
+        Assert.True(set.Contains("var note = _trigPermNotices.Record(id, name, allow, outcome);"));
+        Assert.True(set.Contains("var (notice, retry) = _trigPermControls[id];"));
+        Assert.True(set.Contains("retry.AccessibleName = note.RetryName;"));
+        Assert.True(set.Contains("SetShown(retry, !note.Saved);"));
+        Assert.True(Dialog.Value.Contains("retry.Click += (_, _) => RetryTriggerPermission(box, id, name);"));
+        Assert.False(Dialog.Value.Contains("_trigPermRetryAction"));
+        Assert.False(Dialog.Value.Contains("_trigPermRetry "));
+        var retryBody = Body("private void RetryTriggerPermission(");
+        Assert.True(retryBody.Contains("SetTriggerPermission(box, id, name, pending.Allow);"));
+        Assert.True(retryBody.Contains("box.Focus();"));
+    }
+
+    /// <summary>Two apps, each refused in turn: both keep their own warning and Retry, a save on one leaves the other's
+    /// alone, and each Retry repeats its own app's change under its own accessible name.</summary>
+    [Fact]
+    public void EachAppKeepsItsOwnRefusedChangeAndRetry()
+    {
+        var allowed = new List<string> { "alpha" };
+        var notices = new PermissionNotices();
+        bool refuse = true;
+        SaveResult Save() => refuse ? SaveResult.Refused("placeholder") : SaveResult.Ok;
+        PermissionNotices.Note Tick(string id, string name, bool allow) =>
+            notices.Record(id, name, allow, TriggerPermissions.Set(allowed, id, name, allow, Save));
+
+        var alpha = Tick("alpha", "Fictional Alpha Display placeholder", false);      // refused
+        Assert.False(alpha.Saved);
+        Assert.Equal("Retry removing permission for Fictional Alpha Display placeholder", alpha.RetryName);
+        refuse = false;
+        var beta = Tick("beta", "Fictional Beta", true);                              // saved
+        Assert.True(beta.Saved);
+        Assert.True(notices.NeedsRetry("alpha"));                                     // Beta's save did not hide it
+        Assert.False(notices.NeedsRetry("beta"));
+        Assert.Equal(new[] { "alpha", "beta" }, allowed.OrderBy(x => x));
+
+        refuse = true;
+        var beta2 = Tick("beta", "Fictional Beta", false);                            // Beta refused too
+        Assert.Equal("Retry removing permission for Fictional Beta", beta2.RetryName);
+        Assert.True(notices.NeedsRetry("alpha") && notices.NeedsRetry("beta"));
+        Assert.Equal("Retry allowing permission for Fictional Beta", PermissionNotices.RetryName("Fictional Beta", true));
+
+        refuse = false;
+        Tick("beta", "Fictional Beta", notices.Get("beta")!.Allow);                   // Retry Beta
+        Assert.False(notices.NeedsRetry("beta"));
+        Assert.True(notices.NeedsRetry("alpha"));
+        Tick("alpha", "Fictional Alpha Display placeholder", notices.Get("alpha")!.Allow);   // Retry Alpha
+        Assert.False(notices.NeedsRetry("alpha"));
+        Assert.DoesNotContain("alpha", allowed);
+        Assert.Empty(allowed);                                                         // both removals landed
     }
 
     [Fact]

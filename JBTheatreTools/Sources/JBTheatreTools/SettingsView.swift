@@ -26,6 +26,8 @@ struct SettingsView: View {
     @State private var storage: (installed: Int64, cache: Int64)?
     @State private var clearingCache = false
     @State private var diagnosticsCopied = false
+    @State private var detailedCopied = false
+    @State private var launcherCheckGeneration = 0
     @State private var verboseLogging = AppLog.shared.verbose
     @State private var notificationsRefused = false
     @State private var backupSheet: BackupSheet?
@@ -278,7 +280,10 @@ struct SettingsView: View {
                     Button(checkingLauncher ? "Checking…" : "Check for Updates") {
                         Task {
                             checkingLauncher = true
-                            launcherResult = await state.checkLauncherUpdate()
+                            let generation = launcherCheckGeneration
+                            let found = await state.checkLauncherUpdate()
+                            // A switch of the Development builds setting while it ran makes this answer the other channel's.
+                            if generation == launcherCheckGeneration { launcherResult = found }
                             checkingLauncher = false
                         }
                     }
@@ -288,7 +293,12 @@ struct SettingsView: View {
                 if devRevealed || devChannel || state.canGetDevBuilds {
                     Divider()
                     Toggle("Development builds on this Mac", isOn: $devChannel)
-                        .onChange(of: devChannel) { _ in Task { await state.refreshAll() } }
+                        .onChange(of: devChannel) { _ in
+                            // What a check found under the other channel is no longer on offer.
+                            launcherCheckGeneration += 1
+                            launcherResult = nil
+                            Task { await state.refreshAll() }
+                        }
                     Text("Also offer pre-release development builds (marked “dev”). They're verified exactly like releases, and a proper release always replaces them.")
                         .font(JBFont.small).foregroundStyle(Color.jbText2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -625,8 +635,16 @@ struct SettingsView: View {
                     if diagnosticsCopied {
                         Text("Copied").font(JBFont.small).foregroundStyle(Color.jbOk)
                     }
+                    Button("Copy detailed log") {
+                        state.copyDiagnostics(detailed: true)
+                        detailedCopied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { detailedCopied = false }
+                    }
+                    if detailedCopied {
+                        Text("Copied").font(JBFont.small).foregroundStyle(Color.jbOk)
+                    }
                 }
-                Text("A plain-text report — versions, settings, each app's state and recent log lines — to paste into a message when you ask for help. It never includes your token or passphrase.")
+                Text("Copy Diagnostics is a short summary: versions, settings and each app's state, with no log lines. Copy detailed log adds the recent log lines, which can name folders and files, so read it before you paste it. Neither includes your token or passphrase.")
                     .font(JBFont.small).foregroundStyle(Color.jbText2)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 10) {
@@ -760,7 +778,7 @@ struct SettingsView: View {
                 HStack(spacing: 8) {
                     Text("v\(latest) is available.").font(JBFont.small).foregroundStyle(Color.jbInfo)
                     Button {
-                        Task { await state.updateLauncher() }
+                        Task { await state.updateLauncher(expectedTag: latest) }
                     } label: {
                         if state.launcherDownloading { Text("Updating…") }
                         else { Text(state.launcherPendingRestart != nil ? "Restart" : "Update") }

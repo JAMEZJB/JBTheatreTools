@@ -325,7 +325,7 @@ final class FeatureLogicTests: XCTestCase {
             launcherVersion: "1.30.0", os: "Windows 11", arch: "x64", authMode: "Download server",
             relayHost: "jbtheatretools.jamesbreedon.com", devChannel: false, showLock: true, installLocation: "Launcher only",
             apps: [.init(name: "DMX Tools", installed: "v1.1.0", latest: "v1.2.0", status: "Update", held: true)],
-            logTail: log, now: date("2026-09-25T12:00:00Z")))
+            logTail: log, now: date("2026-09-25T12:00:00Z")), detailed: true)
         XCTAssertTrue(report.hasPrefix("JB Theatre Tools diagnostics — 2026-09-25 12:00:00 UTC\nLauncher: v1.30.0\nSystem: Windows 11 (x64)\n"))
         XCTAssertTrue(report.contains("Downloads via: Download server (jbtheatretools.jamesbreedon.com)\n"))
         XCTAssertTrue(report.contains("Show lock: on · Development builds: off\n"))
@@ -333,12 +333,73 @@ final class FeatureLogicTests: XCTestCase {
         XCTAssertTrue(report.contains("Recent log (40 lines):"))
         XCTAssertFalse(report.contains("line 12\n"))
         XCTAssertTrue(report.contains("line 13\n"))
-        XCTAssertFalse(report.contains("ghp_abcdefghijklmnop"))
+        XCTAssertFalse(report.contains("ghp_placeholdersynthetic01"))
         XCTAssertFalse(report.contains("github_pat_11ABCDEFG"))
         XCTAssertTrue(report.contains("[redacted]"))
         XCTAssertEqual(Diagnostics.redact("Basic c3VpdGU6cGFzcw=="), "Basic [redacted]")
         XCTAssertEqual(Diagnostics.redact("installed dmx v1.2.0"), "installed dmx v1.2.0")
         XCTAssertEqual(Diagnostics.redact("refresh: token rejected (token mode)"), "refresh: token rejected (token mode)")
+    }
+
+    private func privacyInfo(_ log: [String]) -> Diagnostics.Info {
+        .init(launcherVersion: "1.43.0", os: "macOS 15", arch: "Apple silicon", authMode: "Download server",
+              relayHost: "relay.placeholder.example", devChannel: true, showLock: true, installLocation: "Launcher",
+              apps: [.init(name: "DMX Tools", installed: "v1.1.0", latest: "v1.2.0", status: "update available", held: false)],
+              logTail: log, now: date("2026-12-14T12:00:00Z"))
+    }
+
+    func testDiagnosticsDefaultCopyIsASummary() {
+        let home = "/Users/placeholder-person"
+        let log = ["settings file /Users/placeholder-person/Library/Application Support/JBTheatreTools/x.json",
+                   "backup saved: placeholder-production-show.jbbackup"]
+        let report = Diagnostics.build(privacyInfo(log), home: home)
+        XCTAssertTrue(report.contains("Launcher: v1.43.0"))
+        XCTAssertTrue(report.contains("Downloads via: Download server\n"))
+        XCTAssertTrue(report.contains("Show lock: on · Development builds: on"))
+        XCTAssertTrue(report.contains("  DMX Tools — installed v1.1.0, latest v1.2.0, update available\n"))
+        XCTAssertFalse(report.contains("Recent log"))
+        XCTAssertFalse(report.contains("placeholder-production-show"))
+        XCTAssertFalse(report.contains("placeholder-person"))
+        XCTAssertFalse(report.contains("relay.placeholder.example"))
+        XCTAssertTrue(report.contains("Copy detailed log"))
+    }
+
+    func testDiagnosticsDetailedCopyIsLabelledAndHidesTheHomeFolder() {
+        let home = "/Users/placeholder-person"
+        let log = ["settings file /Users/placeholder-person/Library/x.json", "oops Authorization: Bearer ghp_placeholdersynthetic01 leaked"]
+        let report = Diagnostics.build(privacyInfo(log), detailed: true, home: home)
+        XCTAssertTrue(report.contains("Detailed log."))
+        XCTAssertTrue(report.contains("Recent log (2 lines):"))
+        XCTAssertTrue(report.contains("Downloads via: Download server (relay.placeholder.example)"))
+        XCTAssertTrue(report.contains("  settings file ~/Library/x.json"))
+        XCTAssertFalse(report.contains("placeholder-person"))
+        XCTAssertFalse(report.contains("ghp_placeholdersynthetic01"))
+    }
+
+    func testHideHomeKeepsOtherFolders() {
+        let home = "/Users/placeholder-person"
+        XCTAssertEqual(Diagnostics.hideHome("/Users/placeholder-person/x", home: home), "~/x")
+        XCTAssertEqual(Diagnostics.hideHome("/users/PLACEHOLDER-PERSON/x", home: home), "~/x")
+        XCTAssertEqual(Diagnostics.hideHome("/Users/placeholder-person", home: home), "~")
+        XCTAssertEqual(Diagnostics.hideHome("/Users/placeholder-person2/x", home: home), "/Users/placeholder-person2/x")
+        XCTAssertEqual(Diagnostics.hideHome("/x", home: nil), "/x")
+        XCTAssertEqual(Diagnostics.hideHome("/x", home: "/"), "/x")
+    }
+
+    func testLauncherDownloadsFallbackNeverOverwrites() {
+        let folder = URL(fileURLWithPath: "/placeholder-downloads")
+        var taken: Set<String> = []
+        func exists(_ u: URL) -> Bool { taken.contains(u.lastPathComponent) }
+        XCTAssertEqual(SelfUpdate.uniqueDestination(in: folder, name: "JBTheatreTools.zip", exists: exists).lastPathComponent, "JBTheatreTools.zip")
+        taken = ["JBTheatreTools.zip", "JBTheatreTools (2).zip"]
+        XCTAssertEqual(SelfUpdate.uniqueDestination(in: folder, name: "JBTheatreTools.zip", exists: exists).lastPathComponent, "JBTheatreTools (3).zip")
+        taken = ["noext"]
+        XCTAssertEqual(SelfUpdate.uniqueDestination(in: folder, name: "noext", exists: exists).lastPathComponent, "noext (2)")
+    }
+
+    func testLauncherUpdateIsTiedToTheShownVersion() {
+        XCTAssertTrue(AppState.sameVersion("v1.43.0", "1.43.0"))
+        XCTAssertFalse(AppState.sameVersion("v1.43.0-dev.2", "v1.43.0"))
     }
 
     func testLauncherWhatsNew() {

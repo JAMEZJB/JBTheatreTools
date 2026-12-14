@@ -110,11 +110,14 @@ public static partial class Cli
             {
                 try
                 {
+                    var before = LauncherRestoreSave.Snapshot(prefs);
                     var o = LauncherSettings.Restore(launcher, prefs, secrets, pass, !noSecrets);
-                    settings?.Save();
+                    var saved = settings?.SaveReplacingDamaged() ?? SaveResult.Ok;   // may replace a damaged file (its copy is kept first)
+                    if (!saved.Committed) LauncherRestoreSave.Revert(prefs, before);
                     var detail = SettingsCli.Lines(new System.Text.Json.Nodes.JsonArray(o.Attention.Select(a => (System.Text.Json.Nodes.JsonNode?)a.DeepClone()).ToArray()));
-                    return (new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName, o.Attention.Count == 0 ? LineState.Ok : LineState.Attention,
-                                           detail.Concat(o.Warnings).ToList()), false);
+                    return (LauncherRestoreSave.Line(saved, new BackupLine(SuiteBackup.LauncherId, SuiteBackup.LauncherName,
+                                o.Attention.Count == 0 ? LineState.Ok : LineState.Attention, detail.Concat(o.Warnings).ToList()),
+                                o.SecretsWritten, settingsPutBack: true), false);
                 }
                 catch (SuiteBackup.Failure ex) when (ex.Kind is SuiteBackup.FailureKind.WrongPassphrase or SuiteBackup.FailureKind.PassphraseNeeded)
                 {

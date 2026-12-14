@@ -266,7 +266,7 @@ public static partial class Cli
 
             if (RefuseIfOpen(slot, appName, "install") is int open) return open;
             Console.WriteLine($"Downloading {asset.Name} ({ByteString(asset.Size)}) @ {rel.TagName}…");
-            var cache = Path.Combine(InstallManager.Shared.CacheDir, $"{slot.Replace('@', '-')}-{rel.TagName}-{asset.Name}");
+            var cache = Path.Combine(InstallManager.Shared.CacheDir, PathSafe.CacheFile(slot.Replace('@', '-'), rel.TagName, asset.Name));
             int last = -1;
             var progress = new Progress<double>(p =>
             {
@@ -288,6 +288,14 @@ public static partial class Cli
                 var reason = InstallManager.StrictFailureReason(verification, asset.Name);
                 Log.Write($"cli: install {slot} {rel.TagName} BLOCKED (strict) — {reason}");
                 return Fail(ExitCode.Rejected, $"refusing to install {appName} {rel.TagName} — {reason}. (Re-run with --tag {rel.TagName} to install it anyway, unverified.)");
+            }
+            // Read again after the download and its checks, right before the install: show lock turned on, or claude.json
+            // damaged, while it downloaded installs nothing (the same refusal and exit code as before it started).
+            if (ShowLockRefusal("--install", AppSettings.Load().ShowLock) is { } refusedNow)
+            {
+                Log.Write($"cli: install {slot} {rel.TagName} downloaded but not installed: {refusedNow.Message}");
+                InstallManager.TryDelete(cache);
+                return Fail(refusedNow.Code, refusedNow.Message);
             }
             Console.WriteLine(verification switch
             {

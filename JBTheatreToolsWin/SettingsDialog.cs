@@ -7,7 +7,7 @@ public sealed record SettingsExtras(
     Func<Task<(long Installed, long Cache)>> Storage,
     Func<bool> CanClearCache,
     Func<Task> ClearCache,
-    Action<IWin32Window> CopyDiagnostics,    // owner: the Settings dialog, so its message sits on top
+    Action<IWin32Window, bool> CopyDiagnostics,    // owner: the Settings dialog, so its message sits on top; true = the detailed log
     Action<IWin32Window>? BackUpAll = null,
     Func<IWin32Window, bool>? RestoreAll = null,   // true: the launcher's own settings were restored (Settings then closes)
     Action<IWin32Window>? OpenStagehand = null,
@@ -35,6 +35,11 @@ public sealed class SettingsDialog : Form
 {
     /// <summary>The user pressed Update (launcher update): the main window runs it once Settings has closed.</summary>
     public bool RequestedLauncherUpdate { get; private set; }
+
+    /// <summary>The release the Update button showed when it was pressed; the main window installs only that one.</summary>
+    public string? RequestedLauncherTag { get; private set; }
+    private readonly LauncherOffer _offer = new();
+    private int _checkGeneration;   // a check that finishes after the channel changed is dropped
 
     private readonly AppSettings _settings;
     private readonly SelfInfo? _selfInfo;
@@ -94,6 +99,7 @@ public sealed class SettingsDialog : Form
     private readonly Label _storageNote = new();
     private readonly HouseButton _clearCache = new() { AutoSize = true };
     private readonly HouseButton _diag = new() { AutoSize = true };
+    private readonly HouseButton _diagDetailed = new() { Text = "Copy detailed log", AutoSize = true };
     private readonly HouseButton _openStagehand = new() { AutoSize = true };
     private readonly HouseButton _backUpAll = new() { Text = "Back up all apps…", AutoSize = true };
     private readonly HouseButton _restoreAll = new() { Text = "Restore all apps…", AutoSize = true };
@@ -125,10 +131,10 @@ public sealed class SettingsDialog : Form
     private bool _trigSyncing;
     /// <summary>The section's decisions and the problem its status line keeps showing (Core: WebTriggerPanel).</summary>
     private readonly WebTriggerPanel _trigPanel;
-    /// <summary>The last app tick's outcome (saved, or refused with Retry) under the list.</summary>
-    private readonly Label _trigPermNotice = new();
-    private readonly HouseButton _trigPermRetry = new() { Text = "Retry", AutoSize = true };
-    private Action? _trigPermRetryAction;
+    /// <summary>Each app's own last tick outcome (saved, or refused with Retry), under its checkbox.</summary>
+    private readonly PermissionNotices _trigPermNotices = new();
+    private readonly Dictionary<string, (Label Notice, HouseButton Retry)> _trigPermControls = new();
+    private readonly List<string> _trigAppIds = new();
     private bool _trigPermSyncing;
     /// <summary>Restore all replaced the launcher's settings: closing then never asks about the fields' old edits.</summary>
     private bool _restoredAll;
@@ -288,7 +294,17 @@ public sealed class SettingsDialog : Form
         };
         _devChannel.Text = "Development builds on this PC (pre-releases marked “dev”)";
         _devChannel.Checked = _settings.DevChannel;
-        _devChannel.CheckedChanged += (_, _) => { _settings.DevChannel = _devChannel.Checked; UpdateDevChannel(); };
+        _devChannel.CheckedChanged += (_, _) =>
+        {
+            _settings.DevChannel = _devChannel.Checked;
+            // What a check found under the other channel is no longer on offer, and one still running is dropped.
+            _checkGeneration++;
+            bool hadOffer = _offer.ChannelChanged(_devChannel.Checked);
+            if (hadOffer) SetShown(_viewRelease, false);
+            if (hadOffer || _checkResult.Text.Length > 0)
+                SetResult("Development builds changed. Press Check for Updates again.", Theme.Sub(Theme.CurrentDark));
+            UpdateDevChannel();
+        };
         _devHint.Text = DownloadAccess.DevBuildsNeedPassphrase;
 
         _check.Text = "Check for Updates";
@@ -304,6 +320,7 @@ public sealed class SettingsDialog : Form
         _viewRelease.Click += (_, _) =>
         {
             if (_selfInfo == null) return;
+            RequestedLauncherTag = _offer.Tag;
             RequestedLauncherUpdate = true;
             DialogResult = DialogResult.OK;
         };
@@ -383,7 +400,8 @@ public sealed class SettingsDialog : Form
 
         // --- Support ---
         _diag.Text = "Copy Diagnostics";
-        _diag.Click += (_, _) => _extras?.CopyDiagnostics(this);
+        _diag.Click += (_, _) => _extras?.CopyDiagnostics(this, false);
+        _diagDetailed.Click += (_, _) => _extras?.CopyDiagnostics(this, true);
         _verbose.Text = "Verbose logging (for troubleshooting)";
         _verbose.Checked = _settings.Verbose;
         _verbose.CheckedChanged += (_, _) =>
@@ -442,10 +460,14 @@ public sealed class SettingsDialog : Form
             var box = new HouseCheckBox { Text = $"{name}  ·  open-{id}", Checked = _settings.WebTriggerApps.Contains(id) };
             box.CheckedChanged += (_, _) => { if (!_trigPermSyncing) SetTriggerPermission(box, id, name, box.Checked); };
             _trigApps.Add(box);
+            _trigAppIds.Add(id);
+            var notice = new Label { AutoSize = false, UseMnemonic = false, Text = "" };
+            var retry = new HouseButton { Text = "Retry", AutoSize = true };
+            retry.Click += (_, _) => RetryTriggerPermission(box, id, name);
+            _trigPermControls[id] = (notice, retry);
+            SetShown(retry, false);
         }
         _trigNoApps.Text = "Nothing installed yet: only installed apps can be ticked.";
-        _trigPermRetry.Click += (_, _) => _trigPermRetryAction?.Invoke();
-        SetShown(_trigPermRetry, false);
 
         // --- Bottom bar ---
         _openLog.Click += (_, _) => OpenLogAction.Run(this, _openLog);
@@ -469,6 +491,7 @@ public sealed class SettingsDialog : Form
         SetShown(_viewRelease, false);
         SetShown(_clearCache, _extras != null);
         SetShown(_diag, _extras != null);
+        SetShown(_diagDetailed, _extras != null);
         // Shown while dev mode is ON, when a passphrase (download server) or token (token mode) is saved, or after the
         // gesture above (this session only): otherwise switch it off and the checkbox is gone next time Settings opens.
         UpdateDevChannel(layout: false);
@@ -587,10 +610,15 @@ public sealed class SettingsDialog : Form
             Full(_trigTokenState), Full(_trigTokenField), Row(null, _trigSave, _trigRemoveToken),
             Full(_trigStatus), Full(_trigAnswering, () => _trigAnswering.Text.Length > 0), Rule(), Full(_trigAppsLabel),
         };
-        trigger.AddRange(_trigApps.Select(b => Full(b)));
+        for (int i = 0; i < _trigApps.Count; i++)
+        {
+            string id = _trigAppIds[i];
+            var (notice, retry) = _trigPermControls[id];
+            trigger.Add(Full(_trigApps[i]));
+            trigger.Add(Full(notice, () => notice.Text.Length > 0));
+            trigger.Add(Row(null, retry));
+        }
         trigger.Add(Full(_trigNoApps, () => _trigApps.Count == 0));
-        trigger.Add(Full(_trigPermNotice));
-        trigger.Add(Row(null, _trigPermRetry));
         trigger.Add(Row(null, _trigGuide));
         _left.Add(NewSection("Dashboard web trigger", trigger.ToArray()));
 
@@ -610,8 +638,8 @@ public sealed class SettingsDialog : Form
         _right.Add(NewSection("Install location", Full(_installToApps), Full(_installHint)));
         _right.Add(NewSection("Storage", Split(_storageInstalledLabel, _storageInstalled), Split(_storageCacheLabel, _storageCache),
             Row(null, _clearCache), Full(_storageNote)));
-        _right.Add(NewSection("Support", Row(null, _diag),
-            Full(Hint("Versions, settings and recent log lines for a support question — never passwords or tokens.")),
+        _right.Add(NewSection("Support", Row(null, _diag, _diagDetailed),
+            Full(Hint("Copy Diagnostics is a short summary: versions, settings and each app's state, with no log lines. Copy detailed log adds the recent log lines, which can name folders and files, so read it before you paste it. Neither includes passwords or tokens.")),
             Full(_verbose), Row(null, _openLog),
             Full(Hint("Records every step in the log so a problem can be traced. Turn it off when you have what you need."))));
 
@@ -620,8 +648,8 @@ public sealed class SettingsDialog : Form
         foreach (var l in new[] { _tokenState, _serverState, _serverHint, _serverRelay, _tokenHelp, _updateHint, _devHint, _intervalLabel,
                                   _versionLabel, _checkResult, _closeHint, _installHint, _storageInstalledLabel, _storageInstalled,
                                   _storageCacheLabel, _storageCache, _storageNote, _restoreLocked, _lockHeld, _stagehandMissing,
-                                  _trigBindLabel, _trigPortLabel, _trigTokenState, _trigStatus, _trigAnswering, _trigAppsLabel, _trigNoApps,
-                                  _trigPermNotice })
+                                  _trigBindLabel, _trigPortLabel, _trigTokenState, _trigStatus, _trigAnswering, _trigAppsLabel, _trigNoApps }
+            .Concat(_trigPermControls.Values.Select(c => c.Notice)))
         {
             l.AutoSize = false;
             l.UseMnemonic = false;
@@ -734,25 +762,31 @@ public sealed class SettingsDialog : Form
         };
     }
 
-    /// <summary>Buttons left to right, 8 apart (hidden ones take no room); <paramref name="when"/> gates the line.</summary>
+    /// <summary>Buttons left to right, 8 apart, wrapping to a new line when the next one won't fit the panel (hidden ones take no
+    /// room); <paramref name="when"/> gates the line.</summary>
     private Func<int, int, int, int> Row(Func<bool>? when, params HouseButton[] buttons)
     {
         Own(buttons);
         return (x, y, w) =>
         {
             bool line = when?.Invoke() ?? true;
-            int h = 0, cx = x;
+            var sizes = new List<Size>(buttons.Length);
             foreach (var b in buttons)
             {
                 bool show = line && IsShown(b);
                 b.Visible = show;
-                if (!show) continue;
-                b.Size = b.GetPreferredSize(Size.Empty);
-                b.Location = new Point(cx, y);
-                cx = b.Right + S(8);
-                h = Math.Max(h, b.Height);
+                sizes.Add(show ? b.GetPreferredSize(Size.Empty) : Size.Empty);
             }
-            return h;
+            // A button that wouldn't fit the panel's width goes on the next line (never clipped).
+            var placed = ButtonRowLayout.Place(sizes, w, S(8));
+            for (int i = 0; i < buttons.Length; i++)
+            {
+                if (sizes[i].IsEmpty) continue;
+                buttons[i].AutoSize = placed.Bounds[i].Width >= sizes[i].Width;   // narrowed only when the panel is narrower than it
+                buttons[i].Size = placed.Bounds[i].Size;
+                buttons[i].Location = new Point(x + placed.Bounds[i].X, y + placed.Bounds[i].Y);
+            }
+            return placed.Height;
         };
     }
 
@@ -1041,14 +1075,18 @@ public sealed class SettingsDialog : Form
         if (_selfInfo == null) { SetResult("No self-update info in catalog.", Theme.Sub(Theme.CurrentDark)); return; }
         _check.Enabled = false;
         SetShown(_viewRelease, false);
+        _offer.Clear();
         SetResult("Checking…", Theme.Sub(Theme.CurrentDark));
+        int generation = ++_checkGeneration;
+        bool dev = _settings.DevChannel;   // the switch as it is now; the saved channel only follows once Settings closes
         try
         {
             using var client = AuthClient.SelfUpdate(_settings, _downloadServer);   // public repo; never blocks on creds
-            var info = await Versions.LauncherTargetAsync(client, _selfInfo, _currentVersion);
-            if (IsDisposed) return;
+            var info = await Versions.LauncherTargetAsync(client, _selfInfo, _currentVersion, dev);
+            if (IsDisposed || generation != _checkGeneration) return;
             if (info != null)
             {
+                _offer.Show(info.TagName, dev);
                 SetShown(_viewRelease, true);
                 SetResult(Versions.IsNewer(info.TagName, _currentVersion) ? $"{info.TagName} is available." : $"Back to the release: {info.TagName}.", Theme.Info);
             }
@@ -1133,11 +1171,22 @@ public sealed class SettingsDialog : Form
         _trigPermSyncing = true;
         try { box.Checked = outcome.Allowed; }
         finally { _trigPermSyncing = false; }
-        _trigPermNotice.Text = outcome.Notice;
-        _trigPermNotice.ForeColor = outcome.Committed ? Theme.Ok : Theme.Danger;
-        _trigPermRetryAction = outcome.Committed ? null : () => SetTriggerPermission(box, id, name, allow);
-        SetShown(_trigPermRetry, !outcome.Committed);
+        var note = _trigPermNotices.Record(id, name, allow, outcome);
+        var (notice, retry) = _trigPermControls[id];
+        notice.Text = note.Text;
+        notice.ForeColor = note.Saved ? Theme.Ok : Theme.Danger;
+        retry.AccessibleName = note.RetryName;
+        SetShown(retry, !note.Saved);
         LayoutAll();
+    }
+
+    /// <summary>Repeats this app's own refused change (not another app's), then puts the focus back on its checkbox —
+    /// the Retry button disappears when the change is saved.</summary>
+    private void RetryTriggerPermission(HouseCheckBox box, string id, string name)
+    {
+        if (_trigPermNotices.Get(id) is not { Saved: false } pending) return;
+        SetTriggerPermission(box, id, name, pending.Allow);
+        if (_trigPermNotices.Get(id)?.Saved == true) box.Focus();
     }
 
     /// <summary>What <see cref="WebTriggerPanel"/> works on: this launcher's settings, the token in Credential Manager
@@ -1153,6 +1202,10 @@ public sealed class SettingsDialog : Form
         public bool StoreToken(string word) => TokenStore.SaveTriggerToken(word);
         public bool ClearToken() => TokenStore.ClearTriggerToken();
         public void TokenChanged() => d._extras?.WebTriggerTokenChanged?.Invoke();
+        public bool OffPending => d._settings.OffWaiting;
+        public bool MarkOffPending() => d._settings.NoteOffRefused();   // this window remembers it; false = no marker file anywhere
+        public void ClearOffPending() => d._settings.NoteOffSettled();
+        public bool? StoredEnabled() => AppSettings.ReadWebTriggerEnabled();
     }
 
     /// <summary>The on/off box shows what is in force (without saving again).</summary>
@@ -1178,6 +1231,7 @@ public sealed class SettingsDialog : Form
     /// for nothing.</summary>
     private void RefreshTriggerStatus()
     {
+        _trigPanel.Reconcile();   // an Off waiting to be saved is settled once the file shows Off
         var (status, statusProblem) = _extras?.WebTriggerStatus?.Invoke() ?? ("", false);
         var (text, problem) = _trigPanel.Status(status, statusProblem);   // a problem from Save stays in view
         var color = problem ? Theme.Danger : _settings.WebTriggerEnabled ? Theme.Ok : Theme.Sub(Theme.CurrentDark);

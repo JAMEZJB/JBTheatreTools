@@ -66,15 +66,24 @@ public sealed class AppSettings
     public static AppSettings Load()
     {
         AppSettings s = new();
-        try
+        var store = NewStore();
+        var text = store.ReadForLoad();   // a damaged file is copied aside here, and left alone
+        if (text != null)
         {
-            if (File.Exists(FilePath))
+            try
             {
-                s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath)) ?? new AppSettings();
+                s = JsonSerializer.Deserialize<AppSettings>(text) ?? new AppSettings();
                 s.LoadedFromFile = true;
             }
+            catch (Exception)
+            {
+                s = new AppSettings();   // a value of the wrong kind: the file counts as damaged, defaults in memory
+                store.MarkDamaged();
+            }
         }
-        catch { /* fall through to defaults */ }
+        // What was read: a save writes only what is changed from here, on the file as it is then.
+        store.SetBaseline(JsonSerializer.Serialize(s));
+        s._store = store;
         // First run of this build generation: materialise the default auth mode. Server (passphrase)
         // is the default for fresh installs, but a machine that already has a PAT saved stays in
         // token mode — updating must never silently break a working token setup.
@@ -87,6 +96,37 @@ public sealed class AppSettings
         return s;
     }
 
+    private SettingsFileStore? _store;
+
+    /// <summary>The file counts as damaged when its text isn't a JSON object, or a value is of the wrong kind.</summary>
+    public static bool ReadsAsSettings(string text)
+    {
+        try { return JsonSerializer.Deserialize<AppSettings>(text) != null; }
+        catch (Exception) { return false; }
+    }
+
+    private static SettingsFileStore NewStore() => new(Dir, FilePath, log: m => Log.Write(m), usable: ReadsAsSettings);
+
+    /// <summary>Replaces a damaged file after an explicit choice (Start fresh, or Restore of the launcher's settings): the
+    /// damaged copy is kept first, then these settings are written as a clean file. Committed, or refused with the reason.</summary>
+    public SaveResult SaveReplacingDamaged()
+    {
+        _store ??= NewStore();
+        SaveResult result;
+        try { result = _store.SaveReplacingDamaged(JsonSerializer.Serialize(this)); }
+        catch (Exception ex) { result = SaveResult.Refused($"{ex.GetType().Name}: {ex.Message}"); }
+        if (!result.Committed) { Log.Write($"settings: not saved — {result.Reason}"); return result; }
+        Log.Write("settings: the damaged file was replaced by a clean one");
+        return result;
+    }
+
+    /// <summary>The start-up dialog's "Start fresh": keeps the damaged copy and writes these (default) settings as a clean file.</summary>
+    public SaveResult StartFresh() => SaveReplacingDamaged();
+
+    /// <summary>Plain words for the user when the settings file was found damaged ('' when it wasn't): the launcher started
+    /// with defaults, kept a copy, and won't save over the file.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public string DamagedNote => _store?.DamagedNote ?? "";
+
     /// <summary>Settings existed on disk at start-up (the launcher has been used before).</summary>
     [System.Text.Json.Serialization.JsonIgnore] public bool LoadedFromFile { get; private set; }
 
@@ -96,8 +136,62 @@ public sealed class AppSettings
     /// the web trigger and the apps it may open) acts on a refusal; one that doesn't need to may ignore the result.</summary>
     public SaveResult Save()
     {
-        var result = SettingsFileWrite.Write(Dir, FilePath, () => JsonSerializer.Serialize(this));
-        if (!result.Committed) Log.Write($"settings: not saved — {result.Reason}");
+        _store ??= NewStore();
+        SaveResult result;
+        try { result = _store.Save(JsonSerializer.Serialize(this)); }
+        catch (Exception ex) { result = SaveResult.Refused($"{ex.GetType().Name}: {ex.Message}"); }
+        if (!result.Committed) { Log.Write($"settings: not saved — {result.Reason}"); return result; }
+        // A saved file that says Off settles an Off that was waiting to be saved.
+        if (!WebTriggerEnabled && Pending.Waiting && ReadWebTriggerEnabled() == false) Pending.Settled();
         return result;
+    }
+
+    // ── An Off that couldn't be saved ────────────────────────────────────────────────────────────────────────────
+
+    private PendingOff? _pending;
+    private PendingOff Pending => _pending ??= new PendingOff(new DiskOffMarker(Dir), Save, m => Log.Write(m));
+
+    /// <summary>The user's Off is waiting to be saved (a marker in the settings folder or the second folder).</summary>
+    public static bool OffPending => WebTriggerOffMarker.IsSet(Dir, WebTriggerOffMarker.FallbackDir);
+    public static void ClearOffPending() => WebTriggerOffMarker.Clear(Dir, WebTriggerOffMarker.FallbackDir);
+
+    /// <summary>Off was chosen and the save was refused: this window remembers it, and a marker is written where one can
+    /// be. False when no marker could be written (only this window remembers).</summary>
+    public bool NoteOffRefused() => Pending.Refused();
+
+    /// <summary>The file now says what is in force: nothing is waiting.</summary>
+    public void NoteOffSettled() => Pending.Settled();
+
+    /// <summary>The web trigger's on/off as the file says now (null: no file, or it can't be read).</summary>
+    public static bool? ReadWebTriggerEnabled()
+    {
+        try
+        {
+            if (!File.Exists(FilePath)) return false;
+            using var doc = JsonDocument.Parse(File.ReadAllText(FilePath));
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+            return doc.RootElement.TryGetProperty(nameof(WebTriggerEnabled), out var v) && v.ValueKind == JsonValueKind.True;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>While an Off is waiting to be saved (remembered by this window, or marked on disk), tries to save it (the
+    /// window at start-up and quit, and the hidden copy on every pass). True when nothing is waiting any more.</summary>
+    public bool RetryPendingOff() => Pending.Retry(() => WebTriggerEnabled = false);
+
+    /// <summary>At quit: false when Off is still unsaved and no marker could be written anywhere, so the hidden copy would
+    /// read On from the file and start the listener.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public bool HandOverSafe => Pending.HandOverSafe;
+
+    /// <summary>An Off is waiting to be saved: this window knows of it, or a marker says so.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public bool OffWaiting => Pending.Waiting;
+
+    /// <summary>The settings as the hidden copy behind the web trigger reads them: an Off that couldn't be saved still counts
+    /// as Off, and is saved when it can be.</summary>
+    public static AppSettings LoadHonouringOff()
+    {
+        var s = Load();
+        s.Pending.Honour(() => s.WebTriggerEnabled = false);
+        return s;
     }
 }

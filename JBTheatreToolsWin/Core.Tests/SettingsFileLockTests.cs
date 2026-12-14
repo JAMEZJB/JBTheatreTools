@@ -748,6 +748,9 @@ public sealed class SettingsFileLockTests : IDisposable
 
     // ── every reading rule (docs/settings-file-lock.md, "Reading claude.json"), on both readers
 
+    private static string NestScalar(int n) =>   // the same, with a scalar in the deepest container
+        "{\"schema\": 1, \"x\": " + new string('[', n - 1) + "1" + new string(']', n - 1) + "}";
+
     private static string Nest(int n) =>   // the top-level object is 1; n levels in all
         "{\"schema\": 1, \"x\": " + new string('[', n - 1) + new string(']', n - 1) + "}";
 
@@ -765,7 +768,10 @@ public sealed class SettingsFileLockTests : IDisposable
         ("1e-400 (rounds to 0)", """{"schema": 1, "showLock": false, "x": 1e-400}""", true),
         ("1.7976931348623157e308", """{"schema": 1, "showLock": false, "x": 1.7976931348623157e308}""", true),
         ("a name twice", """{"schema": 1, "showLock": false, "showLock": false}""", false),
-        ("a name twice, once escaped", """{"schema": 1, "showLock": false, "showLock": false}""", false),
+        ("a name twice, the second written with a \\u escape", """{"schema": 1, "showLock": false, "\u0073howLock": false}""", false),
+        ("a name twice, both written with \\u escapes", """{"schema": 1, "\u0073howLock": false, "show\u004cock": false}""", false),
+        ("a name twice, NFC and NFD, both escaped", """{"schema": 1, "caf\u00e9": 1, "cafe\u0301": 2}""", false),
+        ("a name twice, NFC literal and NFD escaped", """{"schema": 1, "café": 1, "cafe\u0301": 2}""", false),
         ("a name twice, NFC and NFD", """{"schema": 1, "showLock": false, "café": 1, "café": 2}""", false),
         ("a name twice in an app", """{"schema": 1, "apps": {"placeholder-app": {"showLock": false, "showLock": true}}}""", false),
         ("an app twice", """{"schema": 1, "apps": {"placeholder-app": {}, "placeholder-app": {}}}""", false),
@@ -776,8 +782,10 @@ public sealed class SettingsFileLockTests : IDisposable
         ("a reversed pair", """{"schema": 1, "x": "\ude00\ud83d"}""", false),
         ("a lone surrogate in a name", """{"schema": 1, "\ud800": 1}""", false),
         ("a surrogate pair", """{"schema": 1, "x": "😀"}""", true),
-        ("64 deep", Nest(64), true),
-        ("65 deep", Nest(65), false),
+        ("64 deep, ending in an empty container", Nest(64), true),
+        ("64 deep, a scalar in the deepest", NestScalar(64), true),
+        ("65 deep, ending in an empty container", Nest(65), false),
+        ("65 deep, a scalar in the deepest", NestScalar(65), false),
         ("600 deep", Nest(600), false),
         ("apps null", """{"schema": 1, "apps": null}""", false),
         ("apps an array", """{"schema": 1, "apps": []}""", false),

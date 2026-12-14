@@ -478,7 +478,7 @@ public class DiagnosticsTests
         var report = Diagnostics.Build(new Diagnostics.Info("1.30.0", "Windows 11", "x64", "Download server",
             "jbtheatretools.jamesbreedon.com", false, true, "Launcher only",
             new[] { new Diagnostics.AppLine("DMX Tools", "v1.1.0", "v1.2.0", "Update", true) }, log,
-            new DateTimeOffset(2026, 9, 25, 12, 0, 0, TimeSpan.Zero)));
+            new DateTimeOffset(2026, 9, 25, 12, 0, 0, TimeSpan.Zero)), detailed: true);
         Assert.StartsWith("JB Theatre Tools diagnostics — 2026-09-25 12:00:00 UTC\nLauncher: v1.30.0\nSystem: Windows 11 (x64)\n", report);
         Assert.Contains("Downloads via: Download server (jbtheatretools.jamesbreedon.com)\n", report);
         Assert.Contains("Show lock: on · Development builds: off\n", report);

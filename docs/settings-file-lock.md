@@ -101,6 +101,31 @@ Every reader (Stagehand, every app, both launchers) reads the file the same way:
   Use Replace Damaged File." It reads the file again at each of them, so a file mended or replaced elsewhere lets them
   go ahead at once.
 
+### Cases every reader is tested with
+
+The launchers' tests (macOS and Windows, one shared list) and the Python reference below are run on these; a reader that
+differs on any of them reads a different file from the others.
+
+| File text | Read as |
+| --- | --- |
+| `{"schema": 1, "showLock": false, "showLock": false}` (a name written twice) | damaged |
+| `{"schema": 1, "showLock": false, "\u0073howLock": false}` (the second name written with a `\u` escape) | damaged |
+| `{"schema": 1, "\u0073howLock": false, "show\u004cock": false}` (both written with escapes) | damaged |
+| `{"schema": 1, "caf\u00e9": 1, "cafe\u0301": 2}` (equal only in normal form C: `é` and `e` + U+0301) | damaged |
+| `{"schema": 1, "café": 1, "cafe\u0301": 2}` (one written plainly, one with an escape) | damaged |
+| 64 nested objects and arrays, the top-level object counting as 1, the deepest one empty | readable |
+| 64 nested, a scalar (`1`) in the deepest | readable |
+| 65 nested, the deepest one empty | damaged |
+| 65 nested, a scalar in the deepest | damaged |
+
+A launcher's window and command line also agree on `showLock` itself: a readable file with the suite-wide `showLock` on
+(JSON `true`, or anything that isn't `false`) refuses installs, updates, uninstalls, `--install-file`, `--restore-all`
+and `--self-update`, with the launcher's own lock off, so a lock turned on in Stagehand while a launcher's window is in
+the background still stops an install or update that is already downloading. An app's own `showLock` doesn't: it only
+leaves that app out of Update All and automatic updates (and out of one already running: it is asked again before each
+download and each install). `--install` reads the lock before the download and again right before it installs, as
+`--self-update` does.
+
 ## Files
 
 | File | What it is |

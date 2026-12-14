@@ -16,11 +16,17 @@ public interface ISettingsFileSteps
     /// <summary>Moves <paramref name="from"/> over <paramref name="to"/> in one step.</summary>
     void Replace(string from, string to);
     void Delete(string path);
+    bool Exists(string path);
+    string ReadAllText(string path);
+    void Copy(string from, string to);
+    /// <summary>The full paths in <paramref name="dir"/> whose names match <paramref name="pattern"/>.</summary>
+    string[] List(string dir, string pattern);
 }
 
-/// <summary>Writes a settings file whole or not at all: the folder, then a temp file beside it, then the temp file moved
-/// over the old one, so a crash mid-write can't leave a truncated file. Every step's failure is answered, never
-/// swallowed: the caller decides what a refusal means for what it changed.</summary>
+/// <summary>Writes a settings file whole or not at all: the folder, then a temp file beside it (its own name for every
+/// save, so two saves never share or delete each other's), then the temp file moved over the old one, so a crash
+/// mid-write can't leave a truncated file. Every step's failure is answered, never swallowed: the caller decides what a
+/// refusal means for what it changed.</summary>
 public static class SettingsFileWrite
 {
     private sealed class DiskSteps : ISettingsFileSteps
@@ -29,6 +35,10 @@ public static class SettingsFileWrite
         public void WriteAllText(string path, string text) => File.WriteAllText(path, text);
         public void Replace(string from, string to) => File.Move(from, to, overwrite: true);
         public void Delete(string path) => File.Delete(path);
+        public bool Exists(string path) => File.Exists(path);
+        public string ReadAllText(string path) => File.ReadAllText(path);
+        public void Copy(string from, string to) => File.Copy(from, to, overwrite: false);
+        public string[] List(string dir, string pattern) => Directory.Exists(dir) ? Directory.GetFiles(dir, pattern) : Array.Empty<string>();
     }
 
     public static readonly ISettingsFileSteps Disk = new DiskSteps();
@@ -41,7 +51,7 @@ public static class SettingsFileWrite
         catch (Exception ex) { return SaveResult.Refused(Why("couldn't prepare the settings", ex)); }
         try { steps.CreateDirectory(dir); }
         catch (Exception ex) { return SaveResult.Refused(Why("couldn't create the settings folder", ex)); }
-        var tmp = file + ".tmp";
+        var tmp = StagePath(file);
         try { steps.WriteAllText(tmp, text); }
         catch (Exception ex) { Discard(steps, tmp); return SaveResult.Refused(Why("couldn't write the settings", ex)); }
         try { steps.Replace(tmp, file); }
@@ -49,11 +59,15 @@ public static class SettingsFileWrite
         return SaveResult.Ok;
     }
 
+    /// <summary>A stage of this save only: the file's name, a random part and ".tmp", in the file's own folder (so the
+    /// move over it stays on one volume).</summary>
+    public static string StagePath(string file) => file + "." + Guid.NewGuid().ToString("N")[..12] + ".tmp";
+
     private static string Why(string what, Exception ex) => $"{what} ({ex.GetType().Name}: {ex.Message})";
 
     private static void Discard(ISettingsFileSteps steps, string tmp)
     {
-        try { steps.Delete(tmp); } catch (Exception) { /* a leftover temp file is overwritten by the next save */ }
+        try { steps.Delete(tmp); } catch (Exception) { /* a leftover stage is only a stray file, never read */ }
     }
 }
 
@@ -76,6 +90,14 @@ public interface IWebTriggerStore
     bool ClearToken();
     /// <summary>The token changed: whatever answers presses reads it again.</summary>
     void TokenChanged();
+    /// <summary>A marker that an Off the user chose couldn't be saved is on disk (the hidden copy then stays off).</summary>
+    bool OffPending { get; }
+    /// <summary>Remembers the Off (in memory, so the launcher tries again at quit) and writes the marker; false when no
+    /// marker could be written anywhere.</summary>
+    bool MarkOffPending();
+    void ClearOffPending();
+    /// <summary>The on/off setting as saved on disk right now (read again), or null when it can't be read.</summary>
+    bool? StoredEnabled();
 }
 
 /// <summary>What the web trigger section shows after Save, the on/off box or Remove Token: the box (what is saved and in
@@ -86,17 +108,75 @@ public sealed record TriggerOutcome(bool Checked, bool ClearTokenField, string? 
 /// <summary>Settings' Dashboard web trigger section: SettingsDialog.SaveTrigger and RemoveTriggerToken hand their
 /// decisions here, and the status line (also refreshed every second) goes through <see cref="Status"/>, so a problem
 /// stays in view until a later save clears it.</summary>
-public sealed class WebTriggerPanel(IWebTriggerStore store)
+public sealed class WebTriggerPanel
 {
-    public const string OffNotSaved = "Couldn't save: the web trigger may start again after a restart.";
+    private readonly IWebTriggerStore store;
+    private bool _pendingOff;
+
+    public WebTriggerPanel(IWebTriggerStore store)
+    {
+        this.store = store;
+        _pendingOff = store.OffPending;   // an Off left unsaved by an earlier Settings window still counts
+    }
+
+    public const string OffNotSaved = "Couldn't save Off. The web trigger is stopped now, and the launcher will try to save Off again when " +
+        "Settings closes and when it quits. If it still starts again after a restart, switch it off again.";
     public const string OnNotSaved = "Couldn't save, so the web trigger stays off.";
+    public const string OnMarkerStuck = "Couldn't switch the web trigger on: the note that it was switched off couldn't be removed from the settings folder. " +
+        "Close anything using that folder, then try again.";
     public const string ChangesNotSaved = "Couldn't save the changes, so the earlier address and port are still in use.";
     public const string TokenStillSaved = " The new token is saved.";
     public const string TokenNotSaved = "Couldn't save the token, so the earlier one (if any) is still in use.";
     public const string TokenNotRemoved = "Couldn't remove the token, so it is still in use.";
 
-    /// <summary>The problem the status line keeps showing ('' = none).</summary>
-    public string Error { get; private set; } = "";
+    /// <summary>The problem the status line keeps showing ('' = none): the latest outcome's problem, under the pending-Off
+    /// warning while there is one.</summary>
+    public string Error => !_pendingOff ? _latest : _latest.Length == 0 ? OffNotSaved : OffNotSaved + "\n" + _latest;
+    private string _latest = "";
+
+    /// <summary>The user switched the web trigger Off, the listener is stopped, and the saved setting still says On. Kept
+    /// apart from the latest outcome's problem: cleared only by a saved Off (or a save of what is now in force), or a
+    /// re-read of the file that shows Off.</summary>
+    public bool PendingOff => _pendingOff;
+
+    /// <summary>Off was chosen and the save was refused: the listener is already stopped; remember it, and leave a marker
+    /// so the hidden copy stays off too.</summary>
+    private void OffRefused()
+    {
+        _pendingOff = true;
+        MarkOrNote();
+    }
+
+    /// <summary>False when the last attempt to write the marker (anywhere) failed: only this window remembers the Off, and
+    /// the retry on close and quit is what saves it.</summary>
+    public bool OffMarkerWritten { get; private set; } = true;
+
+    private void MarkOrNote()
+    {
+        try { OffMarkerWritten = store.MarkOffPending(); }
+        catch (Exception) { OffMarkerWritten = false; }
+    }
+
+    /// <summary>The file now says what is in force: nothing is pending any more.</summary>
+    private void Settled()
+    {
+        _pendingOff = false;
+        OffMarkerWritten = true;
+        try { store.ClearOffPending(); } catch (Exception) { /* the marker is only a hint */ }
+    }
+
+    /// <summary>Called on the status line's refresh and whenever Settings looks again: when the file is read and says Off,
+    /// the pending warning goes. (A read that fails, or says On, leaves it.)</summary>
+    public void Reconcile()
+    {
+        if (!_pendingOff) return;
+        bool? stored;
+        try { stored = store.StoredEnabled(); } catch (Exception) { stored = null; }
+        if (stored == false)
+        {
+            Settled();
+        }
+    }
 
     /// <summary>Save, or the on/off box changed to <paramref name="wantOn"/>, with what the three fields hold.
     /// Switching OFF stops the listener first, whatever else is typed (a new token stays in its field, and is stored
@@ -108,9 +188,13 @@ public sealed class WebTriggerPanel(IWebTriggerStore store)
         if (!wantOn && store.Enabled)
         {
             store.Enabled = false;
+            // The marker goes down before the listener is stopped, so in the gap before the file says Off the hidden copy
+            // already reads Off. A committed save clears it again.
+            MarkOrNote();
             store.Apply();
             var off = store.Save();
-            return Set(new(false, false, null, off.Committed ? "" : OffNotSaved));
+            if (off.Committed) Settled(); else OffRefused();
+            return Set(new(false, false, null, ""));
         }
         var bind = (bindText ?? "").Trim();
         if (bind.Length == 0) bind = WebTriggerContract.DefaultBind;
@@ -129,12 +213,28 @@ public sealed class WebTriggerPanel(IWebTriggerStore store)
         store.Enabled = wantOn;
         store.Bind = bind;
         store.Port = int.Parse(port, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture);
+        // Switching On again drops the marker first: the file is about to say On, and the hidden copy must not turn it back
+        // Off in between. A refusal puts it back.
+        bool wasPending = _pendingOff;
+        if (wantOn && wasPending)
+        {
+            try { store.ClearOffPending(); } catch (Exception) { }
+            if (store.OffPending)
+            {
+                // The marker can't be deleted: saving On would leave the trigger Off for good. Nothing is changed.
+                (store.Enabled, store.Bind, store.Port) = (wasOn, wasBind, wasPort);
+                MarkOrNote();
+                return Set(new(wasOn, word.Length > 0, null, word.Length > 0 ? OnMarkerStuck + TokenStillSaved : OnMarkerStuck));
+            }
+        }
         if (!store.Save().Committed)
         {
             (store.Enabled, store.Bind, store.Port) = (wasOn, wasBind, wasPort);
+            if (wantOn && wasPending) MarkOrNote();
             var error = wantOn && !wasOn ? OnNotSaved : ChangesNotSaved;
             return Set(new(wasOn, word.Length > 0, null, word.Length > 0 ? error + TokenStillSaved : error));
         }
+        Settled();   // what is saved now is what is in force
         store.Apply();
         return Set(new(wantOn, word.Length > 0, bind, ""));
     }
@@ -149,9 +249,13 @@ public sealed class WebTriggerPanel(IWebTriggerStore store)
                 store.Port.ToString(System.Globalization.CultureInfo.InvariantCulture), tokenSet: false).Length > 0)
         {
             store.Enabled = false;
+            // The marker goes down before the listener is stopped, so in the gap before the file says Off the hidden copy
+            // already reads Off. A committed save clears it again.
+            MarkOrNote();
             store.Apply();
             var off = store.Save();
-            return Set(new(false, false, null, off.Committed ? "" : OffNotSaved));
+            if (off.Committed) Settled(); else OffRefused();
+            return Set(new(false, false, null, ""));
         }
         store.Apply();
         return Set(new(store.Enabled, false, null, ""));
@@ -163,8 +267,8 @@ public sealed class WebTriggerPanel(IWebTriggerStore store)
 
     private TriggerOutcome Set(TriggerOutcome outcome)
     {
-        Error = outcome.Error;
-        return outcome;
+        _latest = outcome.Error;
+        return outcome with { Error = Error };
     }
 
     private static bool Try(Func<bool> step)

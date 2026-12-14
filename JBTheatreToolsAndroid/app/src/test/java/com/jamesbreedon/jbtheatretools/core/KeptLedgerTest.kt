@@ -414,4 +414,31 @@ class KeptLedgerTest {
         assertFalse("a retry now", left.awaitingRemoval)
         assertTrue("…for a build that's still there", staged.file.isFile)
     }
+
+    /**
+     * The look at the device is made once more right before a delete: a record that the first look called "installed
+     * again" is kept when the second look disagrees (a removal under way), or while an install of the app runs.
+     */
+    @Test fun aBuildIsDeletedOnlyIfAFreshLookStillSaysInstalled() {
+        val dir = tmp.newFolder("staged")
+        val staged = build(dir)
+        val l = ledger(KeptBuildStore(dir))
+        l.keep(plan, "PICKED", staged, "the install was cancelled (placeholder)", awaitingRemoval = false)
+        var looks = 0
+        val settled = l.settle({ looks++ == 0 }, { false })   // installed on the first look, gone on the next
+        assertTrue("nothing deleted", staged.file.isFile)
+        assertEquals(1, KeptBuildStore(dir).load().size)
+        assertEquals(listOf(staged.file.name), settled.review.offered.map { it.fileName })
+        assertTrue(settled.review.discard.isEmpty())
+    }
+
+    @Test fun aBuildIsKeptWhileAnInstallOfTheAppStartsBetweenTheLooks() {
+        val dir = tmp.newFolder("staged")
+        val staged = build(dir)
+        val l = ledger(KeptBuildStore(dir))
+        l.keep(plan, "PICKED", staged, "the install was cancelled (placeholder)", awaitingRemoval = false)
+        var asked = 0
+        l.settle({ true }, { asked++ > 0 })    // not installing at first, installing by the delete
+        assertTrue(staged.file.isFile)
+    }
 }
