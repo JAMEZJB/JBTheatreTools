@@ -161,6 +161,13 @@ enum BackupAllWords {
         "\(nothingSaved) Couldn't save: \(lines.map(\.name).joined(separator: ", ")). \(fileUntouched)"
     }
 
+    /// An app that couldn't read something of its own: what, by the app's plain names.
+    static func couldntRead(_ items: [String]) -> String {
+        items.isEmpty ? "It couldn't read all of its settings." : "It couldn't read: \(items.joined(separator: ", "))."
+    }
+    /// Under an app whose saved passwords can't be read; the rest of it can be saved.
+    static func passwordsUnread(_ stores: [String]) -> String { "passwords couldn't be read: \(stores.joined(separator: ", "))" }
+
     /// What's wrong with `--apps`, or nil. A name that matches nothing would leave that app out without a word, and an
     /// `--apps` with no names would mean every app, so both stop the command before it does anything. `named` nil: no
     /// `--apps`. `available`: the apps installed here, or those in the backup.
@@ -648,6 +655,13 @@ enum SuiteBundle {
         let tmp = temporaryURL(for: dest)
         interrupt?.alsoRemove(tmp)
         try? FileManager.default.removeItem(at: tmp)
+        try? FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // It may hold unprotected passwords: only this user can open it, from the start (ditto keeps the mode).
+        guard FileManager.default.createFile(atPath: tmp.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw SuiteBackup.Failure.other("Couldn't write the backup file in \(dest.deletingLastPathComponent().path).")
+        }
+        // Whatever goes wrong from here (the file there is locked, say), the temporary file never stays behind.
+        defer { try? FileManager.default.removeItem(at: tmp) }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         p.arguments = ["-c", "-k", "--norsrc", "--noextattr", "--noacl", staging.path, tmp.path]
@@ -656,7 +670,6 @@ enum SuiteBundle {
         p.waitUntilExit()
         interrupt?.child.ended()
         guard p.terminationStatus == 0 else {
-            try? FileManager.default.removeItem(at: tmp)
             if interrupt?.flag.isCancelled == true { throw CancellationError() }
             throw SuiteBackup.Failure.other("Couldn't write the backup file (ditto exit \(p.terminationStatus)).")
         }
@@ -665,10 +678,7 @@ enum SuiteBundle {
             else { try FileManager.default.moveItem(at: tmp, to: dest) }
         }
         guard let interrupt else { return try move() }
-        guard try interrupt.place(move) else {
-            try? FileManager.default.removeItem(at: tmp)
-            throw CancellationError()
-        }
+        guard try interrupt.place(move) else { throw CancellationError() }
     }
 
     /// An opened backup: the manifest, read from the archive, and the files it names, unpacked into a private scratch
@@ -911,7 +921,8 @@ enum SettingsCLI {
 
 /// What one installed app can do, and what happened when it ran.
 enum AppBackupProbe: Equatable {
-    case ready(items: [String], secretCount: Int)
+    /// `unreadPasswords`: password stores the app has but couldn't read, by plain name. The rest can still be saved.
+    case ready(items: [String], secretCount: Int, unreadPasswords: [String] = [])
     /// Its installed version doesn't have the settings command line yet.
     case unsupported
     case failed(String)
@@ -926,7 +937,8 @@ enum AppImportOutcome: Equatable {
 }
 
 enum AppExportOutcome: Equatable {
-    case ok(secrets: Int, protected: Bool, empty: Bool = false)
+    /// `warnings`: what the app says about the file it wrote, in its own words.
+    case ok(secrets: Int, protected: Bool, empty: Bool = false, warnings: [String] = [])
     case unsupported
     case failed(String)
 }
@@ -946,7 +958,16 @@ enum SettingsCLIClassify {
         if r.ok {
             let items = (r.result?["items"] as? [Any])?.compactMap { $0 as? String } ?? []
             let count = ((r.result?["secrets"] as? [String: Any])?["count"] as? NSNumber)?.intValue ?? 0
-            return .ready(items: items, secretCount: count)
+            // What the app couldn't read: a backup would be partial, so it is a check that failed. Only a password store is
+            // different: everything else can be saved without it. An older app lists `errors` alone, and saves nothing then.
+            let problems = (r.result?["problems"] as? [Any] ?? []).compactMap { $0 as? [String: Any] }
+            let passwords = problems.filter { $0["kind"] as? String == "password_store" }
+            let whole = r.result?["complete"] as? Bool ?? ((r.result?["errors"] as? [Any])?.isEmpty ?? true)
+            if passwords.count < problems.count || (!whole && problems.isEmpty) {
+                return .failed(BackupAllWords.couldntRead(problems.filter { $0["kind"] as? String != "password_store" }
+                    .compactMap { $0["item"] as? String }))
+            }
+            return .ready(items: items, secretCount: count, unreadPasswords: passwords.map { $0["item"] as? String ?? "Passwords" })
         }
         if let e = r.launchError { return .failed("It couldn't be started (\(e)).") }
         // No answer in time isn't "too old": it may be busy, so it is named and can be tried again, never passed over.
@@ -959,7 +980,7 @@ enum SettingsCLIClassify {
         if r.ok {
             return .ok(secrets: (r.result?["secrets"] as? NSNumber)?.intValue ?? 0,
                        protected: r.result?["protected"] as? Bool == true,
-                       empty: (r.result?["items"] as? [Any])?.isEmpty == true)
+                       empty: (r.result?["items"] as? [Any])?.isEmpty == true, warnings: lines(r.result?["warnings"]))
         }
         if let e = r.launchError { return .failed("It couldn't be started (\(e)).") }
         if r.stopped { return .failed(stoppedExport) }
@@ -1106,12 +1127,12 @@ extension SuiteBackup {
             let r = await SettingsCLI.run(slot.executable, args, passphrase: line, timeout: runTimeout, child: interrupt?.child)
             exported += 1
             switch SettingsCLIClassify.export(r) {
-            case .ok(let n, let prot, _) where n > 0 && pass != nil && !prot:
+            case .ok(let n, let prot, _, _) where n > 0 && pass != nil && !prot:
                 // Asked for a passphrase but the app wrote its passwords in plain text: never keep that file.
                 try? fm.removeItem(at: staging.appendingPathComponent(file))
                 lines.append(SuiteBackupLine(id: target.id, name: target.name, state: .failed,
                                              detail: ["It didn't protect its passwords with the passphrase, so it wasn't saved. Update it, or back up without passwords."]))
-            case .ok(let n, let prot, let empty):
+            case .ok(let n, let prot, let empty, let warnings):
                 if let refusal = sizeRefusal(staging.appendingPathComponent(file), budget: budget, limits: limits) {
                     try? fm.removeItem(at: staging.appendingPathComponent(file))
                     lines.append(SuiteBackupLine(id: target.id, name: target.name, state: .failed, detail: [refusal]))
@@ -1120,7 +1141,8 @@ extension SuiteBackup {
                 entries.append(SuiteBundleApp(id: target.id, name: target.name, version: slot.version, file: file, edition: slot.edition))
                 let note = n == 0 ? [] : [prot ? "\(n) saved password\(n == 1 ? "" : "s"), locked with the passphrase"
                                                : "\(n) saved password\(n == 1 ? "" : "s"), not protected"]
-                lines.append(SuiteBackupLine(id: target.id, name: target.name, state: empty ? .empty : .ok, detail: note))
+                lines.append(SuiteBackupLine(id: target.id, name: target.name, state: !warnings.isEmpty ? .attention : empty ? .empty : .ok,
+                                             detail: note + warnings))
             case .unsupported:
                 try? fm.removeItem(at: staging.appendingPathComponent(file))
                 // It answered when it was asked what it would save, so no answer now is a failure, not an old version.

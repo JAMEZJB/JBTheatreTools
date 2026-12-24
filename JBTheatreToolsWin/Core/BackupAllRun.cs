@@ -30,6 +30,12 @@ public static class BackupAllWords
     /// <summary>The command line: how to go on.</summary>
     public const string CliNext = "Try again, or leave out what can't be saved: --apps names the apps to back up, --no-launcher leaves out "
                                   + "the launcher's own settings, and without --include-passwords no passwords are read.";
+    /// <summary>An app that couldn't read something of its own: what, by the app's plain names.</summary>
+    public static string CouldntRead(IReadOnlyCollection<string> items) =>
+        items.Count == 0 ? "It couldn't read all of its settings." : $"It couldn't read: {Names(items)}.";
+    /// <summary>Under an app whose saved passwords can't be read; the rest of it can be saved.</summary>
+    public static string PasswordsUnread(IEnumerable<string> stores) => $"passwords couldn't be read: {Names(stores)}";
+
     /// <summary>What's wrong with <c>--apps</c>, or null. A name that matches nothing would leave that app out without a
     /// word, and an <c>--apps</c> with no names would mean every app, so both stop the command before it does anything.</summary>
     /// <param name="named">The ids given; null: no <c>--apps</c>.</param>
@@ -161,7 +167,8 @@ public sealed class BackupAllRun
         {
             null => "Checking…",
             { State: AppProbeState.Ready } p => (p.Items.Count == 0 ? "Nothing to back up yet" : string.Join(", ", p.Items))
-                                                + (p.SecretCount > 0 ? $" · {p.SecretCount} saved password{(p.SecretCount == 1 ? "" : "s")}" : ""),
+                                                + (p.SecretCount > 0 ? $" · {p.SecretCount} saved password{(p.SecretCount == 1 ? "" : "s")}" : "")
+                                                + (p.UnreadPasswords is { Count: > 0 } u ? " · " + BackupAllWords.PasswordsUnread(u) : ""),
             { State: AppProbeState.Unsupported } => SuiteBackup.UnsupportedMessage,
             var p => p.Message ?? "It couldn't be checked.",
         };
@@ -247,8 +254,10 @@ public sealed class BackupAllRun
 
     // ── The choices ─────────────────────────────────────────────────────────────────────────────
 
-    /// <summary>Saved passwords in what is ticked.</summary>
-    public int SecretCount => (IncludeLauncher ? _launcherSecrets : 0) + Rows.Where(r => r.Wanted && r.Ready).Sum(r => r.Probe!.SecretCount);
+    /// <summary>Saved passwords in what is ticked. A store that couldn't be read counts as one, so passwords are still
+    /// offered: asked for, the app tries it again, and nothing is saved if it still can't.</summary>
+    public int SecretCount => (IncludeLauncher ? _launcherSecrets : 0) + Rows.Where(r => r.Wanted && r.Ready)
+        .Sum(r => r.Probe!.SecretCount + (r.Probe.UnreadPasswords?.Count ?? 0));
     /// <summary>Passwords go in the backup (the tick only shows when there are some).</summary>
     public bool PasswordsAsked => IncludeSecrets && SecretCount > 0;
     public bool Mismatch => PasswordsAsked && Passphrase != Confirm;

@@ -81,6 +81,50 @@ public sealed class BackupAllRunTests : IDisposable
         finally { Directory.Delete(opened.Folder, true); }
     }
 
+    // ── What the app itself couldn't read ───────────────────────────────────────────────────────
+
+    private static AppProbe Described(string json) =>
+        SettingsCli.Describe(new CliRun(0, System.Text.Json.Nodes.JsonNode.Parse(json)!.AsObject(), false, null));
+
+    [Theory]
+    [InlineData("""{"ok": true, "items": ["Settings"], "secrets": {"count": 0}, "complete": false, "problems": [{"item": "Settings", "kind": "unreadable"}, {"item": "Logins", "kind": "password_store"}]}""", "It couldn't read: Settings.")]
+    [InlineData("""{"ok": true, "items": ["Settings"], "complete": false, "problems": [{"item": "Looks", "kind": "a later kind"}]}""", "It couldn't read: Looks.")]
+    [InlineData("""{"ok": true, "items": ["Settings"], "complete": false}""", "It couldn't read all of its settings.")]
+    [InlineData("""{"ok": true, "items": ["Settings"], "errors": ["Settings: placeholder"]}""", "It couldn't read all of its settings.")]   // from before "complete"
+    [InlineData("""{"ok": true, "items": ["Settings"], "errors": [], "complete": true, "problems": []}""", null)]
+    public void AnAppThatCouldntReadItsSettingsIsAFailedCheck(string answer, string? message)
+    {
+        var p = Described(answer);
+        Assert.Equal((message == null ? AppProbeState.Ready : AppProbeState.Failed, message), (p.State, p.Message));
+    }
+
+    [Fact]
+    public async Task AnAppsUnreadablePasswordsAreNamedAndStillOffered()
+    {
+        var probe = Described("""{"ok": true, "items": ["Settings"], "secrets": {"count": 0}, "errors": ["x"], "complete": false, "problems": [{"item": "Logins", "kind": "password_store", "retryable": true}]}""");
+        var run = new BackupAllRun(new[] { App("a") }, 0);
+        await run.CheckAsync(Answers(_ => probe), () => { });
+        Assert.Equal("Settings · passwords couldn't be read: Logins", run.Rows[0].Detail);
+        Assert.Equal(1, run.SecretCount);   // so the tick shows
+        Assert.True(run.CanBackUp);
+        // Asked for: the app can't hand them over, so nothing is saved.
+        File.WriteAllBytes(_dest, Older);
+        run.IncludeSecrets = true;
+        Answer("a", Refused);
+        await run.BackUpAsync(_dest, Real());
+        Assert.Equal(BackupAllRun.Phase.NotSaved, run.State);
+        Assert.Equal(new[] { "A" }, run.Lines.Select(l => l.Name));
+        AssertOlderFileUntouched();
+        // Without them the rest is saved, and what the app says about it is shown.
+        run.BackToList();
+        run.IncludeSecrets = false;
+        Answer("a", """{"ok": true, "secrets": 0, "protected": false, "items": ["x"], "warnings": ["Logins: placeholder warning"]}""");
+        await run.BackUpAsync(_dest, Real());
+        Assert.Equal(BackupAllRun.Phase.Saved, run.State);
+        Assert.Equal((LineState.Attention, "Logins: placeholder warning"), (run.Lines[0].State, Assert.Single(run.Lines[0].Detail)));
+        Assert.Equal(new[] { "a", "launcher" }, Saved());
+    }
+
     // ── The check ───────────────────────────────────────────────────────────────────────────────
 
     [Fact]

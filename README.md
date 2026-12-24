@@ -99,7 +99,9 @@ The same features on every launcher (the few that don't apply to Android are mar
   passwords", sealed with an optional passphrase (PBKDF2-SHA256 + HMAC-SHA256). A backup is never partial: an app
   that couldn't be checked is named with Retry, and Back up… waits until it has been checked or you untick it. If an
   app, the launcher's settings or a saved password can't be saved, no file is written and one already there isn't
-  changed; the result names each and offers Retry or the list again, to untick it. Restore all apps… shows what the
+  changed; the result names each and offers Retry or the list again, to untick it. An app that says it can't read some
+  of its own settings counts as one that couldn't be checked; if it is only its saved passwords, they are named and the
+  rest can still be saved without them. Restore all apps… shows what the
   file holds, offers to install apps that aren't installed yet, asks you to quit apps that are open, asks for the
   passphrase once, then restores each app (each keeps a copy of its current settings first) and the launcher's own
   settings last, with one combined result. A Mac backup restores on Windows and the other way round. An app whose

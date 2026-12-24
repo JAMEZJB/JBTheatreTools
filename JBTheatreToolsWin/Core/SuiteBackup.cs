@@ -181,7 +181,9 @@ public static class SuiteBackup
                     var note = new List<string>();
                     if (o.Secrets > 0)
                         note.Add($"{o.Secrets} saved password{(o.Secrets == 1 ? "" : "s")}, {(o.Protected ? "locked with the passphrase" : "not protected")}");
-                    lines.Add(new BackupLine(target.Id, target.Name, o.Empty ? LineState.Empty : LineState.Ok, note));
+                    note.AddRange(o.Warnings ?? new());
+                    lines.Add(new BackupLine(target.Id, target.Name,
+                        o.Warnings is { Count: > 0 } ? LineState.Attention : o.Empty ? LineState.Empty : LineState.Ok, note));
                 }
                 else
                 {
@@ -1694,13 +1696,15 @@ public sealed record CliRun(int? ExitCode, JsonObject? Result, bool TimedOut, st
 }
 
 public enum AppProbeState { Ready, Unsupported, Failed }
-public sealed record AppProbe(AppProbeState State, List<string> Items, int SecretCount, string? Message)
+/// <param name="UnreadPasswords">Password stores the app has but couldn't read, by plain name. The rest can still be saved.</param>
+public sealed record AppProbe(AppProbeState State, List<string> Items, int SecretCount, string? Message, List<string>? UnreadPasswords = null)
 {
     public static AppProbe Unsupported() => new(AppProbeState.Unsupported, new(), 0, null);
 }
 
 public enum ExportState { Ok, Unsupported, Failed }
-public sealed record ExportOutcome(ExportState State, int Secrets, bool Protected, string? Message, bool Empty = false);
+/// <param name="Warnings">What the app says about the file it wrote, in its own words.</param>
+public sealed record ExportOutcome(ExportState State, int Secrets, bool Protected, string? Message, bool Empty = false, List<string>? Warnings = null);
 
 public enum ImportState { Ok, Passphrase, AppOpen, Unsupported, Failed }
 public sealed record ImportOutcome(ImportState State, List<string> Attention, List<string> Warnings, bool RestartNeeded,
@@ -1810,7 +1814,15 @@ public static class SettingsCli
         if (r.Ok)
         {
             var items = (r.Result?["items"] as JsonArray ?? new JsonArray()).Select(SuiteBackup.Str).OfType<string>().ToList();
-            return new AppProbe(AppProbeState.Ready, items, SuiteBackup.Int(r.Result?["secrets"]?["count"]) ?? 0, null);
+            // What the app couldn't read: a backup would be partial, so it is a check that failed. Only a password store is
+            // different: everything else can be saved without it. An older app lists "errors" alone, and saves nothing then.
+            var problems = (r.Result?["problems"] as JsonArray ?? new JsonArray()).OfType<JsonObject>().ToList();
+            var other = problems.Where(p => SuiteBackup.Str(p["kind"]) != "password_store").ToList();
+            bool whole = SuiteBackup.Bool(r.Result?["complete"]) ?? r.Result?["errors"] is not JsonArray { Count: > 0 };
+            if (other.Count > 0 || (!whole && problems.Count == 0))
+                return new AppProbe(AppProbeState.Failed, new(), 0, BackupAllWords.CouldntRead(other.Select(p => SuiteBackup.Str(p["item"])).OfType<string>().ToList()));
+            return new AppProbe(AppProbeState.Ready, items, SuiteBackup.Int(r.Result?["secrets"]?["count"]) ?? 0, null,
+                                problems.Select(p => SuiteBackup.Str(p["item"]) ?? "Passwords").ToList());
         }
         if (r.LaunchError != null) return new AppProbe(AppProbeState.Failed, new(), 0, $"It couldn't be started ({r.LaunchError}).");
         // No answer in time isn't "too old": it may be busy, so it is named and can be tried again, never passed over.
@@ -1822,7 +1834,7 @@ public static class SettingsCli
     public static ExportOutcome Export(CliRun r)
     {
         if (r.Ok) return new ExportOutcome(ExportState.Ok, SuiteBackup.Int(r.Result?["secrets"]) ?? 0, SuiteBackup.Bool(r.Result?["protected"]) == true, null,
-                                           Empty: r.Result?["items"] is JsonArray { Count: 0 });
+                                           Empty: r.Result?["items"] is JsonArray { Count: 0 }, Warnings: Lines(r.Result?["warnings"]));
         if (r.LaunchError != null) return new ExportOutcome(ExportState.Failed, 0, false, $"It couldn't be started ({r.LaunchError}).");
         if (r.Stopped) return new ExportOutcome(ExportState.Failed, 0, false, StoppedExport);
         if ((r.TimedOut && r.Result == null) || LooksUnsupported(r)) return new ExportOutcome(ExportState.Unsupported, 0, false, null);

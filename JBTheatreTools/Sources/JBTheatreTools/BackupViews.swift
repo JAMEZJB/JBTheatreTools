@@ -142,9 +142,10 @@ final class BackupAllModel: ObservableObject {
         var detail: String {
             switch probe {
             case nil: return "Checking\u{2026}"
-            case .ready(let items, let n)?:
+            case .ready(let items, let n, let unread)?:
                 let what = items.isEmpty ? "Nothing to back up yet" : items.joined(separator: ", ")
-                return n > 0 ? "\(what) \u{00B7} \(n) saved password\(n == 1 ? "" : "s")" : what
+                return [what, n > 0 ? "\(n) saved password\(n == 1 ? "" : "s")" : nil,
+                        unread.isEmpty ? nil : BackupAllWords.passwordsUnread(unread)].compactMap { $0 }.joined(separator: " \u{00B7} ")
             case .unsupported?: return SettingsCLIClassify.unsupportedMessage
             case .failed(let m)?: return m
             }
@@ -235,11 +236,12 @@ final class BackupAllModel: ObservableObject {
 
     // MARK: The choices
 
-    /// Saved passwords in what is ticked.
+    /// Saved passwords in what is ticked. A store that couldn't be read counts as one, so passwords are still offered: asked
+    /// for, the app tries it again, and nothing is saved if it still can't.
     var secretCount: Int {
         rows.reduce(includeLauncher ? launcherSecrets : 0) { n, r in
-            guard r.chosen, case .ready(_, let c) = r.probe else { return n }
-            return n + c
+            guard r.chosen, case .ready(_, let c, let unread) = r.probe else { return n }
+            return n + c + unread.count
         }
     }
     /// Passwords go in the backup (the tick only shows when there are some).

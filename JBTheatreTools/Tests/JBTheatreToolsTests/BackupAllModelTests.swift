@@ -255,6 +255,72 @@ final class BackupAllModelTests: XCTestCase {
         XCTAssertEqual(try savedParts(), ["a", "launcher"])
     }
 
+    func testALockedBackupStaysAndNoTemporaryFileIsLeft() async throws {
+        let fm = FileManager.default
+        try older.write(to: dest)
+        let m = await checked([try app("a")])
+        try fm.setAttributes([.immutable: true], ofItemAtPath: dest.path)
+        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: dest.path) }
+        try await backUp(m)
+        XCTAssertTrue(try notSaved(m).message.hasPrefix("Nothing was saved. "))
+        try assertOlderFileUntouched()
+        try fm.setAttributes([.immutable: false], ofItemAtPath: dest.path)
+        try await retry(m)
+        XCTAssertEqual(try savedParts(), ["a", "launcher"])
+    }
+
+    func testANewBackupIsOnlyThisUsersToOpen() async throws {
+        dest = dest.deletingLastPathComponent().appendingPathComponent("new.jbtt-backup")
+        try await backUp(await checked([try app("a")]))
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: dest.path)[.posixPermissions] as? Int, 0o600)
+    }
+
+    // MARK: What the app itself couldn't read
+
+    private static func described(_ json: String) throws -> AppBackupProbe {
+        SettingsCLIClassify.describe(SettingsCLIRun(exitCode: 0, result: try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+                                                    timedOut: false, launchError: nil))
+    }
+
+    func testAnAppThatCouldntReadItsSettingsIsAFailedCheck() throws {
+        XCTAssertEqual(try Self.described(#"{"ok": true, "items": ["Settings"], "secrets": {"count": 0}, "complete": false, "problems": [{"item": "Settings", "kind": "unreadable"}, {"item": "Logins", "kind": "password_store"}]}"#),
+                       .failed("It couldn't read: Settings."))
+        XCTAssertEqual(try Self.described(#"{"ok": true, "items": ["Settings"], "complete": false, "problems": [{"item": "Looks", "kind": "a later kind"}]}"#),
+                       .failed("It couldn't read: Looks."))
+        XCTAssertEqual(try Self.described(#"{"ok": true, "items": ["Settings"], "complete": false}"#),
+                       .failed("It couldn't read all of its settings."))
+        // An app from before `complete`: only `errors`, whose text isn't shown.
+        XCTAssertEqual(try Self.described(#"{"ok": true, "items": ["Settings"], "errors": ["Settings: placeholder"]}"#),
+                       .failed("It couldn't read all of its settings."))
+        XCTAssertEqual(try Self.described(#"{"ok": true, "items": ["Settings"], "errors": [], "complete": true, "problems": []}"#),
+                       .ready(items: ["Settings"], secretCount: 0))
+    }
+
+    func testAnAppsUnreadablePasswordsAreNamedAndStillOffered() async throws {
+        let probe = try Self.described(#"{"ok": true, "items": ["Settings"], "secrets": {"count": 0}, "errors": ["x"], "complete": false, "problems": [{"item": "Logins", "kind": "password_store", "retryable": true}]}"#)
+        XCTAssertEqual(probe, .ready(items: ["Settings"], secretCount: 0, unreadPasswords: ["Logins"]))
+        let m = BackupAllModel(targets: [try app("a")], launcherSecrets: 0)
+        await m.check(probe: { ($0.slots.first, probe) })
+        XCTAssertEqual(m.rows[0].detail, "Settings \u{00B7} passwords couldn't be read: Logins")
+        XCTAssertEqual(m.secretCount, 1)   // so the tick shows
+        XCTAssertTrue(m.canBackUp)
+        // Asked for: the app can't hand them over, so nothing is saved.
+        try older.write(to: dest)
+        m.includeSecrets = true
+        try answer("a", Self.refused)
+        try await backUp(m)
+        XCTAssertEqual(try notSaved(m).lines.map(\.name), ["A"])
+        try assertOlderFileUntouched()
+        // Without them the rest is saved, and what the app says about it is shown.
+        m.backToList()
+        m.includeSecrets = false
+        try answer("a", #"{"ok": true, "secrets": 0, "protected": false, "items": ["x"], "warnings": ["Logins: placeholder warning"]}"#)
+        try await backUp(m)
+        guard case .done(let lines, _) = m.phase else { return XCTFail("\(m.phase)") }
+        XCTAssertEqual(lines[0], SuiteBackupLine(id: "a", name: "A", state: .attention, detail: ["Logins: placeholder warning"]))
+        XCTAssertEqual(try savedParts(), ["a", "launcher"])
+    }
+
     // MARK: Passwords
 
     func testPasswordsThatCantBeReadAreNamedAndTheRestCanBeSavedWithoutThem() async throws {
