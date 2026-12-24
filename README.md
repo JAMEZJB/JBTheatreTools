@@ -172,13 +172,15 @@ The same features on every launcher (the few that don't apply to Android are mar
 |-----|------|-----------------|
 | HELO Control | `JAMEZJB/HeloControl` | `HeloControl-macOS.zip`, `HeloControl-Windows-{x64,arm64}.exe` |
 | Cisco Switch Tools | `JAMEZJB/CiscoSwitchTools` | `Cisco.Switch.Tools.macOS.universal2.zip`, `Cisco.Switch.Tools.{x64,arm64}.exe` |
+| NETGEAR Switch Tools | `JAMEZJB/NetgearSwitchTools` | `NetgearSwitchTools-macOS.zip`, `NetgearSwitchTools-Windows-{x64,arm64}.exe` |
+| MikroTik Router Tools | `JAMEZJB/MikroTikRouterTools` | `MikroTikRouterTools-macOS.zip`, `MikroTikRouterTools-Windows-{x64,arm64}.exe` |
 | Cisco Brother Labels | `JAMEZJB/CiscoBrotherLabels` | `CiscoBrotherLabels-macOS.zip`, `CiscoBrotherLabels-Windows-{x64,arm64}.exe` |
 | Machine Inventory | `JAMEZJB/ShowMachinesInventory` | `MachineInventory-macOS.zip`, `MachineInventory-Windows-{x64,arm64}.exe` |
 | Network Port Map | `JAMEZJB/NetworkPortMap` | `NetworkPortMap-macOS.zip`, `NetworkPortMap-Windows-{x64,arm64}.exe` |
 | Projector Control | `JAMEZJB/ProjectorControl` | `ProjectorControl-macOS.zip`, `ProjectorControl-Windows-{x64,arm64}.exe` |
 | Show Dashboard | `JAMEZJB/ShowDashboard` | `ShowDashboard-macOS.zip`, `ShowDashboard-Windows-{x64,arm64}.exe` |
-| Show Handbook | `JAMEZJB/ShowHandbook` | `ShowHandbook-macOS.zip`, `ShowHandbook-Windows-{x64,arm64}.exe` |
-| PSN Tools | `JAMEZJB/PSNTools` | `PSNTools-macOS.zip`, `PSNTools-Windows-{x64,arm64}.exe` |
+| Show Handbook | `JAMEZJB/ShowHandbook` | Light: `ShowHandbook-macOS.zip`, `ShowHandbook-Windows-{x64,arm64}.exe` · Full: `ShowHandbook-Full-macOS-{arm64,x64}.zip`, `ShowHandbook-Full-Windows-x64.zip` |
+| PSN Tools | `JAMEZJB/PSNTools` | Light: `PSNTools-macOS.zip`, `PSNTools-Windows-{x64,arm64}.exe` · Full: `PSNTools-Full-macOS-{arm64,x64}.zip`, `PSNTools-Full-Windows-x64.zip` |
 | DMX Tools | `JAMEZJB/DMXTools` | `DMXTools-macOS.zip`, `DMXTools-Windows-{x64,arm64}.exe` |
 | Desk Convert | `JAMEZJB/DeskConvert` | `DeskConvert-macOS.zip`, `DeskConvert-Windows-{x64,arm64}.exe` |
 | NDI Tools | `JAMEZJB/NDITools` | Light: `NDITools-macOS.zip`, `NDITools-Windows-{x64,arm64}.exe` · Full: `NDITools-Full-macOS-{arm64,x64}.zip`, `NDITools-Full-Windows-x64.exe` |
@@ -186,12 +188,21 @@ The same features on every launcher (the few that don't apply to Android are mar
 | Show Control Tools | `JAMEZJB/ShowControlTools` | `ShowControlTools-macOS.zip`, `ShowControlTools-Windows-{x64,arm64}.exe` |
 | ShowNet Scanner | `JAMEZJB/ShowNetScanner` | `ShowNetScanner-macOS.zip`, `ShowNetScanner-Windows-{x64,arm64}.exe` |
 | Timecode Tools | `JAMEZJB/TimecodeTools` | `TimecodeTools-macOS.zip`, `TimecodeTools-Windows-{x64,arm64}.exe` |
-| PDF Tools | `JAMEZJB/PDFTools` | Light: `PDFTools-macOS.zip`, `PDFTools-Windows-x64.exe` · Full: `PDFTools-Full-macOS-{arm64,x64}.zip`, `PDFTools-Full-Windows-x64.zip` |
+| PDF Tools | `JAMEZJB/PDFTools` | Light: `PDFTools-macOS.zip`, `PDFTools-Windows-x64.exe` · Full: `PDFTools-Full-macOS-arm64.zip`, `PDFTools-Full-Windows-x64.zip` |
+| Image Tools | `JAMEZJB/ImageTools` | Light: `ImageTools-macOS.zip`, `ImageTools-Windows-{x64,arm64}.exe` · Full: `ImageTools-Full-macOS-arm64.zip`, `ImageTools-Full-Windows-{x64,arm64}.zip` |
+| Surtitle Tools | `JAMEZJB/SurtitleTools` | Light: `SurtitleTools-macOS.zip`, `SurtitleTools-Windows-{x64,arm64}.exe` · Full: `SurtitleTools-Full-macOS-{arm64,x64}.zip`, `SurtitleTools-Full-Windows-x64.zip` |
+| Convert Tools | `JAMEZJB/Convert` | `convert-macOS.zip`, `convert-Windows-{x64,arm64}.exe` |
+| Rename Tools | `JAMEZJB/RenameTools` | `RenameTools-macOS.zip`, `RenameTools-Windows-{x64,arm64}.exe` |
+| Repo Radar | `JAMEZJB/RepoRadar` | `RepoRadar-macOS.zip`, `RepoRadar-Windows-{x64,arm64}.exe` |
 | Stagehand | `JAMEZJB/Stagehand` | `Stagehand-macOS.zip`, `Stagehand-Windows-{x64,arm64}.exe` (desktop only) |
 | Drive Atlas | `JAMEZJB/DriveAtlas` | `DriveAtlas-macOS.zip`, `DriveAtlas-Windows-{x64,arm64}.exe` (desktop only) |
 
 Asset names differ per app, so the launcher resolves the right one for the current OS/arch. An app listed
 ahead of its first release shows "No release" and becomes installable once a build ships.
+
+PDF Tools Full and Image Tools Full have no build for Intel Macs. There the row says so instead of offering a
+download or an update; a Full edition already installed stays as it is and still opens, and Light can be installed
+next to it.
 
 ## Downloads
 

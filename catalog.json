@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "_comment": "Shared app catalog for JBTheatreTools. Both the macOS (SwiftUI) and Windows (WinForms) launchers bundle this file and resolve the per-OS/arch asset by exact name. Keep in sync with each tool's release asset names. Platform keys: macos, windows-x64, windows-arm64 (plus optional per-arch macOS keys macos-arm64 / macos-x64, which the macOS launcher prefers over the universal `macos` key when present). macOS assets are .zip bundles containing a .app; Windows assets are self-contained single-file .exe. The `self` object describes JBTheatreTools' own releases, used for the launcher's self-update check. `downloadServer` is the built-in download server base URL (it serves full releases to anyone with no passphrase; development builds need the suite passphrase; a user-invisible override exists in local settings if this URL ever moves). Twenty-six apps (NETGEAR, MikroTik, Stagehand and Drive Atlas are shown only with the Development builds switch on until they have a release) (NDI Tools, PDF Tools, Image Tools and Surtitle Tools each ship two variants — a default and a batteries-included 'Full' — chosen by a per-row toggle; each app entry may carry an optional `variants` array [{id,label,assets}], and the Full variant uses the per-arch macOS keys macos-arm64 / macos-x64. Convert is date-tagged (build-YYYYMMDD, rolling) rather than semver, so it resolves against the latest release); Each app entry may carry optional `whatsNew` + `whatsNewVersion` strings (a one-line what's-new for its current release, shown under the app in both launchers; omitted for apps with no release yet). asset names must match each tool's release assets exactly (an app with no published release yet simply shows 'No release' until its first build ships). Each app entry also lists `dataFolders` (the folder names it keeps its own settings, logs and caches under: %APPDATA% and %LOCALAPPDATA% on Windows; Application Support, Logs and Caches in ~/Library on macOS) and `bundleIds` (macOS: its WebKit data, caches, saved window state and preferences), so uninstalling its last edition can offer to remove them. Check both against the app's own paths when it changes them. Optional per-app keys: `settingsBackup: false` marks an app with no settings Back up / Restore of the suite's kind (Back up all apps never starts it with --settings-*); `claudeSince` is the first release whose build is a Claude connector (`<app> --mcp`), so only installs at or past it are listed in connectors.json for Stagehand.",
+  "_comment": "Shared app catalog for JBTheatreTools. Both the macOS (SwiftUI) and Windows (WinForms) launchers bundle this file and resolve the per-OS/arch asset by exact name. Keep in sync with each tool's release asset names. Platform keys: macos, windows-x64, windows-arm64 (plus optional per-arch macOS keys macos-arm64 / macos-x64, which the macOS launcher prefers over the universal `macos` key when present). macOS assets are .zip bundles containing a .app; Windows assets are self-contained single-file .exe. The `self` object describes JBTheatreTools' own releases, used for the launcher's self-update check. `downloadServer` is the built-in download server base URL (it serves full releases to anyone with no passphrase; development builds need the suite passphrase; a user-invisible override exists in local settings if this URL ever moves). Twenty-six apps (an app is shown only with the Development builds switch on until it has a full release) (Show Handbook, PSN Tools, NDI Tools, PDF Tools, Image Tools and Surtitle Tools each ship two variants — 'Light' and a batteries-included 'Full' — chosen by a per-row toggle; each app entry may carry an optional `variants` array [{id,label,assets}], and the Full variant uses the per-arch macOS keys macos-arm64 / macos-x64. Convert is date-tagged (build-YYYYMMDD, rolling) rather than semver, so it resolves against the latest release); Each app entry may carry optional `whatsNew` + `whatsNewVersion` strings (a one-line what's-new for its current release, shown under the app in both launchers; omitted for apps with no release yet). asset names must match each tool's release assets exactly (an app with no published release yet simply shows 'No release' until its first build ships). Each app entry also lists `dataFolders` (the folder names it keeps its own settings, logs and caches under: %APPDATA% and %LOCALAPPDATA% on Windows; Application Support, Logs and Caches in ~/Library on macOS) and `bundleIds` (macOS: its WebKit data, caches, saved window state and preferences), so uninstalling its last edition can offer to remove them. Check both against the app's own paths when it changes them. Optional per-app keys: `settingsBackup: false` marks an app with no settings Back up / Restore of the suite's kind (Back up all apps never starts it with --settings-*); `claudeSince` is the first release whose build is a Claude connector (`<app> --mcp`), so only installs at or past it are listed in connectors.json for Stagehand.",
   "downloadServer": "https://jbtheatretools.jamesbreedon.com/ghapi",
   "categories": [
     "Show control",
@@ -26,8 +26,8 @@
       "name": "HELO Control",
       "blurb": "Control AJA HELO stream / record encoders.",
       "category": "Audio & video",
-      "whatsNew": "Stop after now counts across auto-splits, Claude waits for the HELO to confirm record and stream, Quit really quits, plus verbose logging.",
-      "whatsNewVersion": "v2.6.1",
+      "whatsNew": "Your HELO password stays with the address you gave it for; Stop goes first. Set your schedule and take timers again after this update.",
+      "whatsNewVersion": "v2.6.3",
       "owner": "JAMEZJB",
       "repo": "HeloControl",
       "dataFolders": [
@@ -49,8 +49,8 @@
       "name": "Cisco Switch Tools",
       "blurb": "Back up & manage Cisco CBS350 / SG switches over SSH.",
       "category": "Networking",
-      "whatsNew": "Stricter switch logins, Claude asks before host-key checks go off, and a LAN web trigger now needs a token. Plus verbose logging.",
-      "whatsNewVersion": "v1.15.1",
+      "whatsNew": "Changes, saves and reboots are sent once, and rows say when to check the switch. Delete old run.log files: they may hold a typed password.",
+      "whatsNewVersion": "v1.15.2",
       "owner": "JAMEZJB",
       "repo": "CiscoSwitchTools",
       "dataFolders": [
@@ -71,8 +71,8 @@
       "name": "NETGEAR Switch Tools",
       "blurb": "Back up, save, command and reboot a fleet of NETGEAR managed switches over SSH.",
       "category": "Networking",
-      "whatsNew": "Claude always asks before weakening switch logins; a refused login isn't retried; verbose logging; web trigger needs a token on a LAN.",
-      "whatsNewVersion": "v0.7.1",
+      "whatsNew": "Changes, saves and reboots are sent once; a lost save is checked on the switch; more secrets masked; Back up / Restore works again.",
+      "whatsNewVersion": "v0.7.2",
       "owner": "JAMEZJB",
       "repo": "NetgearSwitchTools",
       "dataFolders": [
@@ -93,8 +93,8 @@
       "name": "MikroTik Router Tools",
       "blurb": "Back up, snapshot, command and reboot a fleet of MikroTik RouterOS devices over SSH.",
       "category": "Networking",
-      "whatsNew": "Shortened RouterOS commands are caught by every guard, Claude always asks before weakening SSH, plus verbose logging for troubleshooting.",
-      "whatsNewVersion": "v0.7.1",
+      "whatsNew": "Changes, snapshots and reboots are sent once, and rows say when to check the router; never-ending commands refused; more secrets masked.",
+      "whatsNewVersion": "v0.7.2",
       "owner": "JAMEZJB",
       "repo": "MikroTikRouterTools",
       "dataFolders": [
@@ -115,8 +115,8 @@
       "name": "Cisco Brother Labels",
       "blurb": "Generate Brother P-touch port labels from Cisco switch configs.",
       "category": "Networking",
-      "whatsNew": "Warns when a stacked switch, interface range or trunk VLAN remove can't be shown exactly on a label; verbose logging in Settings.",
-      "whatsNewVersion": "v2.4.1",
+      "whatsNew": "Trunk labels show the right VLANs after add and remove; failed saves are reported; Back up / Restore works again.",
+      "whatsNewVersion": "v2.4.2",
       "owner": "JAMEZJB",
       "repo": "CiscoBrotherLabels",
       "dataFolders": [
@@ -137,8 +137,8 @@
       "name": "Machine Inventory",
       "blurb": "Collect hardware / software inventory from show machines.",
       "category": "Planning & admin",
-      "whatsNew": "Run log notes a collector that goes quiet; public-IP lookup off by default; verbose logging with Open Log.",
-      "whatsNewVersion": "v2.4.1",
+      "whatsNew": "Full detail: a second report with devices, drivers, services and crashes; fuller normal reports; a safer administrator script on Windows.",
+      "whatsNewVersion": "v2.5.0",
       "owner": "JAMEZJB",
       "repo": "ShowMachinesInventory",
       "dataFolders": [
@@ -159,8 +159,8 @@
       "name": "Network Port Map",
       "blurb": "Map network switch ports to the devices plugged into them.",
       "category": "Networking",
-      "whatsNew": "Sturdier Live capture logins and saved switch keys; verbose logging with Open Log; a web trigger on a network address now needs a token.",
-      "whatsNewVersion": "v1.14.1",
+      "whatsNew": "Check and Validate no longer save; Live capture keeps the last line and masks secrets; imports never replace a file.",
+      "whatsNewVersion": "v1.14.2",
       "owner": "JAMEZJB",
       "repo": "NetworkPortMap",
       "dataFolders": [
@@ -181,8 +181,8 @@
       "name": "Projector Control",
       "blurb": "Control theatre projectors over PJLink (Panasonic / Epson).",
       "category": "Audio & video",
-      "whatsNew": "Failed commands no longer show as done; lens reset moves shift only; Quit really quits; verbose logging; web trigger needs a token on a LAN.",
-      "whatsNewVersion": "v2.7.1",
+      "whatsNew": "Saved passwords only go to the projector they were saved for, commands can't reach the wrong one, and clock changes are handled.",
+      "whatsNewVersion": "v2.7.8",
       "owner": "JAMEZJB",
       "repo": "ProjectorControl",
       "dataFolders": [
@@ -204,8 +204,8 @@
       "name": "Show Dashboard",
       "blurb": "Generate a Node-RED show-control dashboard for a production.",
       "category": "Show control",
-      "whatsNew": "Cameras with live pictures and PTZ control, Vor recorder cards, a My View split-screen page, and every command logged in the Event Log.",
-      "whatsNewVersion": "v1.40.0",
+      "whatsNew": "Event Log survives restarts, with cues, daily history and CSV; clearer lighting desk row; My View zoom; NDI cameras need a new key.",
+      "whatsNewVersion": "v1.43.1",
       "owner": "JAMEZJB",
       "repo": "ShowDashboard",
       "dataFolders": [
@@ -226,8 +226,8 @@
       "name": "Show Handbook",
       "blurb": "Generate a per-show video handbook document.",
       "category": "Planning & admin",
-      "whatsNew": "Saved passwords can no longer reach Claude through edit checks, Quit works properly on a Mac, and a verbose log for troubleshooting.",
-      "whatsNewVersion": "v1.31.1",
+      "whatsNew": "Make a handbook without the logins, safer generate and save, Load demo has its own button. Android: re-enter passwords saved earlier.",
+      "whatsNewVersion": "v1.32.3",
       "owner": "JAMEZJB",
       "repo": "ShowHandbook",
       "dataFolders": [
@@ -257,6 +257,7 @@
           "label": "Full",
           "assets": {
             "macos-arm64": "ShowHandbook-Full-macOS-arm64.zip",
+            "macos-x64": "ShowHandbook-Full-macOS-x64.zip",
             "windows-x64": "ShowHandbook-Full-Windows-x64.zip"
           }
         }
@@ -268,8 +269,8 @@
       "name": "PSN Tools",
       "blurb": "Monitor, visualise, generate & record PosiStageNet (PSN) tracking data.",
       "category": "Show control",
-      "whatsNew": "DMX forwarding keeps each tracker on its own channels; sends use the network you chose; Quit really quits; verbose logging.",
-      "whatsNewVersion": "v1.11.1",
+      "whatsNew": "Choose which system feeds a virtual tracker; recordings are never overwritten; Play and export always use the one on screen.",
+      "whatsNewVersion": "v1.11.2",
       "owner": "JAMEZJB",
       "repo": "PSNTools",
       "dataFolders": [
@@ -311,8 +312,8 @@
       "name": "DMX Tools",
       "blurb": "Monitor, generate & translate Art-Net + sACN lighting data.",
       "category": "Show control",
-      "whatsNew": "Each computer is now its own sACN source, output stays on the interface you pick, Quit really quits, plus verbose logging for troubleshooting.",
-      "whatsNewVersion": "v1.9.1",
+      "whatsNew": "Capture playback can't broadcast by mistake, buttons do only what they showed, recordings are never replaced; Back up / Restore works again.",
+      "whatsNewVersion": "v1.9.2",
       "owner": "JAMEZJB",
       "repo": "DMXTools",
       "dataFolders": [
@@ -333,8 +334,8 @@
       "name": "Desk Convert",
       "blurb": "Convert digital mixing-console show files between manufacturers (DiGiCo, Yamaha, Allen & Heath).",
       "category": "Audio & video",
-      "whatsNew": "Converts to 35 consoles now: Allen & Heath dLive and Avantis, every RIVAGE PM, SD12 and Quantum 225 / 5, with more of each show carried over.",
-      "whatsNewVersion": "v0.10.1",
+      "whatsNew": "Settings left in a donor session no longer carry into the converted file; bypassed EQ stays off on CL/QL; dLive V14 and WING files open.",
+      "whatsNewVersion": "v0.12.0",
       "owner": "JAMEZJB",
       "repo": "DeskConvert",
       "dataFolders": [
@@ -355,8 +356,8 @@
       "name": "NDI Tools",
       "blurb": "Discover NDI video sources on the network and check their health & bandwidth.",
       "category": "Audio & video",
-      "whatsNew": "Full edition can serve NDI source thumbnails to Show Dashboard; verbose logging; a web trigger on a network address now needs a token.",
-      "whatsNewVersion": "v0.11.1",
+      "whatsNew": "A pictures-only key for camera thumbnails in Show Dashboard; the expected list can't lose changes; Back up / Restore works again.",
+      "whatsNewVersion": "v0.12.0",
       "owner": "JAMEZJB",
       "repo": "NDITools",
       "dataFolders": [
@@ -397,8 +398,8 @@
       "name": "PowerCalc",
       "blurb": "Plan power distribution, balance the phases & print a load sheet.",
       "category": "Planning & admin",
-      "whatsNew": "Rows not on a phase now turn the headline red, figures round the safe way, 38 amps and speakers use maker figures; verbose logging in Settings.",
-      "whatsNewVersion": "v0.9.1",
+      "whatsNew": "Type amps from the label and get watts; corrected L-Acoustics rack and LA7.16 figures; asks before losing unsaved rows.",
+      "whatsNewVersion": "v0.9.2",
       "owner": "JAMEZJB",
       "repo": "PowerCalc",
       "dataFolders": [
@@ -417,10 +418,10 @@
     {
       "id": "showcontroltools",
       "name": "Show Control Tools",
-      "blurb": "Monitor & translate OSC, MIDI and MSC show-control messages.",
+      "blurb": "Monitor, send & translate OSC, MIDI and MSC show-control messages.",
       "category": "Show control",
-      "whatsNew": "Claude now always asks before sending or bridging; bridge shows dropped echoes; verbose logging; a LAN web trigger needs a token.",
-      "whatsNewVersion": "v0.9.1",
+      "whatsNew": "Saved messages become pads with colours, shortcut keys, clicker and repeat; bridge rules filter by sender, channel and number range.",
+      "whatsNewVersion": "v0.10.0",
       "owner": "JAMEZJB",
       "repo": "ShowControlTools",
       "dataFolders": [
@@ -442,8 +443,8 @@
       "name": "ShowNet Scanner",
       "blurb": "Discover every device on a show network in one live inventory.",
       "category": "Networking",
-      "whatsNew": "Devices no longer blank out between scans; one interface means one interface; gentler sweeps; verbose logging.",
-      "whatsNewVersion": "v0.10.1",
+      "whatsNew": "A missing interface never widens a scan; device names go into the Port Map export; the web trigger can always be switched off.",
+      "whatsNewVersion": "v0.10.2",
       "owner": "JAMEZJB",
       "repo": "ShowNetScanner",
       "dataFolders": [
@@ -464,8 +465,8 @@
       "name": "Timecode Tools",
       "blurb": "Monitor, generate, convert & compare LTC, MTC and Art-Net timecode.",
       "category": "Show control",
-      "whatsNew": "Tighter Art-Net and MTC timing, LTC starts with a cushion and reports underruns, Quit really quits; verbose logging.",
-      "whatsNewVersion": "v1.11.1",
+      "whatsNew": "The computer stays awake for timecode; late scheduled starts are refused, not sent; Stop always wins; clock changes handled.",
+      "whatsNewVersion": "v1.11.2",
       "owner": "JAMEZJB",
       "repo": "TimecodeTools",
       "dataFolders": [
@@ -486,8 +487,8 @@
       "name": "PDF Tools",
       "blurb": "A private, offline PDF toolbox — merge, split, convert, redact and more.",
       "category": "Documents & media",
-      "whatsNew": "Light now opens PDFs locked against editing, saving over the original is safe, temporary copies are cleaned up, plus verbose logging.",
-      "whatsNewVersion": "v0.11.3",
+      "whatsNew": "Redact, Extract and Delete now really remove hidden pages and missed card numbers. Remake private files you shared; security updates.",
+      "whatsNewVersion": "v0.12.2",
       "owner": "JAMEZJB",
       "repo": "PDFTools",
       "dataFolders": [
@@ -515,7 +516,6 @@
           "label": "Full",
           "assets": {
             "macos-arm64": "PDFTools-Full-macOS-arm64.zip",
-            "macos-x64": "PDFTools-Full-macOS-x64.zip",
             "windows-x64": "PDFTools-Full-Windows-x64.zip"
           }
         }
@@ -527,8 +527,8 @@
       "name": "Image Tools",
       "blurb": "A private, offline image toolbox — convert, resize, watermark & scrub EXIF/GPS.",
       "category": "Documents & media",
-      "whatsNew": "Live before/after previews, paste, folders and web drag-in, test patterns, proof sheets, Mark up, and edited pictures no longer carry the original.",
-      "whatsNewVersion": "v0.10.1",
+      "whatsNew": "Reorder and repeat animation frames; £, € and accents draw as typed; Redact covers what was hidden under transparency; security updates.",
+      "whatsNewVersion": "v0.12.0",
       "owner": "JAMEZJB",
       "repo": "ImageTools",
       "dataFolders": [
@@ -570,8 +570,8 @@
       "name": "Surtitle Tools",
       "blurb": "An offline subtitle & surtitle toolbox — convert, retime, clean & check caption files.",
       "category": "Documents & media",
-      "whatsNew": "Speech-model downloads work in the Mac app, model import never replaces a model by surprise, and Settings has verbose logging.",
-      "whatsNewVersion": "v0.7.1",
+      "whatsNew": "Transcription works on macOS 13.3 to 14 again (Full); Check saves the report on screen; long jobs survive a missed answer.",
+      "whatsNewVersion": "v0.7.2",
       "owner": "JAMEZJB",
       "repo": "SurtitleTools",
       "dataFolders": [
@@ -634,8 +634,8 @@
       "name": "Rename Tools",
       "blurb": "Bulk-rename lots of files and folders at once with reusable rules.",
       "category": "Documents & media",
-      "whatsNew": "New Media view: name films and TV episodes for your media server from file names, an episode list or optional TheMovieDB lookups.",
-      "whatsNewVersion": "v0.7.1",
+      "whatsNew": "Revert never touches a file that changed, and can be finished if interrupted. Hidden off now skips hidden folders completely.",
+      "whatsNewVersion": "v0.7.2",
       "owner": "JAMEZJB",
       "repo": "RenameTools",
       "dataFolders": [
@@ -656,8 +656,8 @@
       "name": "Repo Radar",
       "blurb": "Every GitHub Actions run across your account in one live window.",
       "category": "Planning & admin",
-      "whatsNew": "Opens with your last view at once; new Wave view spots dropped platforms; counts and sign-in fixed; Quit really quits; verbose logging.",
-      "whatsNewVersion": "v0.6.1",
+      "whatsNew": "See Actions storage and when you're nearing the limit; sign-out is honest; job logs belong to their run; Back up / Restore works again.",
+      "whatsNewVersion": "v0.6.2",
       "owner": "JAMEZJB",
       "repo": "RepoRadar",
       "dataFolders": [
@@ -678,8 +678,8 @@
       "name": "Stagehand",
       "blurb": "Choose what Claude may do in each app, with show lock for the whole suite, and look after your show PCs from one laptop.",
       "category": "Planning & admin",
-      "whatsNew": "Reach a show PC over the internet, steadier pairing, remote login installs first, plus verbose logging for troubleshooting.",
-      "whatsNewVersion": "v0.13.2",
+      "whatsNew": "Control a Mac from your laptop, see each computer's activity, and keep typed secrets out of the log. Both computers need this version.",
+      "whatsNewVersion": "v0.16.2",
       "owner": "JAMEZJB",
       "repo": "Stagehand",
       "claudeSince": "v0.1.0-dev.1",
@@ -698,10 +698,10 @@
     {
       "id": "driveatlas",
       "name": "Drive Atlas",
-      "blurb": "See what's filling your drives: a zoomable map of every folder, and safe clean-up to the Bin.",
+      "blurb": "See what's filling your drives: a zoomable map of every folder, comparisons between drives, and safe clean-up to the Bin.",
       "category": "Planning & admin",
-      "whatsNew": "Claude's Move to Trash always asks, more folders are protected, hard links are counted honestly, plus verbose logging for troubleshooting.",
-      "whatsNewVersion": "v0.3.1",
+      "whatsNew": "Compare drives and file lists, export every file with hashes, faster scans; cloud accounts on the map (needs your own app registration).",
+      "whatsNewVersion": "v0.9.11",
       "owner": "JAMEZJB",
       "repo": "DriveAtlas",
       "claudeSince": "v0.1.0-dev.1",
