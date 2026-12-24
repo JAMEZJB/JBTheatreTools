@@ -67,9 +67,39 @@ class KeptBuildsTest {
         val staged = build(dir)
         val record = KeptBuild.of(plan, staged, "PICKED", "x", awaitingRemoval = false, now = 1)
         store.save(record)
-        store.forget(record, deleteBuild = true)
+        assertTrue(store.forget(record, deleteBuild = true))
         assertNull(store.forApp("dmx"))
         assertFalse(staged.file.exists())
+        assertTrue("nothing left to delete is a delete that worked", store.forget(record, deleteBuild = true))
+    }
+
+    /** The build goes first, so one that can't be deleted keeps the record that offers it. */
+    @Test fun aBuildThatCantBeDeletedKeepsItsRecord() {
+        val dir = tmp.newFolder("staged")
+        val store = KeptBuildStore(dir)
+        val staged = build(dir)
+        val record = KeptBuild.of(plan, staged, "PICKED", "x", awaitingRemoval = false, now = 1)
+        store.save(record)
+        assertTrue(staged.file.delete())
+        assertTrue(File(staged.file, "inside-placeholder").mkdirs())   // the file system refuses a folder that isn't empty
+        assertFalse(store.forget(record, deleteBuild = true))
+        assertEquals(record, store.forApp("dmx"))
+        // A newer kept build still takes its place: never two records for one app.
+        val second = build(dir, "dmx-second-placeholder.apk")
+        store.save(KeptBuild.of(plan, second, "PICKED", "b", awaitingRemoval = false, now = 2))
+        assertEquals(listOf("dmx-second-placeholder.apk"), store.load().map { it.fileName })
+    }
+
+    @Test fun theNextExpiryIsTheEarliestOneStillWaiting() {
+        val dir = tmp.newFolder("staged")
+        val week = KeptBuild.AWAITING_EXPIRES_MS
+        fun at(savedAt: Long, awaiting: Boolean = true) =
+            KeptBuild.of(plan, build(dir), "PICKED", "x", awaitingRemoval = awaiting, now = savedAt)
+        assertNull(KeptBuild.nextExpiry(emptyList(), 0))
+        assertNull("a retry waits for nothing", KeptBuild.nextExpiry(listOf(at(5, awaiting = false)), 10))
+        assertEquals(5 + week, KeptBuild.nextExpiry(listOf(at(9), at(5), at(1, awaiting = false)), 10))
+        assertEquals("the first has run out", 9 + week, KeptBuild.nextExpiry(listOf(at(9), at(5)), 5 + week))
+        assertNull(KeptBuild.nextExpiry(listOf(at(9), at(5)), 9 + week))
     }
 
     @Test fun theSweepKeepsRecordedBuildsAndDropsOldLeftOvers() {

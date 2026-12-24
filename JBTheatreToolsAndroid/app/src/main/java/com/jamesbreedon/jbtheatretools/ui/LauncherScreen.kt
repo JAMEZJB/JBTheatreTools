@@ -77,6 +77,7 @@ import com.jamesbreedon.jbtheatretools.core.ReleaseNotesText
 import com.jamesbreedon.jbtheatretools.core.RowText
 import com.jamesbreedon.jbtheatretools.core.PreviousVersion
 import com.jamesbreedon.jbtheatretools.core.AppLayout
+import com.jamesbreedon.jbtheatretools.core.SetupPlanner
 import com.jamesbreedon.jbtheatretools.core.SetupProfile
 import com.jamesbreedon.jbtheatretools.core.StatusFilter
 import com.jamesbreedon.jbtheatretools.core.KeptLedger
@@ -439,9 +440,17 @@ fun LauncherScreen(vm: LauncherViewModel, widthClass: WindowWidthSizeClass) {
                     )
                 }
                 VSpace(16.dp)
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SecondaryButton("Cancel", Modifier.weight(1f), onClick = vm::cancelImport)
-                    PrimaryButton(if (preview.plan.toInstall.isEmpty()) "Apply" else "Install", Modifier.weight(1f), onClick = vm::confirmImport)
+                if (preview.primary == SetupPlanner.Primary.CLOSE) {
+                    // Nothing in the file can be applied: one Close button, nothing to confirm.
+                    SecondaryButton("Close", Modifier.fillMaxWidth(), onClick = vm::cancelImport)
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        SecondaryButton("Cancel", Modifier.weight(1f), onClick = vm::cancelImport)
+                        PrimaryButton(
+                            if (preview.primary == SetupPlanner.Primary.INSTALL) "Install" else "Apply",
+                            Modifier.weight(1f), enabled = preview.canConfirm, onClick = vm::confirmImport,
+                        )
+                    }
                 }
             }
         }
@@ -1317,6 +1326,17 @@ private fun AboutScreen(vm: LauncherViewModel, state: LauncherUiState, gutter: a
                     SecondaryButton("Share diagnostics", Modifier.fillMaxWidth()) {
                         vm.shareDiagnostics { text -> shareText(context, "JB Theatre Tools diagnostics", text, "Share diagnostics") }
                     }
+                    VSpace(10.dp)
+                    SecondaryButton("Copy detailed log", Modifier.fillMaxWidth()) {
+                        vm.copyDetailedLog { text -> copyText(context, "JB Theatre Tools detailed log", text) }
+                    }
+                    VSpace(8.dp)
+                    BodyText(
+                        "Share diagnostics is a short summary: versions, settings and each app's state, with no log lines. " +
+                            "Copy detailed log adds the recent log lines, which can name folders and files, so read it before " +
+                            "you paste it. Neither includes passwords or tokens.",
+                        maxLines = Int.MAX_VALUE,
+                    )
                 }
             }
             VSpace(12.dp)
@@ -1349,6 +1369,12 @@ private fun openUrl(context: android.content.Context, url: String) {
         )
     }
 }
+
+/** Puts [text] on the clipboard; false when Android wouldn't take it. */
+private fun copyText(context: android.content.Context, label: String, text: String): Boolean = runCatching {
+    val clipboard = context.getSystemService(android.content.ClipboardManager::class.java) ?: return false
+    clipboard.setPrimaryClip(android.content.ClipData.newPlainText(label, text))
+}.isSuccess
 
 private fun shareText(context: android.content.Context, subject: String, text: String, title: String) {
     runCatching {

@@ -392,8 +392,9 @@ final class BackupInterruptTests: XCTestCase {
         for line in run.lines { XCTAssertEqual(line.state, .skipped); XCTAssertEqual(line.detail, [BackupInterrupt.notReached]) }
     }
 
-    /// The apps that can't take part come first, then what the backup came to: written, stopped part-way by a Ctrl+C
-    /// (its lines, and how many were backed up), or failed (its error).
+    /// The apps whose version can't back up come first (they hold nothing up), then what the backup came to: written,
+    /// stopped part-way by a Ctrl+C (its lines, and how many were backed up), or failed (its error); and the command's
+    /// exit code.
     func testWhatTheBackupCameToIsSaid() async {
         for kind in ["written", "stopped", "failed"] {
             let i = BackupInterrupt(folder: scratch)
@@ -402,8 +403,7 @@ final class BackupInterruptTests: XCTestCase {
                                                      interrupt: i,
                                                      probe: { t in
                                                          switch t.id {
-                                                         case "a": return (nil, .failed("placeholder probe failure"))
-                                                         case "b": return (nil, .unsupported)
+                                                         case "a", "b": return (nil, .unsupported)
                                                          default: return (t.slots[0], .ready(items: [], secretCount: 0))
                                                          }
                                                      },
@@ -421,12 +421,27 @@ final class BackupInterruptTests: XCTestCase {
                                                          }
                                                      })
             XCTAssertEqual(given, ["c"], kind)
-            XCTAssertEqual(run.lines.prefix(2).map { "\($0.id):\($0.state)" }, ["a:failed", "b:unsupported"], kind)
-            XCTAssertEqual(run.lines[0].detail, ["placeholder probe failure"])
+            XCTAssertEqual(run.lines.prefix(2).map { "\($0.id):\($0.state)" }, ["a:unsupported", "b:unsupported"], kind)
             XCTAssertEqual(run.lines.count, kind == "failed" ? 2 : 3, kind)
             XCTAssertEqual(run.stopped, kind == "stopped" ? "Stopped: backed up 0 of 3; no backup file was written." : nil, kind)
             XCTAssertEqual(run.error, kind == "failed" ? "placeholder disk full" : nil, kind)
+            XCTAssertEqual(run.exitCode, kind == "stopped" ? 130 : kind == "failed" ? 1 : 0, kind)
         }
+    }
+
+    /// A Ctrl+C while the last app is asked, with another whose check failed, is still a stop.
+    func testACtrlCComesBeforeACheckThatFailed() async {
+        let i = BackupInterrupt(folder: scratch)
+        let run = await SuiteBackup.backUpAllCLI([plainTarget("a"), plainTarget("b")], includeLauncher: true, interrupt: i,
+                                                 probe: { t in
+                                                     if t.id == "a" { return (nil, .failed("placeholder")) }
+                                                     _ = i.press()
+                                                     return (t.slots[0], .ready(items: [], secretCount: 0))
+                                                 },
+                                                 backUp: { _ in XCTFail("backed up"); return [] })
+        XCTAssertEqual(run.stopped, "Stopped: backed up 0 of 3; no backup file was written.")
+        XCTAssertEqual(run.lines.map(\.state), [.failed, .skipped, .skipped])
+        XCTAssertEqual(run.exitCode, 130)
     }
 
     /// Opening the backup: a second Ctrl+C waits for it while it goes (`isOpening`), whatever it comes to; a stop says
@@ -474,7 +489,9 @@ final class BackupInterruptTests: XCTestCase {
                      "probe: { t in await SuiteBackup.probe(t, child: interrupt.child) },",
                      "backUp: { chosen in try await SuiteBackup.backUpAll(chosen, includeLauncher: !noLauncher, prefs: prefs, secrets: secrets,",
                      "passphrase: pass, dest: url, interrupt: interrupt) })",
+                     "if let error = run.error { fputs(\"error: \\(error)\\n\", stderr) }",
                      "stoppedMessage = run.stopped",
+                     "code = run.exitCode",
                      "if let stoppedMessage {\n                fputs(\"\\(stoppedMessage)\\n\", stderr)\n                return BackupInterrupt.exitCode",
                      "let interrupt = RestoreInterrupt(folder: scratch)\n        interrupt.install()\n        defer { interrupt.finish() }",
                      "switch interrupt.open({ try SuiteBundle.open(url, scratchRoot: scratch, isCancelled: { interrupt.flag.isCancelled }) }) {",

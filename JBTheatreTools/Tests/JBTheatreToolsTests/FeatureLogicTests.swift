@@ -318,8 +318,8 @@ final class FeatureLogicTests: XCTestCase {
 
     func testDiagnosticsCarryNoSecrets() {
         let log = (1...50).map { "line \($0)" } + [
-            "oops Authorization: Bearer ghp_abcdefghijklmnop leaked",
-            "pat github_pat_11ABCDEFG0123456789_abcdef here",
+            "oops Authorization: Bearer ghp_placeholdersynthetic01 leaked",
+            "pat github_pat_placeholder0123456789_synthetic here",
         ]
         let report = Diagnostics.build(.init(
             launcherVersion: "1.30.0", os: "Windows 11", arch: "x64", authMode: "Download server",
@@ -334,7 +334,7 @@ final class FeatureLogicTests: XCTestCase {
         XCTAssertFalse(report.contains("line 12\n"))
         XCTAssertTrue(report.contains("line 13\n"))
         XCTAssertFalse(report.contains("ghp_placeholdersynthetic01"))
-        XCTAssertFalse(report.contains("github_pat_11ABCDEFG"))
+        XCTAssertFalse(report.contains("github_pat_placeholder"))
         XCTAssertTrue(report.contains("[redacted]"))
         XCTAssertEqual(Diagnostics.redact("Basic c3VpdGU6cGFzcw=="), "Basic [redacted]")
         XCTAssertEqual(Diagnostics.redact("installed dmx v1.2.0"), "installed dmx v1.2.0")

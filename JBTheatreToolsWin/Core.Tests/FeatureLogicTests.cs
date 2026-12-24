@@ -473,8 +473,8 @@ public class DiagnosticsTests
     public void BuildsWithoutSecrets()
     {
         var log = Enumerable.Range(1, 50).Select(i => $"line {i}").ToList();
-        log.Add("oops Authorization: Bearer ghp_abcdefghijklmnop leaked");
-        log.Add("pat github_pat_11ABCDEFG0123456789_abcdef here");
+        log.Add("oops Authorization: Bearer ghp_placeholdersynthetic01 leaked");
+        log.Add("pat github_pat_placeholder0123456789_synthetic here");
         var report = Diagnostics.Build(new Diagnostics.Info("1.30.0", "Windows 11", "x64", "Download server",
             "jbtheatretools.jamesbreedon.com", false, true, "Launcher only",
             new[] { new Diagnostics.AppLine("DMX Tools", "v1.1.0", "v1.2.0", "Update", true) }, log,
@@ -486,8 +486,8 @@ public class DiagnosticsTests
         Assert.Contains("Recent log (40 lines):", report);
         Assert.DoesNotContain("line 12\n", report);
         Assert.Contains("line 13\n", report);
-        Assert.DoesNotContain("ghp_abcdefghijklmnop", report);
-        Assert.DoesNotContain("github_pat_11ABCDEFG", report);
+        Assert.DoesNotContain("ghp_placeholdersynthetic01", report);
+        Assert.DoesNotContain("github_pat_placeholder", report);
         Assert.Contains("[redacted]", report);
     }
 

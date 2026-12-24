@@ -401,7 +401,7 @@ class KeptLedgerTest {
         store.pauseOnce = true
         val reread = Thread { l.settle({ installed.get() }, { false }) }.apply { start() }
         assertTrue(read.await(5, java.util.concurrent.TimeUnit.SECONDS))
-        val deleted = java.util.concurrent.atomic.AtomicBoolean(false)
+        val deleted = java.util.concurrent.atomic.AtomicReference<KeptLedger.Delete>()
         val delete = Thread { deleted.set(l.discardIfAwaiting(record) { installed.get() }) }.apply { start() }
         delete.join(300)
         assertTrue("the Delete waits for the re-read", delete.isAlive)
@@ -409,10 +409,54 @@ class KeptLedgerTest {
         goOn.countDown()
         reread.join(5_000)
         delete.join(5_000)
-        assertFalse("nothing awaiting was left to delete", deleted.get())
+        assertEquals("nothing awaiting was left to delete", KeptLedger.Delete.CHANGED, deleted.get())
         val left = KeptBuildStore(dir).load().single()
         assertFalse("a retry now", left.awaitingRemoval)
         assertTrue("…for a build that's still there", staged.file.isFile)
+    }
+
+    /** A build the disk won't delete keeps its record: the Delete says so, and works once the disk lets it. */
+    @Test fun aDeleteTheDiskRefusesIsReportedAndCanBeTriedAgain() {
+        val dir = tmp.newFolder("staged")
+        val staged = build(dir)
+        val lines = mutableListOf<String>()
+        val l = ledger(KeptBuildStore(dir), lines)
+        assertTrue(l.beforeRemoval(plan, "PICKED", staged))
+        val record = l.all().single()
+        // A folder with something in it, in the build's place: the file system itself refuses to delete it.
+        assertTrue(staged.file.delete())
+        val inside = File(staged.file, "placeholder").also { it.parentFile!!.mkdirs(); it.writeText("placeholder") }
+        assertEquals(KeptLedger.Delete.FAILED, l.discardIfAwaiting(record) { true })
+        assertEquals("still offered", listOf(record), l.all())
+        assertTrue(lines.toString(), lines.last().contains("couldn't be deleted"))
+        assertFalse("never logged as deleted", lines.any { it.contains("deleted (the person's Delete)") })
+        assertFalse(l.discard(record))
+        assertTrue(inside.delete())
+        // The look at the device still comes first: with the app gone, nothing is touched.
+        assertEquals(KeptLedger.Delete.CHANGED, l.discardIfAwaiting(record) { false })
+        assertEquals(listOf(record), l.all())
+        assertEquals(KeptLedger.Delete.DELETED, l.discardIfAwaiting(record) { true })
+        assertTrue(l.all().isEmpty())
+        assertFalse(staged.file.exists())
+    }
+
+    @Test fun aRecordOnlyInMemoryStaysOfferedWhenItsBuildCantBeDeleted() {
+        val dir = tmp.newFolder("staged")
+        val staged = build(dir)
+        var refuse = true
+        val store = object : KeptLedger.Store by KeptBuildStore(dir) {
+            override fun save(record: KeptBuild) = throw java.io.IOException("no space left (placeholder)")
+            override fun forget(record: KeptBuild, deleteBuild: Boolean): Boolean =
+                if (refuse) throw java.io.IOException("the disk went read-only (placeholder)") else true
+        }
+        val l = ledger(store)
+        assertFalse(l.keep(plan, "PICKED", staged, "the install was cancelled (placeholder)", awaitingRemoval = false))
+        val record = l.all().single()
+        assertFalse(l.discard(record))
+        assertEquals(listOf(record), l.all())
+        refuse = false
+        assertTrue(l.discard(record))
+        assertTrue(l.all().isEmpty())
     }
 
     /**

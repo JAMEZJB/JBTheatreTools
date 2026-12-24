@@ -216,7 +216,9 @@ public sealed class ReleaseDownloadTests : IDisposable
         Assert.Empty(warnings);
         Assert.Equal(Three, FolderNames());                              // no staging folder is left behind
         Assert.Equal(payload, File.ReadAllBytes(r.Path));
-        InstallManager.VerifyLocalFile(r.Path, Asset, r.Sums, "Demo", "v1.2.0", PublicKey);
+        // The signed hash it hands on is the one an install checks again just before it unpacks.
+        Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload)),
+                     InstallManager.VerifyLocalFile(r.Path, Asset, r.Sums, "Demo", "v1.2.0", PublicKey), ignoreCase: true);
         Assert.Empty(ReleaseDownload.Tidy(dir).Kept);
     }
 

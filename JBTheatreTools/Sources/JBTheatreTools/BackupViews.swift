@@ -112,50 +112,111 @@ struct BackupResultRow: View {
 
 // MARK: - Back up all apps
 
+/// Back up all's run in the window. A backup is never offered while it would be partial: an app whose check failed stays
+/// ticked, is named with Retry, and Back up… waits until it has been checked or unticked; an app whose version can't back
+/// up yet is named and doesn't hold anything up. When any ticked part can't be saved, no file is written, and Retry runs
+/// the same choices to the same file. The same on Windows (`BackupAllRun` in BackupAllRun.cs).
 @MainActor
 final class BackupAllModel: ObservableObject {
     struct Row: Identifiable {
         let target: BackupTarget
+        /// What its check came to; nil while it is being checked.
         var probe: AppBackupProbe?
         var slot: BackupSlot?
-        var chosen = false
+        /// Ticked: in the backup, or meant to be once it can be checked.
+        var chosen = true
         var id: String { target.id }
+
+        var ready: Bool {
+            if case .ready = probe { return true }
+            return false
+        }
+        var checkFailed: Bool {
+            if case .failed = probe { return true }
+            return false
+        }
+        /// The tick can be changed: not while it is being checked, nor when its version can't back up.
+        var canTick: Bool { ready || checkFailed }
+
+        /// The line under its name.
+        var detail: String {
+            switch probe {
+            case nil: return "Checking\u{2026}"
+            case .ready(let items, let n)?:
+                let what = items.isEmpty ? "Nothing to back up yet" : items.joined(separator: ", ")
+                return n > 0 ? "\(what) \u{00B7} \(n) saved password\(n == 1 ? "" : "s")" : what
+            case .unsupported?: return SettingsCLIClassify.unsupportedMessage
+            case .failed(let m)?: return m
+            }
+        }
     }
     enum Phase: Equatable {
         case choosing
         case running
         case done(lines: [SuiteBackupLine], file: URL)
+        /// No file was written: a line for each part that couldn't be saved, and the result in a sentence.
+        case notSaved(lines: [SuiteBackupLine], message: String)
+    }
+    /// What one press of Back up… saves, and where. Kept for Retry, passphrase included, until the backup is written, the
+    /// list is shown again or the sheet closes.
+    struct Choices {
+        let apps: [(target: BackupTarget, slot: BackupSlot)]
+        let launcher: Bool
+        let passwords: Bool
+        let passphrase: String?
+        let file: URL
     }
 
     @Published var rows: [Row] = []
     @Published var includeLauncher = true
-    @Published var includeSecrets = false
+    @Published var includeSecrets = false { didSet { if !includeSecrets { passphraseWanted = false } } }
     @Published var passphrase = ""
     @Published var confirm = ""
-    @Published var phase: Phase = .choosing
+    @Published private(set) var phase: Phase = .choosing
     /// While it runs: what each app is doing ("Backing up…"), by id ("" = the file itself).
-    @Published var progress: [String: String] = [:]
-    @Published var error: String?
+    @Published private(set) var progress: [String: String] = [:]
+    /// A passphrase was let go when the list was shown again, so passwords wait until it is typed again.
+    @Published private(set) var passphraseWanted = false
+    /// What the run going now, or the one Retry would run, saves.
+    private(set) var current: Choices?
+    private var asking = false
     let launcherSecrets: Int
 
-    /// `launcherSecrets`: how many passwords the launcher has saved (nil: counted in the Keychain, without reading any).
+    /// `launcherSecrets`: how many passwords the launcher has saved (nil: counted in the Keychain, those it wouldn't say
+    /// included, without reading any).
     init(targets: [BackupTarget], launcherSecrets: Int? = nil) {
         rows = targets.map { Row(target: $0) }
-        self.launcherSecrets = launcherSecrets ?? KeychainLauncherSecrets().present().count
+        self.launcherSecrets = launcherSecrets ?? KeychainLauncherSecrets().savedOrUnknown().count
     }
 
-    var checking: Bool { rows.contains { $0.probe == nil } }
+    // MARK: The check
 
-    /// Asks every installed app what it would save — three at a time, so a backup doesn't start every app at once.
-    func probeAll() async {
-        let targets = rows.map(\.target)
+    var checking: Bool { rows.contains { $0.probe == nil } }
+    /// Ticked apps that couldn't be checked: each holds Back up… until it is checked or unticked.
+    var unchecked: [Row] { rows.filter { $0.chosen && $0.checkFailed } }
+    /// "Couldn't check: X, Y…", next to Retry; nil when there is nothing to say.
+    var checkNotice: String? { unchecked.isEmpty ? nil : BackupAllWords.checkNotice(unchecked.map(\.target.name)) }
+
+    /// Asks the apps not checked yet what they would save, three at a time, so a backup doesn't start every app at once:
+    /// every app the first time, then (Retry) only the ticked ones whose check failed.
+    func check(probe: @escaping @Sendable (BackupTarget) async -> (slot: BackupSlot?, probe: AppBackupProbe)
+                   = { await SuiteBackup.probe($0) }) async {
+        guard !asking, phase == .choosing else { return }
+        asking = true
+        defer { asking = false }
+        var targets: [BackupTarget] = []
+        for i in rows.indices where rows[i].probe == nil || (rows[i].chosen && rows[i].checkFailed) {
+            rows[i].probe = nil
+            rows[i].slot = nil
+            targets.append(rows[i].target)
+        }
         await withTaskGroup(of: (String, BackupSlot?, AppBackupProbe).self) { group in
             var next = 0
             func add() {
                 guard next < targets.count else { return }
                 let t = targets[next]
                 next += 1
-                group.addTask { let r = await SuiteBackup.probe(t); return (t.id, r.slot, r.probe) }
+                group.addTask { let r = await probe(t); return (t.id, r.slot, r.probe) }
             }
             for _ in 0..<3 { add() }
             for await (id, slot, probe) in group {
@@ -169,22 +230,40 @@ final class BackupAllModel: ObservableObject {
         guard let i = rows.firstIndex(where: { $0.id == id }) else { return }
         rows[i].probe = probe
         rows[i].slot = slot
-        if case .ready = probe { rows[i].chosen = true }
+        if case .unsupported = probe { rows[i].chosen = false }   // Retry can't help it, so it holds nothing up
     }
 
+    // MARK: The choices
+
+    /// Saved passwords in what is ticked.
     var secretCount: Int {
         rows.reduce(includeLauncher ? launcherSecrets : 0) { n, r in
             guard r.chosen, case .ready(_, let c) = r.probe else { return n }
             return n + c
         }
     }
+    /// Passwords go in the backup (the tick only shows when there are some).
+    var passwordsAsked: Bool { includeSecrets && secretCount > 0 }
+    var mismatch: Bool { passwordsAsked && passphrase != confirm }
+    private var passphraseMissing: Bool { passwordsAsked && passphraseWanted && passphrase.isEmpty }
 
-    var mismatch: Bool { includeSecrets && passphrase != confirm && !(passphrase.isEmpty && confirm.isEmpty) }
+    /// The line under the passphrase fields, and whether it is a warning.
+    var passphraseNote: (text: String, warn: Bool) {
+        if passphraseMissing { return (BackupAllWords.passphraseAgain, true) }
+        return passphrase.isEmpty
+            ? ("Leave blank to save the passwords unprotected \u{2014} anyone with the file can read them.", true)
+            : ("The passwords are locked with this passphrase. Without it they can't be restored; the rest of the settings still can.", false)
+    }
 
-    var canBackUp: Bool { !checking && (includeLauncher || rows.contains { $0.chosen }) && !mismatch }
+    var canBackUp: Bool {
+        phase == .choosing && !checking && unchecked.isEmpty && !mismatch && !passphraseMissing
+            && (includeLauncher || rows.contains { $0.chosen && $0.ready })
+    }
+
+    // MARK: The save
 
     /// `access`: the window's saved-passphrase reader, so the launcher's download passphrase is read the way the rest of
-    /// the window reads it (no second Keychain prompt, none after a refusal this session).
+    /// the window reads it (no second Keychain prompt, none after a refusal this session until Retry).
     func backUp(version: String, access: PassphraseAccess) async {
         guard canBackUp else { return }
         let panel = NSSavePanel()
@@ -196,44 +275,85 @@ final class BackupAllModel: ObservableObject {
         panel.directoryURL = SuiteBackup.documentsFolder
         guard panel.runModal() == .OK, let dest = panel.url else { return }
         await backUp(to: dest, version: version, prefs: UserDefaults.standard,
-                     secrets: Self.launcherSecrets(includeSecrets: includeSecrets, includeLauncher: includeLauncher, access: access))
+                     secrets: Self.launcherSecrets(includeSecrets: passwordsAsked, includeLauncher: includeLauncher, access: access))
+    }
+
+    /// Retry, on the person's click: a passphrase macOS refused is asked for once more.
+    func retry(version: String, access: PassphraseAccess) async {
+        guard case .notSaved = phase, let c = current else { return }
+        await retry(version: version, prefs: UserDefaults.standard,
+                    secrets: Self.launcherSecrets(includeSecrets: c.passwords, includeLauncher: c.launcher, access: access, again: true))
     }
 
     /// What the launcher's part reads its passwords through: with passwords and the launcher's own settings included,
     /// the download passphrase as the window's `access` reads it (its copy, or one read now, but none after a refusal
-    /// this session); otherwise nothing is read at all. `saved`: whether one is saved (the Keychain's answer, without
-    /// reading it, unless a test gives its own).
-    static func launcherSecrets(includeSecrets: Bool, includeLauncher: Bool, access: PassphraseAccess,
-                                saved: () -> Bool = { ServerAuthStore.exists() }) -> KeychainLauncherSecrets {
-        includeSecrets && includeLauncher ? .window(access, saved: saved) : KeychainLauncherSecrets()
+    /// this session unless `again`); otherwise nothing is read at all. `saved`: whether one is, or may be, saved (the
+    /// Keychain's answer, without reading it, unless a test gives its own).
+    static func launcherSecrets(includeSecrets: Bool, includeLauncher: Bool, access: PassphraseAccess, again: Bool = false,
+                                saved: () -> Bool = { ServerAuthStore.savedOrUnknown() }) -> KeychainLauncherSecrets {
+        guard includeSecrets && includeLauncher else { return KeychainLauncherSecrets() }
+        if again { access.reset() }
+        return .window(access, saved: saved)
     }
 
     /// The backup itself, into `dest`, with the launcher's settings from `prefs` and its passwords from `secrets`.
     func backUp(to dest: URL, version: String, prefs: LauncherPrefs, secrets: LauncherSecrets) async {
         guard canBackUp else { return }
-        let chosen = rows.compactMap { r -> (target: BackupTarget, slot: BackupSlot)? in
-            guard r.chosen, let slot = r.slot else { return nil }
-            return (r.target, slot)
-        }
-        progress = Dictionary(uniqueKeysWithValues: chosen.map { ($0.target.id, "Waiting") })
-        if includeLauncher { progress[SuiteBackup.launcherId] = "Waiting" }
+        let c = Choices(apps: rows.compactMap { r in r.chosen && r.ready ? r.slot.map { (r.target, $0) } : nil },
+                        launcher: includeLauncher, passwords: passwordsAsked,
+                        passphrase: passwordsAsked && !passphrase.isEmpty ? passphrase : nil, file: dest)
+        current = c
+        passphrase = ""
+        confirm = ""
+        await attempt(c, version: version, prefs: prefs, secrets: secrets)
+    }
+
+    /// The same choices, to the same file.
+    func retry(version: String, prefs: LauncherPrefs, secrets: LauncherSecrets) async {
+        guard case .notSaved = phase, let c = current else { return }
+        await attempt(c, version: version, prefs: prefs, secrets: secrets)
+    }
+
+    private func attempt(_ c: Choices, version: String, prefs: LauncherPrefs, secrets: LauncherSecrets) async {
+        progress = Dictionary(uniqueKeysWithValues: c.apps.map { ($0.target.id, "Waiting") })
+        if c.launcher { progress[SuiteBackup.launcherId] = "Waiting" }
         phase = .running
-        error = nil
-        let pass = includeSecrets && !passphrase.isEmpty ? passphrase : nil
         do {
             let lines = try await SuiteBackup.backUpAll(
-                chosen, includeLauncher: includeLauncher, prefs: prefs, secrets: secrets,
-                launcherVersion: version, includeSecrets: includeSecrets, passphrase: pass, dest: dest,
+                c.apps, includeLauncher: c.launcher, prefs: prefs, secrets: secrets,
+                launcherVersion: version, includeSecrets: c.passwords, passphrase: c.passphrase, dest: c.file,
                 progress: { id, msg in Task { @MainActor in self.progress[id] = msg } })
-            passphrase = ""
-            confirm = ""
-            AppLog.shared.log("backed up \(chosen.count) app(s)\(includeLauncher ? " + the launcher" : "") to \(dest.lastPathComponent)")
-            phase = .done(lines: lines, file: dest)
+            AppLog.shared.log("backed up \(c.apps.count) app(s)\(c.launcher ? " + the launcher" : "") to \(c.file.lastPathComponent)")
+            current = nil
+            // The apps whose version can't back up yet are named with the result, as the command line does.
+            phase = .done(lines: lines + rows.filter { $0.probe == .unsupported }.map {
+                SuiteBackupLine(id: $0.id, name: $0.target.name, state: .unsupported, detail: [SettingsCLIClassify.unsupportedMessage])
+            }, file: c.file)
+        } catch let e as BackupIncomplete {
+            notSaved(e.lines, e.passwordsOnly ? "\(e.localizedDescription) \(BackupAllWords.withoutPasswords)" : e.localizedDescription)
         } catch {
-            AppLog.shared.log("back up all FAILED: \(error.localizedDescription)")
-            self.error = error.localizedDescription
-            phase = .choosing
+            notSaved([], "\(BackupAllWords.nothingSaved) \(error.localizedDescription)")
         }
+    }
+
+    private func notSaved(_ lines: [SuiteBackupLine], _ message: String) {
+        AppLog.shared.log("back up all FAILED: \(message)")
+        phase = .notSaved(lines: lines, message: message)
+    }
+
+    /// Back to the list, to untick what couldn't be saved. The passphrase isn't kept.
+    func backToList() {
+        guard case .notSaved = phase else { return }
+        passphraseWanted = current?.passphrase != nil && includeSecrets
+        current = nil
+        phase = .choosing
+    }
+
+    /// The sheet closed: the passphrase isn't kept.
+    func forget() {
+        current = nil
+        passphrase = ""
+        confirm = ""
     }
 }
 
@@ -249,13 +369,15 @@ struct BackupAllView: View {
             case .choosing: choosing
             case .running: running
             case .done(let lines, let file): done(lines, file)
+            case .notSaved(let lines, let message): notSaved(lines, message)
             }
         }
         .padding(22)
         .frame(width: 560, height: 540, alignment: .topLeading)
         .background(Color.jbGround)
         .tint(.jbAccent)
-        .task { await model.probeAll() }
+        .task { await model.check() }
+        .onDisappear { model.forget() }
     }
 
     @ViewBuilder private var choosing: some View {
@@ -263,11 +385,20 @@ struct BackupAllView: View {
             .font(JBFont.small).foregroundStyle(Color.jbText2).fixedSize(horizontal: false, vertical: true)
         ListPanel {
             ForEach($model.rows) { $row in
-                Toggle(isOn: $row.chosen) { titledRow(row.target.name, detail(row)) }
-                    .disabled(!isReady(row))
+                Toggle(isOn: $row.chosen) {
+                    titledRow(row.target.name, row.detail, detailColor: row.checkFailed && row.chosen ? .jbDanger : .jbText2)
+                }
+                .disabled(!row.canTick)
             }
             Toggle(isOn: $model.includeLauncher) {
                 titledRow("JB Theatre Tools (this launcher)", "List order, pins, editions, update and appearance settings")
+            }
+        }
+        if let notice = model.checkNotice {
+            HStack(alignment: .firstTextBaseline) {
+                Text(notice).font(JBFont.small).foregroundStyle(Color.jbDanger).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Retry") { Task { await model.check() } }.buttonStyle(.jbSecondary)
             }
         }
         if model.secretCount > 0 {
@@ -283,15 +414,10 @@ struct BackupAllView: View {
                         }
                     }
                 }
-                Text(model.passphrase.isEmpty
-                     ? "Leave blank to save the passwords unprotected \u{2014} anyone with the file can read them."
-                     : "The passwords are locked with this passphrase. Without it they can't be restored; the rest of the settings still can.")
-                    .font(JBFont.small).foregroundStyle(model.passphrase.isEmpty ? Color.jbWarn : Color.jbText2)
+                let note = model.passphraseNote
+                Text(note.text).font(JBFont.small).foregroundStyle(note.warn ? Color.jbWarn : Color.jbText2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        }
-        if let e = model.error {
-            Text(e).font(JBFont.small).foregroundStyle(Color.jbDanger).fixedSize(horizontal: false, vertical: true)
         }
         Spacer(minLength: 0)
         HStack {
@@ -333,19 +459,20 @@ struct BackupAllView: View {
         }
     }
 
-    private func isReady(_ row: BackupAllModel.Row) -> Bool {
-        if case .ready = row.probe { return true }
-        return false
-    }
-
-    private func detail(_ row: BackupAllModel.Row) -> String {
-        switch row.probe {
-        case nil: return "Checking\u{2026}"
-        case .ready(let items, let n)?:
-            let what = items.isEmpty ? "Nothing to back up yet" : items.joined(separator: ", ")
-            return n > 0 ? "\(what) \u{00B7} \(n) saved password\(n == 1 ? "" : "s")" : what
-        case .unsupported?: return SettingsCLIClassify.unsupportedMessage
-        case .failed(let m)?: return m
+    @ViewBuilder private func notSaved(_ lines: [SuiteBackupLine], _ message: String) -> some View {
+        Text(message).font(JBFont.bodyMedium).foregroundStyle(Color.jbText).fixedSize(horizontal: false, vertical: true)
+        if !lines.isEmpty {
+            ListPanel {
+                ForEach(lines) { l in BackupResultRow(line: l, words: BackupWords.backup(l), detail: BackupWords.detail(l)) }
+            }
+        }
+        Spacer(minLength: 0)
+        HStack {
+            Button("Back to list") { model.backToList() }.buttonStyle(.jbSecondary)
+            Spacer()
+            Button("Close") { dismiss() }.buttonStyle(.jbSecondary).keyboardShortcut(.cancelAction)
+            Button("Retry") { Task { await model.retry(version: state.currentVersion, access: state.passphraseAccess) } }
+                .buttonStyle(.jbPrimary)
         }
     }
 }

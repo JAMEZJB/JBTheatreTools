@@ -39,6 +39,15 @@ enum TokenStore {
         return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
     }
 
+    /// True unless the Keychain says none is saved: one it won't say about is asked for (and named) by a backup, never
+    /// taken for none. Never reads the value.
+    static func savedOrUnknown() -> Bool {
+        if cachedToken != nil { return true }
+        var query = baseQuery
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        return PassphraseRead.mayBeSaved(SecItemCopyMatching(query as CFDictionary, nil))
+    }
+
     /// Returns the token, reading the Keychain at most once per launch. May trigger the OS prompt
     /// on the first call after a version update. Returns nil if absent or the user denied access.
     static func load() -> String? {

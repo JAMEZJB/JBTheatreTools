@@ -62,6 +62,8 @@ data class AppStatus(
         get() = installedVersion != null && latestVersion != null &&
             VersionCompare.isNewer(latestVersion, installedVersion)
     val canInstall: Boolean get() = apkAssetName != null
+    /** The check found the app's releases and none has an Android build (not "couldn't be checked"). */
+    val noAndroidBuild: Boolean get() = latestVersion != null && apkAssetName == null
     /** An update is on offer AND the app isn't held — what Update all, the badges and notifications act on. */
     val updatePending: Boolean get() = hasUpdate && !held
 }
@@ -135,6 +137,9 @@ object LauncherWork {
 class LauncherRepository private constructor(private val context: Context) {
 
     companion object {
+        /** No release feed to reach (no download server set, or a debug feed with no address). */
+        internal const val NO_FEED = "No download server is set"
+
         @Volatile private var shared: LauncherRepository? = null
 
         /** The process's one repository (made on first use, with the application context). */
@@ -386,6 +391,29 @@ class LauncherRepository private constructor(private val context: Context) {
     /** Why each app's last install failed (an exception, not a refusal by Android) — a batch's retry looks here. */
     private val lastFailure = ConcurrentHashMap<String, Throwable>()
 
+    /** Download, verify and hand over: the steps every install takes, with the launcher's state and Android behind them. */
+    private val steps = InstallSteps(object : InstallSteps.Env {
+        override val log get() = this@LauncherRepository.log
+        override val gate get() = this@LauncherRepository.gate
+        override val downloads get() = downloadsDir
+        override fun client() = this@LauncherRepository.client()
+        override fun release(client: GitHubClient, app: CatalogApp, tag: String?) =
+            if (tag != null) releaseForTag(client, app, tag) else pickRelease(client, app)
+        override fun showLock() = settings.showLock
+        override fun installedVersion(appId: String) = installedVersionFor(appId)
+        override fun publicKey() = verificationKey()
+        override fun signingCert(apk: File) = ApkVerifier.checkSigningCert(context, apk)
+        override fun declaredPackage(apk: File) = ApkVerifier.packageNameOf(context, apk)
+        override fun failed(app: CatalogApp, tag: String?, message: String, cause: Exception) {
+            lastFailure[app.id] = cause   // a batch retries a transient one once (see [runBatch])
+            addHistory(app.id, app.name, "failed", null, tag, message)
+        }
+        override suspend fun commit(
+            app: CatalogApp, tag: String, assetName: String, apk: File, pkg: String?, before: String?,
+            unattended: Boolean, onProgress: (InstallProgress) -> Unit,
+        ) = commitSession(app, tag, assetName, apk, pkg, before, unattended, onProgress, cancellable = true)
+    })
+
     /**
      * Asks an install of [catalogId] to stop: honoured while it downloads, verifies or waits its turn, up to the moment
      * it goes to the system installer (or, for an older version, until Android is asked to remove the app).
@@ -398,23 +426,13 @@ class LauncherRepository private constructor(private val context: Context) {
     /** True when [catalogId] is downloading or installing right now. */
     fun isInstalling(catalogId: String): Boolean = catalogId in ActiveInstalls.running
 
-    /** Cancel, a batch's Stop, or show lock: the download of [app] stops (show lock stops EVERY download). */
-    private fun cancelled(app: CatalogApp, stop: () -> Boolean): Boolean =
-        gate.isRequested(app.id) || stop() || settings.showLock
-
-    /**
-     * After the download: the row's Cancel or show lock still stop [app] until it's handed to the system installer.
-     * A batch's Stop doesn't — a slot that has finished downloading still installs (the same rule as on Windows).
-     */
-    private fun cancelledAfterDownload(app: CatalogApp): Boolean = gate.isRequested(app.id) || settings.showLock
-
     /**
      * Waits for the one PackageInstaller session at a time, giving up with [DownloadCancelledException] when [app] is
      * cancelled meanwhile (a queued install can be called off while another's confirm dialog is open).
      */
     private suspend fun lockSession(app: CatalogApp) {
         while (!sessionMutex.tryLock()) {
-            if (cancelledAfterDownload(app)) throw DownloadCancelledException()
+            if (steps.cancelledAfterDownload(app)) throw DownloadCancelledException()
             delay(200)
         }
     }
@@ -448,7 +466,7 @@ class LauncherRepository private constructor(private val context: Context) {
             return@withContext InstallResult.ALREADY_RUNNING
         }
         lastFailure.remove(app.id)
-        try { installOnce(app, onProgress, tag, stop, unattended, lenient && tag != null, replacing) } finally {
+        try { steps.install(app, onProgress, tag, stop, unattended, lenient && tag != null, replacing) } finally {
             ActiveInstalls.running.remove(app.id)
             gate.clear(app.id)
         }
@@ -559,10 +577,9 @@ class LauncherRepository private constructor(private val context: Context) {
      */
     val keptLedger: KeptLedger get() = ledger
 
-    /** Deletes a kept build and its record: the person's Delete of a retry (the app is already gone). */
-    fun discardKept(record: KeptBuild) {
-        ledger.discard(record)
-        log.debug("reinstall", "${record.appId}: kept build ${record.fileName} deleted")
+    /** Deletes a kept build and its record: the person's Delete of a retry (the app is already gone). False: the disk refused. */
+    fun discardKept(record: KeptBuild): Boolean = ledger.discard(record).also { deleted ->
+        if (deleted) log.debug("reinstall", "${record.appId}: kept build ${record.fileName} deleted")
     }
 
     /** Deletes a build handed to [SafeReinstall]'s device (and its record, if it had one). */
@@ -632,24 +649,24 @@ class LauncherRepository private constructor(private val context: Context) {
         fun sourceOf(target: SafeReinstall.Target) = target.source as Pair<GitHubClient, ReleaseInfo>
         return SafeReinstall(
             resolver = { plan ->
-                if (cancelled(app, noStop)) throw DownloadCancelledException()
+                if (steps.cancelled(app, noStop)) throw DownloadCancelledException()
                 val client = client() ?: throw IllegalStateException(NO_FEED)
                 // The exact version the confirmation showed, never "the latest by now".
                 val release = releaseForTag(client, app, plan.tag)
-                val asset = androidAssetOf(app, release)
+                val asset = steps.androidAssetOf(app, release)
                 SafeReinstall.Target(release.tagName, asset.name, asset.size, client to release)
             },
             downloader = { _, target ->
                 val (client, release) = sourceOf(target)
                 val asset = release.assets.first { it.name == target.assetName }
                 stagedDir.mkdirs()
-                checkSpace(stagedDir, asset)
-                if (cancelled(app, noStop)) throw DownloadCancelledException()
+                steps.checkSpace(stagedDir, asset)
+                if (steps.cancelled(app, noStop)) throw DownloadCancelledException()
                 // A new private file each time: never the shared cache file an ordinary install may be writing.
                 val file = File(stagedDir, "${app.id}-${PathSafe.component(release.tagName)}-${java.util.UUID.randomUUID()}.apk")
                 onProgress(InstallProgress(app.id, InstallProgress.Phase.DOWNLOADING, 0.0))
                 try {
-                    downloadChecked(client, app, asset, file, onProgress, noStop)
+                    steps.downloadChecked(client, app, asset, file, onProgress, noStop)
                 } catch (e: Exception) {
                     file.delete()
                     throw e
@@ -659,8 +676,8 @@ class LauncherRepository private constructor(private val context: Context) {
             verifier = { plan, target, staged ->
                 val (client, release) = sourceOf(target)
                 onProgress(InstallProgress(app.id, InstallProgress.Phase.VERIFYING, 1.0))
-                verify(client, app, release, staged.assetName, staged.file, plan.lenient) { cancelledAfterDownload(app) }
-                val pkg = checkPackage(app, staged.file, strict = true)
+                steps.verify(client, app, release, staged.assetName, staged.file, plan.lenient) { steps.cancelledAfterDownload(app) }
+                val pkg = steps.checkPackage(app, staged.file, strict = true)
                 staged.copy(sha256 = Sha256Sums.sha256Hex(staged.file), packageName = pkg)
             },
             device = DowngradeDevice(kind, downgradeEnv(app), onProgress, onRemovalRequested),
@@ -718,7 +735,7 @@ class LauncherRepository private constructor(private val context: Context) {
                 is ApkVerifier.Result.Failed -> throw IllegalStateException(r.reason)
                 else -> Unit
             }
-            checkPackage(app, staged.file, strict = true)
+            steps.checkPackage(app, staged.file, strict = true)
         },
         publicKey = verificationKey(),
         log = { line -> log.log(line) },
@@ -734,137 +751,6 @@ class LauncherRepository private constructor(private val context: Context) {
             throw IllegalStateException("${VersionCompare.display(tag)} is a development build (not switched on here)")
         }
         return ReleaseLookup.forTag({ page -> client.releasesPage(app.owner, app.repo, page) }, app.name, tag, settings.devChannel)
-    }
-
-    private suspend fun installOnce(
-        app: CatalogApp,
-        onProgress: (InstallProgress) -> Unit,
-        tag: String?,
-        stop: () -> Boolean,
-        unattended: Boolean = false,
-        lenient: Boolean = false,
-        replacing: String? = null,
-    ): InstallResult = withContext(Dispatchers.IO) {
-        val client = client() ?: run {
-            onProgress(InstallProgress(app.id, InstallProgress.Phase.FAILED, message = NO_FEED))
-            return@withContext InstallResult.NOT_INSTALLED
-        }
-        val cache = File(context.cacheDir, "downloads").apply { mkdirs() }
-        var apk: File? = null
-        val before = installedVersionFor(app.id) ?: replacing
-        var releaseTag: String? = tag
-        var downloaded = false
-        try {
-            // A specific version (a setup file's held version), or the channel's latest.
-            if (cancelled(app, stop)) throw DownloadCancelledException()
-            val release = if (tag != null) releaseForTag(client, app, tag) else pickRelease(client, app)
-            releaseTag = release.tagName
-            val asset = androidAssetOf(app, release)
-            val assetName = asset.name
-
-            // Refuse up front rather than failing mid-install on a full device (usableSpace is 0 when unknown).
-            checkSpace(cache, asset)
-
-            if (cancelled(app, stop)) throw DownloadCancelledException()
-            onProgress(InstallProgress(app.id, InstallProgress.Phase.DOWNLOADING, 0.0))
-            // A private file for this attempt (never a name the feed chose): only this exact file is ever deleted.
-            apk = File(cache, "${app.id}-${PathSafe.component(release.tagName)}-${java.util.UUID.randomUUID()}.apk")
-            downloadChecked(client, app, asset, apk, onProgress, stop)
-            downloaded = true
-
-            onProgress(InstallProgress(app.id, InstallProgress.Phase.VERIFYING, 1.0))
-            verify(client, app, release, asset.name, apk, lenient) { cancelledAfterDownload(app) }
-            if (cancelledAfterDownload(app)) throw DownloadCancelledException()
-
-            // Still cancellable while it waits its turn for the system installer (see [lockSession]).
-            onProgress(InstallProgress(app.id, InstallProgress.Phase.INSTALLING, 1.0, cancellable = true))
-            val expectedPackage = PackageIds.packageId(app.id)
-            val declared = checkPackage(app, apk, strict = false)
-            commitSession(app, release.tagName, assetName, apk, expectedPackage ?: declared, before, unattended, onProgress,
-                cancellable = true)
-        } catch (e: ShowLockedException) {
-            apk?.delete()
-            log.log("install ${app.id}: not installed — show lock is on")
-            onProgress(InstallProgress(app.id, InstallProgress.Phase.CANCELLED))
-            InstallResult.CANCELLED
-        } catch (e: DownloadCancelledException) {
-            gate.clear(app.id)
-            apk?.delete()
-            val why = if (settings.showLock) " (show lock is on)" else ""
-            if (downloaded) {
-                // Only the downloaded copy is removed: whatever was installed stays as it was.
-                log.log("install ${app.id}: cancelled before installing$why — " +
-                    (installedVersionFor(app.id)?.let { "$it stays installed" } ?: "nothing was installed"))
-            } else {
-                log.log("install ${app.id}: download cancelled$why")
-            }
-            onProgress(InstallProgress(app.id, InstallProgress.Phase.CANCELLED))
-            InstallResult.CANCELLED
-        } catch (e: Exception) {
-            apk?.delete()
-            lastFailure[app.id] = e   // a batch retries a transient one once (see [runBatch])
-            // The log keeps the detail; the row and the history get a plain line (no host names, no socket text).
-            log.log("install ${app.id}: refused — ${e.javaClass.simpleName}: ${e.message}")
-            val message = UserMessage.of(e)
-            addHistory(app.id, app.name, "failed", null, releaseTag, message)
-            onProgress(InstallProgress(app.id, InstallProgress.Phase.FAILED, message = message))
-            InstallResult.NOT_INSTALLED
-        } finally {
-            apk?.delete()
-        }
-    }
-
-    /** [release]'s Android build for [app]; throws when it has none. */
-    private fun androidAssetOf(app: CatalogApp, release: ReleaseInfo): com.jamesbreedon.jbtheatretools.net.ReleaseAsset {
-        val assetName = AndroidAsset.resolve(app, release.tagName, release.assets.map { it.name })
-            ?: throw IllegalStateException(
-                "release ${release.tagName} has no Android build (looked for " +
-                    AndroidAsset.candidates(app, release.tagName).joinToString(", ") + ")"
-            )
-        return release.assets.first { it.name == assetName }
-    }
-
-    /** Refuses when [dir] hasn't room for [asset] (usableSpace is 0 when unknown: then it goes ahead). */
-    private fun checkSpace(dir: File, asset: com.jamesbreedon.jbtheatretools.net.ReleaseAsset) {
-        val free = dir.usableSpace.takeIf { it > 0 } ?: -1L
-        DiskSpace.shortfall(DiskSpace.required(asset.size, asset.name), free)?.let { throw IllegalStateException(it) }
-    }
-
-    /** Downloads [asset] to [dest] (Cancel, Stop and show lock stop it) and checks the size the release lists. */
-    private fun downloadChecked(
-        client: GitHubClient,
-        app: CatalogApp,
-        asset: com.jamesbreedon.jbtheatretools.net.ReleaseAsset,
-        dest: File,
-        onProgress: (InstallProgress) -> Unit,
-        stop: () -> Boolean,
-    ) {
-        client.downloadAsset(
-            app.owner, app.repo, asset.id, dest,
-            progress = { f -> onProgress(InstallProgress(app.id, InstallProgress.Phase.DOWNLOADING, f)) },
-            shouldCancel = { cancelled(app, stop) },
-            maxBytes = DownloadLimits.maxFor(asset.name, asset.size),
-            name = asset.name,
-        )
-        if (asset.size > 0 && dest.length() != asset.size) {
-            throw IllegalStateException("download is ${dest.length()} bytes but the release lists ${asset.size}")
-        }
-    }
-
-    /**
-     * The package [apk] declares, refused when it isn't the catalog's. [strict] (a build that's about to replace a
-     * removed app) also refuses an archive whose package can't be read.
-     */
-    private fun checkPackage(app: CatalogApp, apk: File, strict: Boolean): String? {
-        val expectedPackage = PackageIds.packageId(app.id)
-        val declared = ApkVerifier.packageNameOf(context, apk)
-        if (expectedPackage != null && declared != null && declared != expectedPackage) {
-            throw IllegalStateException("the APK declares $declared, but the catalog expects $expectedPackage")
-        }
-        if (strict && (declared == null || expectedPackage == null)) {
-            throw IllegalStateException("the APK's package couldn't be read, so it can't be checked against the catalog")
-        }
-        return declared
     }
 
     /**
@@ -942,95 +828,6 @@ class LauncherRepository private constructor(private val context: Context) {
                 onProgress(InstallProgress(app.id, InstallProgress.Phase.FAILED, message = outcome.message))
                 InstallResult.NOT_INSTALLED
             }
-        }
-    }
-
-    /**
-     * The verification chain. Throws with a one-line reason on any failure; the caller deletes the
-     * download. Nothing is "installed anyway".
-     */
-    private fun verify(
-        client: GitHubClient,
-        app: CatalogApp,
-        release: ReleaseInfo,
-        assetName: String,
-        apk: File,
-        lenient: Boolean = false,
-        /** The row's Cancel (or show lock): stops the two small downloads and the hash, with [DownloadCancelledException]. */
-        shouldCancel: () -> Boolean = { false },
-    ) {
-        val cache = File(context.cacheDir, "downloads")
-        // The same rule a retry of a kept build asks ([KeptRecheck]): a published list is always checked.
-        when (ListRule.need(lenient, release.tagName, release)) {
-            ListRule.Need.WITHOUT_LIST -> {
-                // A hand-picked older full release that predates the signed checksum list: still only the suite's own
-                // build installs — its signing certificate must be the suite's (and the package id the catalog's,
-                // checked after). A development build never goes without its list.
-                when (val r = ApkVerifier.checkSigningCert(context, apk)) {
-                    is ApkVerifier.Result.Failed -> throw IllegalStateException(r.reason)
-                    else -> Unit
-                }
-                log.log("verify ${app.id} ${release.tagName}: $assetName — no signed checksums (a hand-picked version), suite cert ok")
-                return
-            }
-            ListRule.Need.NO_SUMS -> {
-                log.warn("verify", "${app.id} ${release.tagName}: the release has no SHA256SUMS, so $assetName cannot be checked; refused")
-                throw IllegalStateException("this release publishes no SHA256SUMS checksums")
-            }
-            ListRule.Need.NO_SIG -> {
-                log.warn("verify", "${app.id} ${release.tagName}: the release has no SHA256SUMS.minisig, so the manifest is unsigned; refused")
-                throw IllegalStateException("this release’s SHA256SUMS isn’t signed with the suite key")
-            }
-            ListRule.Need.LIST -> Unit
-        }
-        val sumsAsset = release.assets.first { it.name == ListRule.SUMS }
-        val sigAsset = release.assets.first { it.name == ListRule.SIG }
-        val t0 = System.currentTimeMillis()
-        log.debug("verify", "${app.id} ${release.tagName}: checking $assetName (${apk.length()} bytes) against the signed SHA256SUMS")
-
-        val sums = File(cache, "${app.id}-${PathSafe.component(release.tagName)}-SHA256SUMS")
-        val sig = File(cache, "${app.id}-${PathSafe.component(release.tagName)}-SHA256SUMS.minisig")
-        try {
-            // Each held to its ceiling: a server can't fill the device with a "checksum list".
-            client.downloadAsset(app.owner, app.repo, sumsAsset.id, sums, shouldCancel = shouldCancel,
-                maxBytes = DownloadLimits.SUMS_MAX, name = sumsAsset.name)
-            client.downloadAsset(app.owner, app.repo, sigAsset.id, sig, shouldCancel = shouldCancel,
-                maxBytes = DownloadLimits.SIGNATURE_MAX, name = sigAsset.name)
-            val sumsBytes = DownloadLimits.readBytes(sums, sumsAsset.name, DownloadLimits.SUMS_MAX)
-            val sigText = String(DownloadLimits.readBytes(sig, sigAsset.name, DownloadLimits.SIGNATURE_MAX), Charsets.UTF_8)
-            if (shouldCancel()) throw DownloadCancelledException()
-            // 1. authenticity: the suite key signed THIS release's manifest. A DEBUG build pointed at
-            //    a local feed may verify against a throwaway key instead (see the README) — a release
-            //    build has no such path and only ever trusts the pinned suite key.
-            Minisign.verify(
-                manifest = sumsBytes,
-                minisig = sigText,
-                expectedTrustedComment = "${app.repo} ${release.tagName}",
-                publicKeyBase64 = verificationKey(),
-            )
-            log.debug("verify", "${app.id} ${release.tagName}: the SHA256SUMS signature is valid for \"${app.repo} ${release.tagName}\"")
-            // 2. integrity: the APK is the file that manifest lists.
-            when (val r = ApkVerifier.checkChecksum(apk, assetName, String(sumsBytes, Charsets.UTF_8), shouldCancel)) {
-                is ApkVerifier.Result.Failed -> throw IllegalStateException(r.reason)
-                else -> Unit
-            }
-            log.debug("verify", "${app.id} ${release.tagName}: the SHA-256 of $assetName matches the manifest")
-            if (shouldCancel()) throw DownloadCancelledException()
-            // 3. provenance: the APK carries the suite signing certificate.
-            when (val r = ApkVerifier.checkSigningCert(context, apk)) {
-                is ApkVerifier.Result.Failed -> throw IllegalStateException(r.reason)
-                else -> Unit
-            }
-            log.log("verify ${app.id} ${release.tagName}: $assetName — signed manifest ok, sha256 ok, suite cert ok")
-            log.debug("verify", "${app.id} ${release.tagName}: all three checks passed in ${System.currentTimeMillis() - t0} ms")
-        } catch (e: DownloadCancelledException) {
-            throw e
-        } catch (e: Exception) {
-            log.error("verify", "${app.id} ${release.tagName}: $assetName failed verification and was not installed: ${e.message}", e)
-            throw e
-        } finally {
-            sums.delete()
-            sig.delete()
         }
     }
 
@@ -1277,9 +1074,6 @@ class LauncherRepository private constructor(private val context: Context) {
 
     fun logFile(): File = log.path
 }
-
-/** No release feed to reach (no download server set, or a debug feed with no address). */
-private const val NO_FEED = "No download server is set"
 
 /** How long Android's answer to a removal is waited for before the build is kept and the slot freed. */
 private const val REMOVAL_ANSWER_MS = 10 * 60 * 1000L

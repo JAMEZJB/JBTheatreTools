@@ -267,14 +267,30 @@ public sealed class SuiteBackupTests : IDisposable
         new(code, json == null ? null : JsonNode.Parse(json)!.AsObject(), timedOut, null);
 
     [Fact]
+    public void AppsThatMatchNothingStopTheCommand()
+    {
+        var here = new[] { "dmxtools", "pdftools" };
+        Assert.Null(BackupAllWords.AppsProblem(null, here, restore: false));
+        Assert.Null(BackupAllWords.AppsProblem(new[] { "dmxtools" }, here, restore: false));
+        Assert.Equal("--apps names apps that aren't installed here: pdftool. Nothing was saved. No backup file was written or changed.",
+                     BackupAllWords.AppsProblem(new[] { "dmxtools", "pdftool" }, here, restore: false));
+        Assert.Equal("--apps names apps that aren't in this backup: aa, zz. Nothing was changed.",
+                     BackupAllWords.AppsProblem(new[] { "zz", "aa" }, here, restore: true));
+        Assert.Equal("--apps needs the ids of the apps, e.g. --apps dmxtools,pdftools.",
+                     BackupAllWords.AppsProblem(Array.Empty<string>(), here, restore: false));
+    }
+
+    [Fact]
     public void DescribeAnswers()
     {
         var ready = SettingsCli.Describe(Run(0, """{"ok":true,"items":["Settings","Presets (3)"],"secrets":{"count":2}}"""));
         Assert.Equal(AppProbeState.Ready, ready.State);
         Assert.Equal(new[] { "Settings", "Presets (3)" }, ready.Items);
         Assert.Equal(2, ready.SecretCount);
-        // An app too old for the flags opens its window (stopped at the timeout) or exits without answering.
-        Assert.Equal(AppProbeState.Unsupported, SettingsCli.Describe(Run(null, null, timedOut: true)).State);
+        // No answer in time may be a busy app: named, with Retry, never passed over as too old.
+        var late = SettingsCli.Describe(Run(null, null, timedOut: true));
+        Assert.Equal((AppProbeState.Failed, SettingsCli.NoAnswer), (late.State, late.Message));
+        // An app too old for the flags exits without answering, or says the usage is wrong.
         Assert.Equal(AppProbeState.Unsupported, SettingsCli.Describe(Run(0, null)).State);
         Assert.Equal(AppProbeState.Unsupported, SettingsCli.Describe(Run(64, """{"ok":false,"code":"usage","error":"x"}""")).State);
         var failed = SettingsCli.Describe(Run(1, """{"ok":false,"error":"Couldn't read"}"""));
@@ -316,7 +332,7 @@ public sealed class SuiteBackupTests : IDisposable
         var r = await SettingsCli.RunAsync(exe, new[] { "--settings-describe" }, null, TimeSpan.FromSeconds(1));
         Assert.True(r.TimedOut);
         Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(15));
-        Assert.Equal(AppProbeState.Unsupported, SettingsCli.Describe(r).State);
+        Assert.Equal(AppProbeState.Failed, SettingsCli.Describe(r).State);
     }
 
     [Fact]

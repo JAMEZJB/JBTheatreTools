@@ -455,6 +455,7 @@ public static partial class Cli
           --self-check           Check whether a newer launcher release exists
           --self-update          Update this launcher in place (verified; the next start runs it)
           --backup-all  <file>   Back up every installed app's settings (+ this launcher's) into one file
+                                 (all of them, or no file: one that can't be saved is named)
           --restore-all <file>   Restore them from that file (installed apps only; close each app first)
           --help                 This help
 
@@ -489,11 +490,14 @@ public static partial class Cli
         Exit codes (--restore-all): 0 done (an app not installed here is SKIPPED, whatever its part of the backup
                     holds) · 1 an installed app failed (its part can't be read, or its restore failed), or show
                     lock is on · 2 the passphrase is wrong or needed · 4 the backup can't be opened · 5 an app was
-                    open (close it, retry) · 64 no file given · 130 stopped by Ctrl+C: the app being restored
+                    open (close it, retry) · 64 no file given, or --apps names an app not in the backup · 130 stopped by Ctrl+C: the app being restored
                     finishes, the rest are not touched; a second Ctrl+C while the backup is still being opened
                     stops at once; a second Ctrl+C stops an app whose restore has run 30 s or more (its settings
                     may be only partly restored)
-        Exit codes (--backup-all): 0 saved · 1 an app failed, or nothing could be saved · 64 no file given ·
+        Exit codes (--backup-all): 0 saved (an app whose version can't back up yet is NOT YET, and left out) ·
+                    1 nothing saved: an app, the launcher's settings or a saved password couldn't be read or
+                    saved. Each is named, and no backup file is written or changed: try again, or leave it out
+                    (--apps, --no-launcher, or no --include-passwords) · 64 no file given, or --apps names an app not installed ·
                     130 stopped by Ctrl+C: the app being backed up finishes, the rest are skipped and no backup
                     file is written; a second Ctrl+C stops at once (the unfinished backup is removed)
 

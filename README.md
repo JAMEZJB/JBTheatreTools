@@ -78,9 +78,10 @@ The same features on every launcher (the few that don't apply to Android are mar
 - **Keyboard shortcuts** *(desktop)* — refresh (⌘R / F5), find, update all (⌘U / Ctrl+U),
   show lock, activity, settings (⌘, / Ctrl+,) and list / grid view (⌘1 ⌘2 / Ctrl+1 Ctrl+2).
 - **Diagnostics** — one click copies (or on Android shares) a plain-text support summary: versions,
-  settings and every app's state, with no log lines and no download host. On Windows and Mac, a
-  separate Copy detailed log adds the recent log lines (read it before sending, as log lines can
-  contain file names); your home folder is shown as `~` in either. The token and passphrase are never
+  settings and every app's state, with no log lines and no download host. A separate Copy detailed
+  log adds the recent log lines (read it before sending, as log lines can contain file names). Your
+  home folder is shown as `~` in either (on Android the launcher's own storage is `~`, and shared
+  storage `<shared storage>`). The token and passphrase are never
   included, and token-shaped strings in log lines are masked.
 - **The launcher updates itself** — Update in the banner (or Settings) downloads and verifies the new build like any
   app, puts it in place of the running launcher — same folder, same name, so the Dock, Launchpad, shortcuts and pins
@@ -95,11 +96,16 @@ The same features on every launcher (the few that don't apply to Android are mar
 - **Back up / restore every app's settings** *(desktop)* — Settings → Settings backup → Back up all apps… asks each installed app
   to save its settings (`<app> --settings-export`) and adds the launcher's own, all in one
   `JB Theatre Tools backup <date>.jbtt-backup` file. Saved passwords go in only when you tick "Include saved
-  passwords", sealed with an optional passphrase (PBKDF2-SHA256 + HMAC-SHA256). Restore all apps… shows what the
+  passwords", sealed with an optional passphrase (PBKDF2-SHA256 + HMAC-SHA256). A backup is never partial: an app
+  that couldn't be checked is named with Retry, and Back up… waits until it has been checked or you untick it. If an
+  app, the launcher's settings or a saved password can't be saved, no file is written and one already there isn't
+  changed; the result names each and offers Retry or the list again, to untick it. Restore all apps… shows what the
   file holds, offers to install apps that aren't installed yet, asks you to quit apps that are open, asks for the
   passphrase once, then restores each app (each keeps a copy of its current settings first) and the launcher's own
   settings last, with one combined result. A Mac backup restores on Windows and the other way round. An app whose
-  version can't back up yet says so. The command line does the same with `--backup-all` / `--restore-all`; Ctrl+C during `--restore-all` lets
+  version can't back up yet says so, and is left out. The command line does the same with `--backup-all` /
+  `--restore-all`: a `--backup-all` that can't save everything names what it couldn't, writes no file and exits 1
+  (leave a part out with `--apps`, `--no-launcher` or without `--include-passwords`). Ctrl+C during `--restore-all` lets
   the app being restored finish, leaves the rest untouched and exits 130.
 - **Claude and Stagehand** *(desktop)* — Stagehand, installed like any app, sets which apps Claude can use and what
   it may do in each. The launcher keeps a stable command for every installed app that can work with Claude, in
@@ -133,18 +139,21 @@ The same features on every launcher (the few that don't apply to Android are mar
   takes over when it closes. Settings says who is answering presses; switching the trigger off removes the hidden copy.
   Settings has a short guide.
   Not on Android: the dashboard and Node-RED run on a show computer, not a phone or tablet.
-- **Set up a PC from another computer** *(Windows command line; `--download` and `--list --json` on Mac and Windows)* —
+- **Set up a computer from another one** *(Mac and Windows command line)* —
   `--installed --json` and `--list --json` list apps by catalog id (`--list --json` also gives every platform's file
   name for each edition); `--install-file <id> <file> --tag vX.Y.Z` installs a build copied onto a
-  PC with no internet, checked against the release's own signed `SHA256SUMS` + `SHA256SUMS.minisig` (copied with it).
+  Mac or PC with no internet, checked against the release's own signed `SHA256SUMS` + `SHA256SUMS.minisig` (copied with
+  it, or `--sums <path>`). It checks and installs its own private copy of the file, so an altered file,
+  another app's, version's or platform's build, or one without its signature is refused (exit 6) and nothing changes.
+  Show lock stops it (exit 7), also when it is turned on while the file is being checked.
   The computer that does the copying fetches those three files with
   `--download <id> --tag vX.Y.Z --asset <file name> --to <folder> [--json]`: any platform's build (a Windows exe from a
-  Mac): a full release needs no passphrase, and a development build uses this launcher's saved token or suite passphrase (never printed); each is verified with the same rules before it
+  Mac, a Mac zip from a PC): a full release needs no passphrase, and a development build uses this launcher's saved token or suite passphrase (never printed); each is verified with the same rules before it
   reports success (a failure leaves the folder as it was; on Windows a second `--download` into the same folder waits,
   then refuses, and one that finds an earlier interrupted download it can't tidy up stops and names its staging folder: the earlier copy of the files is in that folder's `.previous`: run the download again (it tidies up, and an earlier copy you already put back by hand is recognised), or delete the staging folder to discard the earlier copy); `--json` answers `{"path","sums","sig","size","sha256"}`.
   `--edition light|full` picks a Light/Full app's edition for `--install`, `--install-file`, `--uninstall` and
   `--download` (default: its first). Every command exits with a fixed code (listed in `--help`: 0 ok, 2 usage, 3 no access, 4 not found, 5 download,
-  6 rejected, 9 the app is open, …) and a one-line `error:` message. When the download server is busy the command exits 5
+  6 rejected, 7 show lock on (on a Mac only for `--install-file`: the other commands exit 1), 8 busy, 9 the app is open, …) and a one-line `error:` message. When the download server is busy the command exits 5
   with "The download server is busy. Try again in a minute." (the server's Retry-After, up to a day, changes only the
   wording; nothing retries on its own). `--list` stops at the busy answer and marks the rest "busy".
   `--server <url>` picks another download server: https only (plain http only to this computer — 127.0.0.1, ::1,

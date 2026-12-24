@@ -801,8 +801,9 @@ public sealed class InstallManager
     /// <summary>The offline twin of <see cref="VerifyDownloadAsync"/>, for a build copied onto this PC rather than
     /// downloaded by it (<c>--install-file</c>): the release's SHA256SUMS and SHA256SUMS.minisig travel with the file,
     /// and the embedded suite key must verify them for THIS release (<c>&lt;repo&gt; &lt;tag&gt;</c>) before the file's
-    /// hash is compared. Strict: anything missing or wrong throws <see cref="InstallVerificationException"/>.</summary>
-    public static void VerifyLocalFile(string file, string assetName, string sumsPath, string repo, string tag,
+    /// hash is compared. Strict: anything missing or wrong throws <see cref="InstallVerificationException"/>. Returns the
+    /// signed hash, for <see cref="Install"/> to check once more just before it unpacks.</summary>
+    public static string VerifyLocalFile(string file, string assetName, string sumsPath, string repo, string tag,
                                        string? publicKey = null)
     {
         var sigPath = sumsPath + ".minisig";
@@ -824,6 +825,7 @@ public sealed class InstallManager
             ?? throw new InstallVerificationException($"{assetName} isn't listed in that SHA256SUMS ({repo} {tag}).");
         if (!string.Equals(expected, Sha256Hex(file), StringComparison.OrdinalIgnoreCase))
             throw new InstallVerificationException($"Checksum mismatch for {assetName}: the file doesn't match {repo} {tag}'s signed SHA256SUMS.");
+        return expected;
     }
 
     /// <summary>Why a non-Verified outcome blocks a strict (current-release) install — shared by the GUI

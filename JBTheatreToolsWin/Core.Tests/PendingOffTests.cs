@@ -358,6 +358,10 @@ public sealed class PendingOffTests : IDisposable
         prefs.Set("pinnedApps", new System.Text.Json.Nodes.JsonArray("placeholder-app"));
         LauncherRestoreSave.Revert(prefs, before);
         Assert.Equal("dark", prefs.Get("appearance")!.GetValue<string>());
+        // A field that had no value before the restore has none again, in memory and in the file.
+        Assert.Null(prefs.Get("pinnedApps"));
+        Assert.Null(new FileLauncherPrefs(path).Get("pinnedApps"));
+        Assert.All(LauncherSettings.Fields, f => Assert.Equal(before[f.Name]?.ToJsonString(), prefs.Get(f.Name)?.ToJsonString()));
     }
 
     // ── A release tag never reaches a path as it came ─────────────────────────────────────────────────────

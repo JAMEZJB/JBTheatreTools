@@ -2,8 +2,8 @@ import XCTest
 @testable import JBTheatreTools
 
 /// A window backup with passwords reads the launcher's saved download passphrase through the window's
-/// `PassphraseAccess`: no second Keychain prompt, none after a refusal this session, and a refusal is said in the
-/// backup's result, never silently left out. Stand-ins only: no test here touches the real Keychain.
+/// `PassphraseAccess`: no second Keychain prompt, none after a refusal this session until Retry, and a refusal is named
+/// and leaves no backup file, never a backup without it. Stand-ins only: no test here touches the real Keychain.
 final class BackupPassphraseReadTests: XCTestCase {
     private var dir: URL!
 
@@ -71,7 +71,7 @@ final class BackupPassphraseReadTests: XCTestCase {
         XCTAssertEqual(KeychainLauncherSecrets.downloadPart(.passphrase("placeholder-download")).value, "placeholder-download")
         XCTAssertEqual(KeychainLauncherSecrets.downloadPart(.none).unread, [])
         XCTAssertEqual(KeychainLauncherSecrets.passphraseUnread,
-                       "The launcher's saved passphrase couldn't be read, so it isn't in this backup.")
+                       "The launcher's saved passphrase couldn't be read.")
     }
 
     func testWhatTheWindowReadIsUsedWithoutASecondRead() {
@@ -104,14 +104,19 @@ final class BackupPassphraseReadTests: XCTestCase {
         }
     }
 
-    func testTheBackupSaysThePassphraseIsntInIt() async throws {
+    func testAPassphraseThatCantBeReadIsNamedAndNoFileIsWritten() async throws {
         let dest = dir.appendingPathComponent("suite.jbtt-backup")
-        let lines = try await SuiteBackup.backUpAll([], includeLauncher: true, prefs: FilePrefs(url: dir.appendingPathComponent("prefs.json")),
-                                                    secrets: PartlyRead(), launcherVersion: "1.42.1", includeSecrets: true,
-                                                    passphrase: "placeholder-passphrase", dest: dest)
-        let launcher = try XCTUnwrap(lines.first { $0.id == SuiteBackup.launcherId })
-        XCTAssertEqual(launcher.state, .attention)
-        XCTAssertEqual(launcher.detail, ["1 saved password, locked with the passphrase", KeychainLauncherSecrets.passphraseUnread])
+        do {
+            _ = try await SuiteBackup.backUpAll([], includeLauncher: true, prefs: FilePrefs(url: dir.appendingPathComponent("prefs.json")),
+                                                secrets: PartlyRead(), launcherVersion: "1.42.1", includeSecrets: true,
+                                                passphrase: "placeholder-passphrase", dest: dest)
+            XCTFail("a backup without the passphrase was written")
+        } catch let e as BackupIncomplete {
+            XCTAssertTrue(e.passwordsOnly)
+            XCTAssertEqual(e.lines, [SuiteBackupLine(id: SuiteBackup.launcherId, name: SuiteBackup.launcherName, state: .failed,
+                                                     detail: [KeychainLauncherSecrets.passphraseUnread])])
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
     }
 
     func testTheDocumentSaysWhatItLeftOut() throws {
@@ -144,6 +149,12 @@ final class BackupPassphraseReadTests: XCTestCase {
                 // A second backup this session asks nothing more.
                 _ = BackupAllModel.launcherSecrets(includeSecrets: true, includeLauncher: true, access: access, saved: { true })
                 XCTAssertEqual(keychain.reads, 1)
+                // Retry, on the person's click, asks once more.
+                keychain.answer = .passphrase("placeholder-download")
+                let again = BackupAllModel.launcherSecrets(includeSecrets: true, includeLauncher: true, access: access, again: true,
+                                                           saved: { true })
+                XCTAssertEqual(again.download, .passphrase("placeholder-download"))
+                XCTAssertEqual(keychain.reads, 2)
             } else {
                 XCTAssertNil(read.download, "\(secrets) \(launcher)")
                 XCTAssertEqual(keychain.reads, 0)
@@ -152,7 +163,8 @@ final class BackupPassphraseReadTests: XCTestCase {
         }
     }
 
-    /// The window's backup writes the launcher's part with the passwords it is given and says what couldn't be read.
+    /// The window's backup reads the launcher's part's passwords from what it is given, and writes nothing when one
+    /// couldn't be read.
     @MainActor
     func testTheWindowsBackupUsesTheSecretsItIsGiven() async throws {
         let model = BackupAllModel(targets: [], launcherSecrets: 2)
@@ -162,12 +174,11 @@ final class BackupPassphraseReadTests: XCTestCase {
         let dest = dir.appendingPathComponent("window.jbtt-backup")
         await model.backUp(to: dest, version: "1.42.1", prefs: FilePrefs(url: dir.appendingPathComponent("prefs.json")),
                            secrets: PartlyRead())
-        guard case .done(let lines, let file) = model.phase else { return XCTFail("no result: \(model.phase)") }
-        XCTAssertEqual(file, dest)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: dest.path))
-        let launcher = try XCTUnwrap(lines.first { $0.id == SuiteBackup.launcherId })
-        XCTAssertEqual(launcher.detail, ["1 saved password, locked with the passphrase", KeychainLauncherSecrets.passphraseUnread])
-        XCTAssertEqual(model.passphrase, "", "cleared once written")
+        guard case .notSaved(let lines, let message) = model.phase else { return XCTFail("no result: \(model.phase)") }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+        XCTAssertEqual(lines.map(\.detail), [[KeychainLauncherSecrets.passphraseUnread]])
+        XCTAssertTrue(message.hasSuffix(BackupAllWords.withoutPasswords), message)
+        XCTAssertEqual(model.passphrase, "", "the run holds it, not the field")
     }
 
     /// A saved GitHub or web trigger token macOS wouldn't hand over (or that holds nothing usable) is said in the
@@ -189,15 +200,20 @@ final class BackupPassphraseReadTests: XCTestCase {
         let all = KeychainLauncherSecrets.readAll(download: .denied(errSecAuthFailed), keychain: { .none },
                                                   others: { got })
         XCTAssertEqual(all.unread, [KeychainLauncherSecrets.passphraseUnread, "placeholder: refused unread", "placeholder: empty unread"])
-        XCTAssertEqual(KeychainLauncherSecrets.tokenUnread, "The launcher's saved GitHub token couldn't be read, so it isn't in this backup.")
+        XCTAssertEqual(KeychainLauncherSecrets.tokenUnread, "The launcher's saved GitHub token couldn't be read.")
         XCTAssertEqual(KeychainLauncherSecrets.webTriggerUnread,
-                       "The launcher's saved web trigger token couldn't be read, so it isn't in this backup.")
+                       "The launcher's saved web trigger token couldn't be read.")
     }
 
     /// A saved passphrase item that holds nothing usable (empty, not UTF-8, not data) is unreadable, as one macOS
     /// wouldn't hand over, never "none saved": so a backup says it left it out. Only "no such item" is none.
     func testAKeychainItemThatIsntAPassphraseIsUnreadable() {
         XCTAssertEqual(PassphraseRead.decode(status: errSecItemNotFound, item: nil), PassphraseRead.none)
+        // The same for a search that reads nothing: any other answer may be a saved one, so a backup asks for it.
+        XCTAssertFalse(PassphraseRead.mayBeSaved(errSecItemNotFound))
+        for status in [errSecSuccess, errSecInteractionNotAllowed, errSecAuthFailed, errSecNotAvailable] {
+            XCTAssertTrue(PassphraseRead.mayBeSaved(status), "\(status)")
+        }
         XCTAssertEqual(PassphraseRead.decode(status: errSecAuthFailed, item: nil), .denied(errSecAuthFailed))
         XCTAssertEqual(PassphraseRead.decode(status: errSecSuccess, item: Data("placeholder-download".utf8) as CFData),
                        .passphrase("placeholder-download"))
@@ -214,16 +230,21 @@ final class BackupPassphraseReadTests: XCTestCase {
             .appendingPathComponent("../../Sources/JBTheatreTools").standardizedFileURL
         let views = BackupInterruptTests.code(try String(contentsOf: sources.appendingPathComponent("BackupViews.swift"), encoding: .utf8))
         XCTAssertTrue(views.contains("await backUp(to: dest, version: version, prefs: UserDefaults.standard,\n"
-                                     + "                     secrets: Self.launcherSecrets(includeSecrets: includeSecrets, "
+                                     + "                     secrets: Self.launcherSecrets(includeSecrets: passwordsAsked, "
                                      + "includeLauncher: includeLauncher, access: access))"))
         XCTAssertTrue(views.contains("model.backUp(version: state.currentVersion, access: state.passphraseAccess)"))
+        XCTAssertTrue(views.contains("Button(\"Retry\") { Task { await model.retry(version: state.currentVersion, access: state.passphraseAccess) } }"))
+        XCTAssertTrue(views.contains("includeLauncher: c.launcher, access: access, again: true))"))
+        XCTAssertTrue(views.contains("Button(\"Retry\") { Task { await model.check() } }"))
+        XCTAssertTrue(views.contains(".disabled(!model.canBackUp)"))
+        XCTAssertTrue(views.contains(".onDisappear { model.forget() }"))
         let backup = BackupInterruptTests.code(try String(contentsOf: sources.appendingPathComponent("SettingsBackup.swift"), encoding: .utf8))
         XCTAssertFalse(backup.contains("ServerAuthStore" + ".load()"))
         let store = BackupInterruptTests.code(try String(contentsOf: sources.appendingPathComponent("ServerAuthStore" + ".swift"), encoding: .utf8))
         XCTAssertTrue(store.contains("let read = PassphraseRead.decode(status: status, item: item)"))
         // The real stores, named in pieces: no test here reaches the Keychain (DownloadServerAccessTests).
         let token = "Token" + "Store", trigger = "WebTrigger" + "Store"
-        XCTAssertTrue(backup.contains("Self.saved([SavedSecret(name: \"githubToken\", unread: Self.tokenUnread, exists: \(token).exists, load: \(token).load),"))
-        XCTAssertTrue(backup.contains("SavedSecret(name: \"webTriggerToken\", unread: Self.webTriggerUnread,\n                                    exists: \(trigger).exists, load: \(trigger).load)])"))
+        XCTAssertTrue(backup.contains("Self.saved([SavedSecret(name: \"githubToken\", unread: Self.tokenUnread, exists: \(token).savedOrUnknown, load: \(token).load),"))
+        XCTAssertTrue(backup.contains("SavedSecret(name: \"webTriggerToken\", unread: Self.webTriggerUnread,\n                                    exists: \(trigger).savedOrUnknown, load: \(trigger).load)])"))
     }
 }

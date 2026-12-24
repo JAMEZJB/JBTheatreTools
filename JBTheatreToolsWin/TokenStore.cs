@@ -28,24 +28,28 @@ public static class TokenStore
     public static bool SaveTriggerToken(string word) => SaveTo(TriggerTarget, "web-trigger", word);
     public static bool ClearTriggerToken() => DeleteFrom(TriggerTarget);
 
-    private const int ErrorNotFound = 1168;
+    // The same three as Credential Manager answers: one it can't hand over is told apart from none saved (a backup names it).
+    public static SecretRead Read() => ReadFrom(Target);
+    public static SecretRead ReadServerPass() => ReadFrom(ServerTarget);
+    public static SecretRead ReadTriggerToken() => ReadFrom(TriggerTarget);
 
     /// <summary>True when it was removed, or there was none to remove; false when Credential Manager refused (it is
     /// still there). Save and the Clear calls answer the same way, so Settings never says it changed what it didn't.</summary>
     private static bool DeleteFrom(string target) =>
-        CredDeleteW(target, CRED_TYPE.GENERIC, 0) || Marshal.GetLastWin32Error() == ErrorNotFound;
+        CredDeleteW(target, CRED_TYPE.GENERIC, 0) || Marshal.GetLastWin32Error() == SecretRead.ErrorNotFound;
 
-    private static string? LoadFrom(string target)
+    private static string? LoadFrom(string target) => ReadFrom(target).Value;
+
+    private static SecretRead ReadFrom(string target)
     {
-        if (!CredReadW(target, CRED_TYPE.GENERIC, 0, out var handle)) return null;
+        if (!CredReadW(target, CRED_TYPE.GENERIC, 0, out var handle)) return SecretRead.Decode(false, Marshal.GetLastWin32Error(), null);
         try
         {
             var cred = Marshal.PtrToStructure<CREDENTIAL>(handle);
-            if (cred.CredentialBlob == IntPtr.Zero || cred.CredentialBlobSize == 0) return null;
+            if (cred.CredentialBlob == IntPtr.Zero || cred.CredentialBlobSize == 0) return SecretRead.Decode(true, 0, null);
             var bytes = new byte[cred.CredentialBlobSize];
             Marshal.Copy(cred.CredentialBlob, bytes, 0, (int)cred.CredentialBlobSize);
-            var secret = Encoding.UTF8.GetString(bytes);
-            return string.IsNullOrEmpty(secret) ? null : secret;
+            return SecretRead.Decode(true, 0, bytes);
         }
         finally
         {

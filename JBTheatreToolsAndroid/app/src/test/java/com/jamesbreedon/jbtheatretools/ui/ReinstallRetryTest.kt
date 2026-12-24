@@ -61,9 +61,12 @@ class ReinstallRetryTest {
     /** The record files, through the real store, with every deletion noted: which build, and whether its app was installed. */
     private class Watched(val real: KeptBuildStore, val isInstalled: (String) -> Boolean) : KeptLedger.Store by real {
         val deletions = mutableListOf<Pair<String, Boolean>>()
-        override fun forget(record: KeptBuild, deleteBuild: Boolean) {
+        /** The disk refuses to delete (a real refusal is in KeptBuildsTest). */
+        var refuse = false
+        override fun forget(record: KeptBuild, deleteBuild: Boolean): Boolean {
+            if (refuse) return false
             if (deleteBuild) deletions += record.fileName to isInstalled(record.appId)
-            real.forget(record, deleteBuild)
+            return real.forget(record, deleteBuild)
         }
     }
 
@@ -174,11 +177,12 @@ class ReinstallRetryTest {
         a.cancelDelete()
         assertNull(state.value.confirmDeleteKept)
         assertTrue(File(env.dir, waiting.fileName).isFile)
-        // A retry (the app is already gone) has no dialog to wait for: off the screen at once, off the disk next.
+        // A retry (the app is already gone) has no dialog to wait for: off the disk first, then off the screen.
         a.delete("psn")
         assertNull(state.value.confirmDeleteKept)
-        assertNull(state.value.reinstallRetries["psn"])
+        assertNotNull("its row stays until the delete has happened", state.value.reinstallRetries["psn"])
         drive()
+        assertNull(state.value.reinstallRetries["psn"])
         assertEquals(listOf(retry.fileName), env.deleted)
         assertFalse(File(env.dir, retry.fileName).exists())
         // Its own install running: nothing.
@@ -260,6 +264,81 @@ class ReinstallRetryTest {
         for ((file, installed) in env.store.deletions) {
             assertTrue("$file was deleted after its app had gone", installed)
         }
+    }
+
+    // ── a delete the disk refuses ────────────────────────────────────────────
+
+    private val stillHere = "Couldn't delete the kept v1.2.0 of DMX Tools, so it's still here. Open DMX Tools's details to try again."
+
+    @Test fun aRefusedDeleteKeepsTheRowSaysSoAndCanBeTriedAgain() {
+        val env = FakeEnv()
+        val a = actions(env)
+        val waiting = env.keep(dmx, awaiting = true)
+        reread(a, env)
+        env.store.refuse = true
+        a.delete("dmx")
+        confirmDelete(a)
+        assertEquals(stillHere, state.value.snackbar)
+        assertEquals("the row stays", waiting.fileName, state.value.reinstallRetries["dmx"]?.record?.fileName)
+        assertEquals("…with its line", "A kept v1.2.0 is waiting: open details", state.value.keptWaiting["dmx"])
+        assertTrue(File(env.dir, waiting.fileName).isFile)
+        assertEquals("nothing changed on the device: no re-read", 0, env.refreshes)
+        // The same Delete again, once the disk lets it.
+        env.store.refuse = false
+        state.update { it.copy(snackbar = null) }
+        a.delete("dmx")
+        assertEquals("it asks again", waiting.fileName, state.value.confirmDeleteKept?.record?.fileName)
+        confirmDelete(a)
+        assertNull(state.value.reinstallRetries["dmx"])
+        assertNull(state.value.keptWaiting["dmx"])
+        assertNull(state.value.snackbar)
+        assertFalse(File(env.dir, waiting.fileName).exists())
+    }
+
+    @Test fun aRefusedDeleteOfARetryKeepsItsRowToo() {
+        val env = FakeEnv().apply { installed["dmx"] = null }
+        val a = actions(env)
+        val retry = env.keep(dmx, awaiting = false)
+        reread(a, env)
+        env.store.refuse = true
+        a.delete("dmx")
+        drive()
+        assertEquals(stillHere, state.value.snackbar)
+        assertEquals(retry.fileName, state.value.reinstallRetries["dmx"]?.record?.fileName)
+        env.store.refuse = false
+        a.delete("dmx")
+        drive()
+        assertNull(state.value.reinstallRetries["dmx"])
+        assertEquals(listOf(retry.fileName), env.deleted)
+    }
+
+    /** The row stays until the delete has happened, so its own Install can be tapped in between: that one wins. */
+    @Test fun aRetryWhoseInstallStartsBeforeTheDeleteRunsIsKept() {
+        val env = FakeEnv().apply { installed["dmx"] = null }
+        val a = actions(env)
+        val retry = env.keep(dmx, awaiting = false)
+        reread(a, env)
+        a.delete("dmx")
+        env.installing += "dmx"
+        drive()
+        assertTrue(env.deleted.isEmpty())
+        assertTrue(File(env.dir, retry.fileName).isFile)
+        assertNotNull(state.value.reinstallRetries["dmx"])
+    }
+
+    /** Another kept build took the row while the first one's delete ran: only the deleted one's row may go. */
+    @Test fun aDeleteNeverTakesAnotherKeptBuildsRowAway() {
+        val env = FakeEnv().apply { installed["dmx"] = null }
+        val a = actions(env)
+        env.keep(dmx, awaiting = false)
+        reread(a, env)
+        a.delete("dmx")
+        main.runNext()
+        val newer = env.keep(dmx, awaiting = false, savedAt = now + 1)
+        reread(a, env)
+        drive()
+        assertEquals(newer.fileName, state.value.reinstallRetries["dmx"]?.record?.fileName)
+        assertTrue(File(env.dir, newer.fileName).isFile)
     }
 
     // ── two re-reads at once ─────────────────────────────────────────────────

@@ -6,7 +6,11 @@ import com.jamesbreedon.jbtheatretools.core.KeptLedger
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -31,8 +35,11 @@ class KeptBuildActions(
          * whether the app is installed asks [isInstalled] there, at that moment.
          */
         val ledger: KeptLedger
-        /** Deletes [record]'s build and record, as the person asked (a retry: the app is already gone). */
-        fun discard(record: KeptBuild)
+        /**
+         * Deletes [record]'s build and record, as the person asked (a retry: the app is already gone). False when the
+         * disk refused: they're still there.
+         */
+        fun discard(record: KeptBuild): Boolean
         fun isInstalling(appId: String): Boolean
         /** Whether the app is on the device NOW (a package lookup, never an earlier list). */
         fun isInstalled(appId: String): Boolean
@@ -52,6 +59,8 @@ class KeptBuildActions(
         val waiting: Map<String, String>,
         /** Whether each app is installed: as the kept builds were sorted for an app that has one, else [reread]'s list. */
         val installed: Map<String, Boolean>,
+        /** When the records were read: what each wait was measured against. */
+        val at: Long,
     )
 
     /**
@@ -82,7 +91,7 @@ class KeptBuildActions(
         val waiting = retries.mapNotNull { (id, retry) ->
             KeptLedger.waitingHint(retry.record, installed[id] == true, env.answerPending(id), at)?.let { id to it }
         }.toMap()
-        return Reread(retries, removedAfterAll, waiting, installed)
+        return Reread(retries, removedAfterAll, waiting, installed, at)
     }
 
     /**
@@ -93,6 +102,7 @@ class KeptBuildActions(
     fun apply(s: LauncherUiState, r: Reread): LauncherUiState = s.copy(
         reinstallRetries = r.retries,
         keptWaiting = r.waiting,
+        keptReadAt = r.at,
         confirmDeleteKept = s.confirmDeleteKept?.let { open ->
             val id = open.request.app.id
             r.retries[id]?.takeIf { it.awaitingRemoval && r.installed[id] == true }
@@ -119,34 +129,55 @@ class KeptBuildActions(
      * The warning's Delete. Looked at again first, in the same step as the delete and under the ledger's lock
      * ([KeptLedger.discardIfAwaiting]): the build is deleted only while its removal still awaits Android's answer (its
      * record on disk says so) AND the app is still installed. Otherwise (the app went meanwhile, or the answer came)
-     * the sheet closes and the screen re-reads instead: nothing is deleted.
+     * the sheet closes and the screen re-reads instead: nothing is deleted. A delete the disk refuses leaves the row
+     * and its Delete button as they were, and says so.
      */
     suspend fun confirmDelete() {
         val retry = state.value.confirmDeleteKept ?: return
         state.update { it.copy(confirmDeleteKept = null) }
         val appId = retry.request.app.id
         if (env.isInstalling(appId)) return
-        val deleted = withContext(io) { env.ledger.discardIfAwaiting(retry.record, env::isInstalled) }
-        if (!deleted) {
-            env.refresh()
-            return
+        when (withContext(io) { env.ledger.discardIfAwaiting(retry.record, env::isInstalled) }) {
+            KeptLedger.Delete.DELETED -> offScreen(retry)
+            KeptLedger.Delete.CHANGED -> env.refresh()
+            KeptLedger.Delete.FAILED -> sayStillThere(retry)
         }
-        offScreen(appId)
     }
 
     fun cancelDelete() = state.update { it.copy(confirmDeleteKept = null) }
 
-    /** A retry's Delete (the app is already gone, so no dialog is left to answer): off the screen, then off the disk. */
+    /**
+     * A retry's Delete (the app is already gone, so no dialog is left to answer): off the disk, and only then off the
+     * screen. Its row stays meanwhile, so its install may have started since the tap: then nothing is deleted.
+     */
     private fun deleteNow(retry: ReinstallRetry) {
-        offScreen(retry.request.app.id)
-        scope.launch(io) { env.discard(retry.record) }
+        scope.launch {
+            val deleted = withContext(io) {
+                if (env.isInstalling(retry.request.app.id)) null else env.discard(retry.record)
+            }
+            when (deleted) {
+                true -> offScreen(retry)
+                false -> sayStillThere(retry)
+                null -> Unit
+            }
+        }
     }
 
-    private fun offScreen(appId: String) = state.update { it.copy(
-        reinstallRetries = it.reinstallRetries - appId,
-        keptWaiting = it.keptWaiting - appId,
-        retrySheet = it.retrySheet?.takeIf { r -> r.request.app.id != appId },
-    ) }
+    private fun sayStillThere(retry: ReinstallRetry) = state.update {
+        it.copy(snackbar = KeptLedger.deleteFailed(retry.request.app.name, retry.record.tag))
+    }
+
+    /** [retry]'s build is gone: so is its row, unless the app has another kept build by now. */
+    private fun offScreen(retry: ReinstallRetry) = state.update { s ->
+        val appId = retry.request.app.id
+        val shown = s.reinstallRetries[appId]
+        if (shown != null && shown.record.fileName != retry.record.fileName) return@update s
+        s.copy(
+            reinstallRetries = s.reinstallRetries - appId,
+            keptWaiting = s.keptWaiting - appId,
+            retrySheet = s.retrySheet?.takeIf { r -> r.request.app.id != appId },
+        )
+    }
 
     /**
      * A new downgrade of [app] isn't started while an earlier removal of it still waits for Android's answer: its
@@ -156,6 +187,24 @@ class KeptBuildActions(
         val line = ReinstallRetry.awaitingRefusal(state.value.reinstallRetries[app.id], app.name, env.now()) ?: return false
         state.update { it.copy(snackbar = line) }
         return true
+    }
+
+    /**
+     * While the screen is visible: re-reads the kept builds once at the moment the next removal still awaiting Android's
+     * answer stops counting as waiting ([KeptBuild.AWAITING_EXPIRES_MS]), so its row and the batch buttons change without
+     * a touch. Only that one moment is waited for (nothing is polled), worked out again whenever the kept builds change;
+     * with nothing waiting it just listens. Never returns: the caller cancels it when the screen goes away, and starts it
+     * again (with the time as it is then) when it's back.
+     */
+    suspend fun refreshAtExpiry() {
+        state.map { s -> s.reinstallRetries.values.map { it.record } }.distinctUntilChanged().collectLatest { records ->
+            while (true) {
+                val now = env.now()
+                val next = KeptBuild.nextExpiry(records, now) ?: break
+                delay(next - now)
+                env.refresh()
+            }
+        }
     }
 
     /** The apps of [candidates] a batch leaves alone because a kept build waits for them (see [ReinstallRetry.batchSkips]). */

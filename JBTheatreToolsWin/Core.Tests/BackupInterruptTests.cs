@@ -477,8 +477,9 @@ public sealed class BackupInterruptTests : IDisposable
         Assert.All(run.Lines, l => Assert.Equal((LineState.Skipped, BackupInterrupt.NotReached), (l.State, l.Detail.Single())));
     }
 
-    /// <summary>The apps that can't take part come first, then what the backup came to: written, stopped part-way by a
-    /// Ctrl+C (its lines, and how many were backed up), or failed (its error).</summary>
+    /// <summary>The apps whose version can't back up come first (they hold nothing up), then what the backup came to:
+    /// written, stopped part-way by a Ctrl+C (its lines, and how many were backed up), or failed (its error); and the
+    /// command's exit code.</summary>
     [Theory]
     [InlineData("written")]
     [InlineData("stopped")]
@@ -490,8 +491,7 @@ public sealed class BackupInterruptTests : IDisposable
         var run = await SuiteBackup.BackUpAllCliAsync(new[] { PlainTarget("a"), PlainTarget("b"), PlainTarget("c") }, false, i,
             t => Task.FromResult<(BackupSlot?, AppProbe)>(t.Id switch
             {
-                "a" => (null, new AppProbe(AppProbeState.Failed, new(), 0, "placeholder probe failure")),
-                "b" => (null, AppProbe.Unsupported()),
+                "a" or "b" => (null, AppProbe.Unsupported()),
                 _ => (t.Slots[0], new AppProbe(AppProbeState.Ready, new(), 0, null)),
             }),
             chosen =>
@@ -506,11 +506,27 @@ public sealed class BackupInterruptTests : IDisposable
                 };
             });
         Assert.Equal(new[] { "c" }, given!.Select(g => g.Target.Id));
-        Assert.Equal(new[] { "a:Failed", "b:Unsupported" }, run.Lines.Take(2).Select(l => $"{l.Id}:{l.State}"));
-        Assert.Equal("placeholder probe failure", run.Lines[0].Detail.Single());
+        Assert.Equal(new[] { "a:Unsupported", "b:Unsupported" }, run.Lines.Take(2).Select(l => $"{l.Id}:{l.State}"));
         Assert.Equal(kind == "failed" ? 2 : 3, run.Lines.Count);
         Assert.Equal(kind == "stopped" ? "Stopped: backed up 0 of 3; no backup file was written." : null, run.Stopped);
         Assert.Equal(kind == "failed" ? "placeholder disk full" : null, run.Error);
+        Assert.Equal(kind switch { "stopped" => 130, "failed" => 1, _ => 0 }, run.ExitCode);
+    }
+
+    /// <summary>A Ctrl+C while the last app is asked, with another whose check failed, is still a stop.</summary>
+    [Fact]
+    public async Task ACtrlCComesBeforeACheckThatFailed()
+    {
+        using var i = new BackupInterrupt(_scratch);
+        var run = await SuiteBackup.BackUpAllCliAsync(new[] { PlainTarget("a"), PlainTarget("b") }, true, i, t =>
+        {
+            if (t.Id == "a") return Task.FromResult<(BackupSlot?, AppProbe)>((null, new AppProbe(AppProbeState.Failed, new(), 0, "placeholder")));
+            i.Press();
+            return Task.FromResult<(BackupSlot?, AppProbe)>((t.Slots[0], new AppProbe(AppProbeState.Ready, new(), 0, null)));
+        }, _ => throw new InvalidOperationException("backed up"));
+        Assert.Equal("Stopped: backed up 0 of 3; no backup file was written.", run.Stopped);
+        Assert.Equal(new[] { LineState.Failed, LineState.Skipped, LineState.Skipped }, run.Lines.Select(l => l.State));
+        Assert.Equal(130, run.ExitCode);
     }
 
     /// <summary>The command's one-line hookups to the steps above (each tested there), read with comments taken out
@@ -527,7 +543,9 @@ public sealed class BackupInterruptTests : IDisposable
                                      "t => SuiteBackup.ProbeAsync(t, interrupt.Child),",
                                      "chosen => SuiteBackup.BackUpAllAsync(chosen, !noLauncher, prefs, secrets, version, includeSecrets, pass, file, interrupt: interrupt)),",
                                      "() => Console.CancelKeyPress += onCancel, () => Console.CancelKeyPress -= onCancel);",
-                                     "if (run.Stopped != null) { Show(run.Lines); Console.Error.WriteLine(run.Stopped); return BackupInterrupt.ExitCode; }" })
+                                     "if (run.Stopped != null) { Show(run.Lines); Console.Error.WriteLine(run.Stopped); return BackupInterrupt.ExitCode; }",
+                                     "if (run.Error != null) Console.Error.WriteLine($\"error: {run.Error}\");",
+                                     "Show(run.Lines); return run.ExitCode;" })
             Assert.True(backUpAll.Contains(hook), hook);
         Assert.True(cli.Contains("SuiteBackup.RestoreAppAsync(opened.PathOf(app.File), t.Slots, pass, !noSecrets, interrupt.Child)"));
         var ctrlC = cli.Member("private static ConsoleCancelEventHandler CtrlC(CommandInterrupt interrupt)")!;

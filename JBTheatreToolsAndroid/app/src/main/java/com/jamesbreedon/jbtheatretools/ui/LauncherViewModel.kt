@@ -76,7 +76,14 @@ data class ImportPreview(
     val plan: SetupPlanner.Plan,
     val layout: SetupProfile.Layout? = null,
     val applyLayout: Boolean = false,
-)
+) {
+    /** Install, Apply, or Close when nothing in the file can be applied here (the desktop launchers' rule). */
+    val primary: SetupPlanner.Primary get() = SetupPlanner.primaryAction(plan, layout != null)
+
+    /** Something would be applied now: with only the file's list layout to apply, not until it's ticked. */
+    val canConfirm: Boolean
+        get() = primary != SetupPlanner.Primary.CLOSE && SetupPlanner.primaryEnabled(plan, layout != null, applyLayout)
+}
 
 /** "Install version": an app's releases that have an Android build, loaded on demand. */
 data class VersionsSheet(
@@ -261,6 +268,11 @@ data class LauncherUiState(
     val confirmDeleteKept: ReinstallRetry? = null,
     /** Rows whose kept build waits with nothing on its way ([KeptLedger.waitingHint]), by catalog id: the row's line. */
     val keptWaiting: Map<String, String> = emptyMap(),
+    /**
+     * When the kept builds were last read (epoch ms): [keptHolding] measures each wait against it, so a wait that runs
+     * out changes the batch buttons with the re-read made at that moment ([KeptBuildActions.refreshAtExpiry]).
+     */
+    val keptReadAt: Long = 0,
 ) {
     val installedCount: Int get() = statuses.count { it.isInstalled }
     /** Apps with an update that isn't held. */
@@ -268,7 +280,7 @@ data class LauncherUiState(
     /** Everything with an update — the apps plus the launcher itself (status row, nav badge, Update all). */
     val updateCount: Int get() = appUpdateCount + (if (launcherUpdate != null) 1 else 0)
     /** Apps a kept build holds back from Update all and Install every app (its retry, or an unanswered removal). */
-    val keptHolding: Set<String> get() = reinstallRetries.filter { it.value.record.holdsApp(System.currentTimeMillis()) }.keys
+    val keptHolding: Set<String> get() = reinstallRetries.filter { it.value.record.holdsApp(keptReadAt) }.keys
     /** What Update all and Install every app would do now: their labels, sizes and visibility, and the tap itself. */
     val batchPlan: BatchPlan get() = BatchPlan.of(statuses, keptHolding, launcherUpdate != null)
     val anyInstallRunning: Boolean get() = busyAll || progress.values.any { it.isActive }
@@ -372,7 +384,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     /** Kept builds: re-read, Delete and its warning, the refusal of a second downgrade, a batch's skips. */
     private val kept = KeptBuildActions(_state, object : KeptBuildActions.Env {
         override val ledger get() = repo.keptLedger
-        override fun discard(record: KeptBuild) = repo.discardKept(record)
+        override fun discard(record: KeptBuild): Boolean = repo.discardKept(record)
         override fun isInstalling(appId: String) = repo.isInstalling(appId)
         override fun isInstalled(appId: String) = repo.isInstalled(appId)
         override fun answerPending(appId: String) = repo.answerPending(appId)
@@ -975,6 +987,9 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cancelDeleteKept() = kept.cancelDelete()
 
+    /** Runs while the launcher is on screen: one re-read when the next kept build's wait runs out. */
+    suspend fun refreshAtKeptExpiry() = kept.refreshAtExpiry()
+
     /** Re-reads the activity history off the main thread. */
     private fun reloadHistory() {
         viewModelScope.launch {
@@ -1159,12 +1174,9 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
                         String(bytes, Charsets.UTF_8)
                     } ?: throw SetupProfile.FormatError("That file couldn't be opened.")
                     val profile = SetupProfile.parse(text)
-                    val catalog = repo.catalog.apps.map { a -> SetupPlanner.CatalogEntry(a.id, a.name, a.variants.map { it.id to it.label }) }
-                    val installedKeys = _state.value.statuses.filter { it.isInstalled }.map { it.app.id }.toSet()
-                    // A development build named in the file installs only with Development builds on here.
-                    val plan = SetupPlanner.build(
-                        profile, catalog, installedKeys, supportsVariants = false, allowDevTags = repo.settings.devChannel,
-                    )
+                    // A development build named in the file installs only with Development builds on here, and an app
+                    // with no Android build not at all: neither adds a hold.
+                    val plan = SetupPlanner.forAndroid(profile, repo.catalog.apps, _state.value.statuses, repo.settings.devChannel)
                     ImportPreview(SetupPlanner.summary(plan, SetupPlanner.Wording.ANDROID), plan, profile.layout)
                 }
             }
@@ -1196,6 +1208,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
     /** Applies the previewed setup: holds first, then each missing app, one at a time (Stop ends the run). */
     fun confirmImport() {
         val preview = _state.value.importPreview ?: return
+        if (!preview.canConfirm) return   // nothing to apply: the sheet offers only Close, or Apply waits for the layout's tick
         _state.update { it.copy(importPreview = null) }
         if (blockedByLock()) return
         repo.settings.heldApps = repo.settings.heldApps + preview.plan.holdIds
@@ -1246,9 +1259,23 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
 
     // ── Diagnostics ─────────────────────────────────────────────────────────
 
-    /** Builds the support report off the main thread (it reads the log), then hands it to [onReady] on the main thread. */
+    /** Builds the support summary (no log lines, no download host), then hands it to [onReady] on the main thread. */
     fun shareDiagnostics(onReady: (String) -> Unit) {
-        viewModelScope.launch { onReady(withContext(Dispatchers.IO) { diagnostics() }) }
+        viewModelScope.launch { onReady(withContext(Dispatchers.IO) { diagnostics(detailed = false) }) }
+    }
+
+    /**
+     * "Copy detailed log": the same report with the recent log lines and the download host. [copy] puts it on the
+     * clipboard and says whether it could; the message says what it holds.
+     */
+    fun copyDetailedLog(copy: (String) -> Boolean) {
+        viewModelScope.launch {
+            val copied = copy(withContext(Dispatchers.IO) { diagnostics(detailed = true) })
+            _state.update { it.copy(snackbar = if (copied)
+                "Detailed log copied. It can name folders and files, so read it before you paste it. It contains no " +
+                    "passwords or tokens."
+            else "Couldn't copy the detailed log. Try again.") }
+        }
     }
 
     /** About → Verbose logging: takes effect at once, is remembered, and is recorded in the log. */
@@ -1263,8 +1290,8 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { onReady(withContext(Dispatchers.IO) { repo.logText() }) }
     }
 
-    /** The support report (no secrets). Reads the log file: call it off the main thread. */
-    private fun diagnostics(): String {
+    /** The support report (no secrets); [detailed] also reads the log file. Call it off the main thread. */
+    private fun diagnostics(detailed: Boolean): String {
         val s = _state.value
         val route = repo.route()
         val relayHost = when (route) {
@@ -1294,9 +1321,9 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
                     it.held,
                 )
             },
-            logTail = repo.logText().lines().filter { it.isNotBlank() },
+            logTail = if (detailed) repo.logText().lines().filter { it.isNotBlank() } else emptyList(),
             now = Instant.now(),
-        ))
+        ), detailed)
     }
 
     fun releaseNotesUrl(app: CatalogApp): String = repo.releaseNotesUrl(app)

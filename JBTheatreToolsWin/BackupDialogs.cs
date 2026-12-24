@@ -62,39 +62,32 @@ internal sealed class WinLauncherPrefs : ILauncherPrefs
             case "webTriggerApps": _s.WebTriggerApps = List(v); break;
         }
     }
+
+    /// <summary>Only the text settings can hold no value (a hand-edited settings.json); the rest always have one.</summary>
+    public void Clear(string name)
+    {
+        switch (name)
+        {
+            case "appearance": _s.Appearance = null!; break;
+            case "viewMode": _s.ViewMode = null!; break;
+            case "updateMode": _s.UpdateMode = null!; break;
+            case "autoCheckInterval": _s.AutoCheckInterval = null!; break;
+            case "closeBehavior": _s.CloseBehavior = null!; break;
+            case "authMode": _s.AuthMode = null!; break;
+        }
+    }
 }
 
-/// <summary>The download passphrase, the GitHub token and the web trigger's token in Credential Manager. Only read when
-/// the user includes passwords in a backup.</summary>
-internal sealed class CredentialLauncherSecrets : ILauncherSecrets
+/// <summary>The download passphrase, the GitHub token and the web trigger's token in Credential Manager. One it can't hand
+/// over is named (<see cref="StoredLauncherSecrets"/>), never taken for "none saved".</summary>
+internal sealed class CredentialLauncherSecrets : StoredLauncherSecrets
 {
-    public IReadOnlyList<(string Name, string Label)> Present()
+    public CredentialLauncherSecrets() : base(new Slot[]
     {
-        var list = new List<(string, string)>();
-        try { if (!string.IsNullOrEmpty(TokenStore.LoadServerPass())) list.Add(("downloadPassphrase", "Download passphrase")); } catch (Exception) { }
-        try { if (!string.IsNullOrEmpty(TokenStore.Load())) list.Add(("githubToken", "GitHub token")); } catch (Exception) { }
-        try { if (!string.IsNullOrEmpty(TokenStore.LoadTriggerToken())) list.Add(("webTriggerToken", "Web trigger token")); } catch (Exception) { }
-        return list;
-    }
-
-    public Dictionary<string, string> Read()
-    {
-        var d = new Dictionary<string, string>();
-        if (TokenStore.LoadServerPass() is { Length: > 0 } p) d["downloadPassphrase"] = p;
-        if (TokenStore.Load() is { Length: > 0 } t) d["githubToken"] = t;
-        if (TokenStore.LoadTriggerToken() is { Length: > 0 } w) d["webTriggerToken"] = w;
-        return d;
-    }
-
-    public void Write(IReadOnlyDictionary<string, string> values)
-    {
-        if (values.TryGetValue("downloadPassphrase", out var p) && p.Length > 0 && !TokenStore.SaveServerPass(p))
-            throw new IOException("Couldn't save the download passphrase in Credential Manager.");
-        if (values.TryGetValue("githubToken", out var t) && t.Length > 0 && !TokenStore.Save(t))
-            throw new IOException("Couldn't save the GitHub token in Credential Manager.");
-        if (values.TryGetValue("webTriggerToken", out var w) && w.Length > 0 && !TokenStore.SaveTriggerToken(w))
-            throw new IOException("Couldn't save the web trigger token in Credential Manager.");
-    }
+        new("downloadPassphrase", TokenStore.ReadServerPass, TokenStore.SaveServerPass, "Couldn't save the download passphrase in Credential Manager."),
+        new("githubToken", TokenStore.Read, TokenStore.Save, "Couldn't save the GitHub token in Credential Manager."),
+        new("webTriggerToken", TokenStore.ReadTriggerToken, TokenStore.SaveTriggerToken, "Couldn't save the web trigger token in Credential Manager."),
+    }) { }
 }
 
 /// <summary>A scrolling column of tick boxes, each with a smaller line under it (and, for some, a control under that).</summary>
@@ -181,12 +174,13 @@ internal static class BackupResults
         _ => l.Detail,
     };
 
-    public static void Show(RichTextBox reader, IEnumerable<BackupLine> lines, Func<BackupLine, string> words, string? outro)
+    public static void Show(RichTextBox reader, IEnumerable<BackupLine> lines, Func<BackupLine, string> words, string? outro, string? intro = null)
     {
         reader.Clear();
         bool dark = Theme.CurrentDark;
         using var bold = Theme.Ui(Theme.PtBody, semibold: true);
         using var body = Theme.Ui(Theme.PtSmall);
+        if (intro != null) DialogKit.Append(reader, intro + "\n\n", bold, Theme.Fg(dark));
         foreach (var l in lines)
         {
             var (mark, color) = l.State switch
@@ -210,22 +204,29 @@ internal static class BackupResults
 }
 
 /// <summary>Settings → "Back up all apps…": every installed app ticked (the ones whose version can back up), the
-/// launcher's own settings, "Include saved passwords" with an optional passphrase, then a file to save. House rules:
+/// launcher's own settings, "Include saved passwords" with an optional passphrase, then a file to save. What is offered,
+/// held back and saved is <see cref="BackupAllRun"/>'s to say (never a partial backup); this shows it. House rules:
 /// Back up… is the filled action; Cancel has the focus and Esc; Enter presses only the focused button.</summary>
 internal sealed class BackupAllDialog : Form
 {
     private const string LauncherTitle = "JB Theatre Tools (this launcher)";
-    private readonly List<(BackupTarget Target, HouseCheckBox Box, Label Detail)> _rows = new();
-    private readonly Dictionary<string, (BackupSlot? Slot, AppProbe Probe)> _probes = new();
+    private const string LauncherDetail = "List order, pins, editions, update and appearance settings";
+    private readonly BackupAllRun _run;
+    private readonly List<(BackupAllRun.Row Row, HouseCheckBox Box, Label Detail)> _rows = new();
     private readonly HouseCheckBox _launcher;
     private readonly Label _launcherDetail;
     private readonly HouseCheckBox _secrets = new();
     private readonly HouseTextField _pass = new(), _confirm = new();
+    private readonly Label _notice = new() { AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 6, 0, 0) };
+    private readonly HouseButton _checkAgain = DialogKit.Button("Retry");
+    private readonly FlowLayoutPanel _noticeRow = new() { AutoSize = true, WrapContents = false, Margin = Padding.Empty, Visible = false };
     private readonly Label _mismatch = new() { AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 2, 0, 0), Text = "The passphrases don't match." };
     private readonly Label _note = new() { AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 4, 0, 0) };
     private readonly Label _status = new() { AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 4, 0, 0) };
     private readonly HouseButton _backUp = DialogKit.Button("Back up…", primary: true);
     private readonly HouseButton _cancel = DialogKit.Button("Cancel", DialogResult.Cancel);
+    private readonly HouseButton _retry = DialogKit.Button("Retry", primary: true);
+    private readonly HouseButton _back = DialogKit.Button("Back to list");
     private readonly HouseButton _show = DialogKit.Button("Show in Explorer");
     private readonly RichTextBox _reader;
     private readonly ChoiceList _list = new();
@@ -236,9 +237,7 @@ internal sealed class BackupAllDialog : Form
     };
     private readonly AppSettings _settings;
     private readonly string _version;
-    private readonly int _launcherSecrets;
-    private string? _saved;
-    private bool _busy;
+    private bool Busy => _run.State == BackupAllRun.Phase.Running;
 
     public BackupAllDialog(IReadOnlyList<BackupTarget> targets, AppSettings settings, string version, bool dark)
     {
@@ -252,17 +251,17 @@ internal sealed class BackupAllDialog : Form
             Dock = DockStyle.Top, AutoSize = false, Height = 52, UseMnemonic = false, Padding = new Padding(16, 14, 14, 0),
             ForeColor = Theme.Sub(dark),
         };
-        try { _launcherSecrets = new CredentialLauncherSecrets().Present().Count; } catch (Exception) { _launcherSecrets = 0; }
-        foreach (var t in targets)
+        _run = new BackupAllRun(targets, new CredentialLauncherSecrets().SavedOrUnknown().Count);
+        foreach (var r in _run.Rows)
         {
-            var (box, detail) = _list.Add(t.Name, "Checking…", dark);
-            box.Enabled = false;
-            box.CheckedChanged += (_, _) => UpdateState();
-            _rows.Add((t, box, detail));
+            var (box, detail) = _list.Add(r.Target.Name, r.Detail, dark);
+            box.Checked = r.Wanted;
+            box.CheckedChanged += (_, _) => { r.Wanted = box.Checked; UpdateState(); };
+            _rows.Add((r, box, detail));
         }
-        (_launcher, _launcherDetail) = _list.Add(LauncherTitle, "List order, pins, editions, update and appearance settings", dark);
+        (_launcher, _launcherDetail) = _list.Add(LauncherTitle, LauncherDetail, dark);
         _launcher.Checked = true;
-        _launcher.CheckedChanged += (_, _) => UpdateState();
+        _launcher.CheckedChanged += (_, _) => { _run.IncludeLauncher = _launcher.Checked; UpdateState(); };
         _reader = DialogKit.Reader(dark);
         _reader.Visible = false;
         var host = new Panel { Dock = DockStyle.Fill };
@@ -270,7 +269,7 @@ internal sealed class BackupAllDialog : Form
         host.Controls.Add(_reader);
 
         _secrets.Visible = false;
-        _secrets.CheckedChanged += (_, _) => UpdateState();
+        _secrets.CheckedChanged += (_, _) => { _run.IncludeSecrets = _secrets.Checked; UpdateState(); };
         foreach (var (f, cue) in new[] { (_pass, "Passphrase (optional)"), (_confirm, "Confirm passphrase") })
         {
             f.Placeholder = cue;
@@ -279,7 +278,7 @@ internal sealed class BackupAllDialog : Form
             f.Size = new Size(240, 28);
             f.Margin = new Padding(0, 6, 8, 0);
             f.ApplyTheme(dark);
-            f.Box.TextChanged += (_, _) => UpdateState();
+            f.Box.TextChanged += (_, _) => { (_run.Passphrase, _run.Confirm) = (_pass.Box.Text, _confirm.Box.Text); UpdateState(); };
         }
         _mismatch.ForeColor = Theme.Danger;
         var confirmCol = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty };
@@ -288,6 +287,10 @@ internal sealed class BackupAllDialog : Form
         var fields = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
         fields.Controls.Add(_pass);
         fields.Controls.Add(confirmCol);
+        _noticeRow.Controls.Add(_notice);
+        _noticeRow.Controls.Add(_checkAgain);
+        _checkAgain.Click += async (_, _) => await CheckAsync();
+        _options.Controls.Add(_noticeRow);
         _options.Controls.Add(_secrets);
         _options.Controls.Add(fields);
         _options.Controls.Add(_note);
@@ -298,20 +301,26 @@ internal sealed class BackupAllDialog : Form
             _secrets.Width = w;
             _secrets.Height = _secrets.GetPreferredSize(new Size(w, 0)).Height;
             _note.MaximumSize = _status.MaximumSize = new Size(w, 0);
+            _notice.MaximumSize = new Size(Math.Max(100, w - _checkAgain.Width - _checkAgain.Margin.Horizontal), 0);
         };
 
         var buttons = DialogKit.ButtonRow();
         buttons.Controls.Add(_backUp);
+        buttons.Controls.Add(_retry);
         buttons.Controls.Add(_cancel);
+        buttons.Controls.Add(_back);
         buttons.Controls.Add(_show);
-        _show.Visible = false;
-        _show.Click += (_, _) => { if (_saved != null) OpenInExplorer(_saved); };
+        _retry.Visible = _back.Visible = _show.Visible = false;
+        _show.Click += (_, _) => { if (_run.SavedFile is { } saved) OpenInExplorer(saved); };
         _backUp.Click += async (_, _) => await BackUpAsync();
-        _cancel.Click += (_, _) => { if (!_busy) Close(); };
+        _retry.Click += async (_, _) => await AttemptAsync(_run.RetryAsync(SaveAsync));
+        _back.Click += (_, _) => { _run.BackToList(); ShowPhase(); ActiveControl = _cancel; };
+        _cancel.Click += (_, _) => { if (!Busy) Close(); };
         // No AcceptButton: Enter presses only the focused button (in a passphrase field it does nothing).
         CancelButton = _cancel;
         Load += (_, _) => ActiveControl = _cancel;
-        FormClosing += (_, e) => { if (_busy) e.Cancel = true; };
+        FormClosing += (_, e) => { if (Busy) e.Cancel = true; };
+        FormClosed += (_, _) => _run.Forget();
 
         Controls.Add(DialogKit.Padded(host, dark));
         Controls.Add(intro);
@@ -319,7 +328,7 @@ internal sealed class BackupAllDialog : Form
         Controls.Add(buttons);
         ResumeLayout(false);
         UpdateState();
-        Shown += async (_, _) => await ProbeAllAsync();
+        Shown += async (_, _) => await CheckAsync();
     }
 
     private static void OpenInExplorer(string file)
@@ -328,68 +337,61 @@ internal sealed class BackupAllDialog : Form
         catch (Exception ex) { Log.Write($"show backup: {ex.Message}"); }
     }
 
-    /// <summary>Asks each installed app what it would save — three at a time, so a backup doesn't start every app at once.</summary>
-    private async Task ProbeAllAsync()
-    {
-        using var gate = new SemaphoreSlim(3);
-        var tasks = _rows.Select(async r =>
-        {
-            await gate.WaitAsync();
-            try { return (r.Target.Id, await Task.Run(() => SuiteBackup.ProbeAsync(r.Target))); }
-            finally { gate.Release(); }
-        }).ToList();
-        while (tasks.Count > 0)
-        {
-            var done = await Task.WhenAny(tasks);
-            tasks.Remove(done);
-            var (id, result) = await done;
-            if (IsDisposed) return;
-            _probes[id] = result;
-            var row = _rows.First(r => r.Target.Id == id);
-            var p = result.Probe;
-            row.Detail.Text = p.State switch
-            {
-                AppProbeState.Ready => (p.Items.Count == 0 ? "Nothing to back up yet" : string.Join(", ", p.Items))
-                                       + (p.SecretCount > 0 ? $" · {p.SecretCount} saved password{(p.SecretCount == 1 ? "" : "s")}" : ""),
-                AppProbeState.Unsupported => SuiteBackup.UnsupportedMessage,
-                _ => p.Message ?? "It couldn't be checked.",
-            };
-            row.Box.Enabled = p.State == AppProbeState.Ready;
-            row.Box.Checked = p.State == AppProbeState.Ready;
-            _list.Fit();
-            UpdateState();
-        }
-    }
-
-    private bool Checking => _rows.Any(r => !_probes.ContainsKey(r.Target.Id));
-
-    private int SecretCount => (_launcher.Checked ? _launcherSecrets : 0)
-        + _rows.Where(r => r.Box.Checked && _probes.TryGetValue(r.Target.Id, out var p) && p.Probe.State == AppProbeState.Ready)
-               .Sum(r => _probes[r.Target.Id].Probe.SecretCount);
-
-    private bool Mismatch => _secrets.Checked && _pass.Box.Text != _confirm.Box.Text
-                             && !(_pass.Box.Text.Length == 0 && _confirm.Box.Text.Length == 0);
+    /// <summary>Asks the apps what they would save: every one when the window opens, then only those Retry is for.</summary>
+    private Task CheckAsync() => _run.CheckAsync(t => Task.Run(() => SuiteBackup.ProbeAsync(t)), () => { if (!IsDisposed) UpdateState(); });
 
     private void UpdateState()
     {
-        if (_busy) return;
+        if (_run.State != BackupAllRun.Phase.Choosing) return;
         bool dark = Theme.CurrentDark;
-        int n = SecretCount;
-        _secrets.Visible = n > 0;
-        _secrets.Text = $"Include saved passwords ({n})";
-        if (n == 0) _secrets.Checked = false;
-        _pass.Parent!.Visible = _secrets.Checked;
-        _mismatch.Visible = Mismatch;
-        _note.Visible = _secrets.Checked;
-        _note.Text = _pass.Box.Text.Length == 0
-            ? "Leave blank to save the passwords unprotected — anyone with the file can read them."
-            : "The passwords are locked with this passphrase. Without it they can't be restored; the rest of the settings still can.";
-        _note.ForeColor = _pass.Box.Text.Length == 0 ? Theme.Warn : Theme.Sub(dark);
-        _status.Visible = Checking;
+        foreach (var (row, box, detail) in _rows)
+        {
+            box.Enabled = row.CanTick;
+            box.Checked = row.Wanted;
+            detail.Text = row.Detail;
+            detail.ForeColor = row.CheckFailed && row.Wanted ? Theme.Danger : Theme.Sub(dark);
+        }
+        _launcher.Enabled = true;
+        _launcherDetail.Text = LauncherDetail;
+        _list.Fit();
+        _notice.Text = _run.CheckNotice ?? "";
+        _notice.ForeColor = Theme.Danger;
+        _noticeRow.Visible = _run.CheckNotice != null;
+        _secrets.Visible = _run.SecretCount > 0;
+        _secrets.Text = $"Include saved passwords ({_run.SecretCount})";
+        _pass.Parent!.Visible = _run.PasswordsAsked;
+        _mismatch.Visible = _run.Mismatch;
+        var note = _run.PassphraseNote;
+        _note.Visible = _run.PasswordsAsked;
+        _note.Text = note.Text;
+        _note.ForeColor = note.Warn ? Theme.Warn : Theme.Sub(dark);
+        _status.Visible = _run.Checking;
         _status.Text = "Checking which apps can back up…";
         _status.ForeColor = Theme.Sub(dark);
-        _backUp.Enabled = !Checking && !Mismatch && (_launcher.Checked || _rows.Any(r => r.Box.Checked));
+        _backUp.Enabled = _run.CanBackUp;
         _options.PerformLayout();
+    }
+
+    /// <summary>The list, the list while it runs, or the result, as the run now stands.</summary>
+    private void ShowPhase()
+    {
+        var state = _run.State;
+        bool result = state is BackupAllRun.Phase.Saved or BackupAllRun.Phase.NotSaved;
+        if (result)
+        {
+            bool saved = state == BackupAllRun.Phase.Saved;
+            BackupResults.Show(_reader, _run.Lines, BackupResults.BackupWords, saved ? _run.Message : null, saved ? null : _run.Message);
+        }
+        _reader.Visible = result;
+        _list.Visible = !result;
+        _options.Visible = state == BackupAllRun.Phase.Choosing;
+        _backUp.Visible = !result;
+        _backUp.Enabled = false;   // UpdateState says when, on the list
+        _retry.Visible = _back.Visible = state == BackupAllRun.Phase.NotSaved;
+        _show.Visible = state == BackupAllRun.Phase.Saved;
+        _cancel.Enabled = !Busy;
+        _cancel.Text = state switch { BackupAllRun.Phase.Saved => "Done", BackupAllRun.Phase.NotSaved => "Close", _ => "Cancel" };
+        UpdateState();
     }
 
     private async Task BackUpAsync()
@@ -402,55 +404,48 @@ internal sealed class BackupAllDialog : Form
             OverwritePrompt = true,
         };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
-        var chosen = _rows.Where(r => r.Box.Checked && _probes.TryGetValue(r.Target.Id, out var p) && p.Slot != null)
-                          .Select(r => (r.Target, _probes[r.Target.Id].Slot!)).ToList();
-        bool secrets = _secrets.Checked;
-        string? pass = secrets && _pass.Box.Text.Length > 0 ? _pass.Box.Text : null;
-        _busy = true;
-        _backUp.Enabled = _cancel.Enabled = false;
-        _options.Visible = false;
-        // Per-app progress in the list itself.
-        foreach (var r in _rows) { r.Box.Enabled = false; if (r.Box.Checked) r.Detail.Text = "Waiting"; }
-        _launcher.Enabled = false;
-        if (_launcher.Checked) _launcherDetail.Text = "Waiting";
-        _list.Fit();
-        var progress = new Progress<(string Id, string Message)>(m =>
+        var going = _run.BackUpAsync(dlg.FileName, SaveAsync);
+        _pass.Box.Text = _confirm.Box.Text = "";   // the run holds it until the backup is written, Back to list or closing
+        await AttemptAsync(going);
+    }
+
+    /// <summary>Shows a run that has started, then what it came to.</summary>
+    private async Task AttemptAsync(Task going)
+    {
+        if (_run.Current is { } choices)
         {
+            // Per-app progress in the list itself.
+            foreach (var (row, box, detail) in _rows)
+            {
+                box.Enabled = false;
+                if (choices.Apps.Any(a => a.Target.Id == row.Target.Id)) detail.Text = "Waiting";
+            }
+            _launcher.Enabled = false;
+            if (choices.Launcher) _launcherDetail.Text = "Waiting";
+            _list.Fit();
+        }
+        ShowPhase();
+        await going;
+        if (_run.State == BackupAllRun.Phase.Choosing) return;   // it never started
+        Log.Write(_run.State == BackupAllRun.Phase.Saved
+            ? $"back up all: {_run.Message} ({_run.Lines.Count(l => l.State is LineState.Ok or LineState.Empty)} part(s))"
+            : $"back up all FAILED: {_run.Message}");
+        ShowPhase();
+        ActiveControl = _cancel;
+    }
+
+    /// <summary>The backup itself, off the window's thread, with each app's progress in the list.</summary>
+    private Task<List<BackupLine>> SaveAsync(BackupAllRun.Choices c)
+    {
+        IProgress<(string Id, string Message)> report = new Progress<(string Id, string Message)>(m =>
+        {
+            if (!Busy) return;   // a late one, after the result
             if (m.Id == SuiteBackup.LauncherId) _launcherDetail.Text = m.Message;
-            else if (_rows.FirstOrDefault(r => r.Target.Id == m.Id) is { Target: not null } row) row.Detail.Text = m.Message;
+            else if (_rows.FirstOrDefault(r => r.Row.Target.Id == m.Id) is { Row: not null } row) row.Detail.Text = m.Message;
             _list.Fit();
         });
-        IProgress<(string, string)> report = progress;
-        try
-        {
-            var lines = await Task.Run(() => SuiteBackup.BackUpAllAsync(chosen, _launcher.Checked, new WinLauncherPrefs(_settings),
-                new CredentialLauncherSecrets(), _version, secrets, pass, dlg.FileName, (id, msg) => report.Report((id, msg))));
-            Log.Write($"backed up {chosen.Count} app(s){(_launcher.Checked ? " + the launcher" : "")} to {Path.GetFileName(dlg.FileName)}");
-            _saved = dlg.FileName;
-            _pass.Box.Text = _confirm.Box.Text = "";
-            _list.Visible = false;
-            _reader.Visible = true;
-            BackupResults.Show(_reader, lines, BackupResults.BackupWords, $"Saved {Path.GetFileName(dlg.FileName)}");
-            _backUp.Visible = false;
-            _show.Visible = true;
-            _cancel.Text = "Done";
-            _busy = false;
-            _cancel.Enabled = true;
-            ActiveControl = _cancel;
-        }
-        catch (Exception ex)
-        {
-            Log.Write($"back up all FAILED: {ex.Message}");
-            _busy = false;
-            _cancel.Enabled = true;
-            _options.Visible = true;
-            _launcher.Enabled = true;
-            foreach (var r in _rows) r.Box.Enabled = _probes.TryGetValue(r.Target.Id, out var p) && p.Probe.State == AppProbeState.Ready;
-            UpdateState();
-            _status.Visible = true;
-            _status.Text = ex.Message;
-            _status.ForeColor = Theme.Danger;
-        }
+        return Task.Run(() => SuiteBackup.BackUpAllAsync(c.Apps, c.Launcher, new WinLauncherPrefs(_settings), new CredentialLauncherSecrets(),
+            _version, c.Passwords, c.Passphrase, c.File, (id, msg) => report.Report((id, msg))));
     }
 }
 

@@ -100,6 +100,11 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // A kept build's wait can run out while the launcher is open: re-read then. Off screen nothing is scheduled.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) { vm.refreshAtKeptExpiry() }
+        }
+
         // A removal happens in the system's uninstall flow, so re-read what's installed on resume.
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) { vm.refreshInstalledOnly() }

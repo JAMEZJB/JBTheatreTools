@@ -46,7 +46,10 @@ data class KeptBuild(
      * the app is refused meanwhile, and Update all leaves the app alone. After [AWAITING_EXPIRES_MS] the record only
      * offers "Delete the kept vX" (and still the retry, should the app turn out to be gone).
      */
-    fun awaitingNow(now: Long): Boolean = awaitingRemoval && now - savedAt < AWAITING_EXPIRES_MS
+    fun awaitingNow(now: Long): Boolean = awaitingRemoval && now < expiresAt
+
+    /** When a removal Android hasn't answered stops counting as waiting. */
+    val expiresAt: Long get() = savedAt + AWAITING_EXPIRES_MS
 
     /** Update all (and Install all) leave the app alone: a retry of exactly this version, or an answer still due. */
     fun holdsApp(now: Long): Boolean = !awaitingRemoval || awaitingNow(now)
@@ -64,6 +67,10 @@ data class KeptBuild(
 
         /** How long a removal Android never answered still counts as waiting for its answer. */
         const val AWAITING_EXPIRES_MS = 7 * 24 * 60 * 60 * 1000L
+
+        /** The next moment one of [records] stops waiting for Android's answer; null when none is waiting at [now]. */
+        fun nextExpiry(records: Collection<KeptBuild>, now: Long): Long? =
+            records.filter { it.awaitingNow(now) }.minOfOrNull { it.expiresAt }
 
         /** A plain file name in the folder itself: never empty, ".", ".." or a path. */
         fun safeFileName(name: String): Boolean =
@@ -90,7 +97,10 @@ class KeptBuildStore(
     override fun save(record: KeptBuild): Unit = synchronized(LOCK) {
         require(KeptBuild.safeFileName(record.fileName)) { "not a kept build's name" }
         dir.mkdirs()
-        for (other in load().filter { it.appId == record.appId && it.fileName != record.fileName }) forget(other, deleteBuild = true)
+        for (other in load().filter { it.appId == record.appId && it.fileName != record.fileName }) {
+            // Its record goes even when its build can't be deleted (a left-over then, for [sweep]): one record per app.
+            if (!forget(other, deleteBuild = true)) recordFile(other.fileName).delete()
+        }
         val target = recordFile(record.fileName)
         val tmp = File(dir, "${record.fileName}$SUFFIX.tmp")
         tmp.writeText(json.encodeToString(KeptBuild.serializer(), record))
@@ -108,12 +118,18 @@ class KeptBuildStore(
 
     fun forApp(appId: String): KeptBuild? = load().lastOrNull { it.appId == appId }
 
-    /** Drops [record] (and with [deleteBuild], its build file). */
-    override fun forget(record: KeptBuild, deleteBuild: Boolean): Unit = synchronized(LOCK) {
-        if (!KeptBuild.safeFileName(record.fileName)) return
-        recordFile(record.fileName).delete()
-        if (deleteBuild) File(dir, record.fileName).delete()
+    /**
+     * Drops [record] (and with [deleteBuild], its build file). True when none of it is left on disk. The build goes
+     * first: while it can't be deleted its record stays, so the build is still offered and can be deleted later.
+     */
+    override fun forget(record: KeptBuild, deleteBuild: Boolean): Boolean = synchronized(LOCK) {
+        if (!KeptBuild.safeFileName(record.fileName)) return false
+        if (deleteBuild && !gone(File(dir, record.fileName))) return false
+        gone(recordFile(record.fileName))
     }
+
+    /** [file] isn't there any more: deleted now, or already gone. */
+    private fun gone(file: File): Boolean = file.delete() || !file.exists()
 
     /** Drops the record of the build file [fileName], if there is one. */
     override fun forgetFile(fileName: String): Unit = synchronized(LOCK) {

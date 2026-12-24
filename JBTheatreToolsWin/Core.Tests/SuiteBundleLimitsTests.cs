@@ -289,7 +289,7 @@ public sealed class SuiteBundleLimitsTests : IDisposable
     }
 
     [Fact]
-    public async Task ABackupLeavesOutWhatItsOwnRestoreWouldRefuse()
+    public async Task ABackupItsOwnRestoreWouldRefuseIsNotWritten()
     {
         var small = FakeApp("small-app", new string('s', 10));
         var big = FakeApp("big-app", new string('b', 80));
@@ -300,13 +300,17 @@ public sealed class SuiteBundleLimitsTests : IDisposable
             (new BackupTarget("big", "Big", new[] { new BackupSlot("big", "v1", null, big) }), new BackupSlot("big", "v1", null, big)),
         };
         var dest = Path.Combine(_dir, "out.jbtt-backup");
-        var lines = await SuiteBackup.BackUpAllAsync(chosen, false, new FileLauncherPrefs(Path.Combine(_dir, "prefs.json")),
-            new FileLauncherSecrets(Path.Combine(_dir, "secrets.json")), "1.42.0", false, null, dest, limits: limits);
-        Assert.Equal(LineState.Ok, lines.Single(l => l.Id == "small").State);
-        var refused = lines.Single(l => l.Id == "big");
-        Assert.Equal(LineState.Failed, refused.State);
+        Task<List<BackupLine>> BackUp(IReadOnlyList<(BackupTarget, BackupSlot)> apps) =>
+            SuiteBackup.BackUpAllAsync(apps, false, new FileLauncherPrefs(Path.Combine(_dir, "prefs.json")),
+                new FileLauncherSecrets(Path.Combine(_dir, "secrets.json")), "1.42.0", false, null, dest, limits: limits);
+        var refusal = await Assert.ThrowsAsync<BackupIncompleteException>(() => BackUp(chosen));
+        var refused = Assert.Single(refusal.Lines);
+        Assert.Equal(("big", LineState.Failed), (refused.Id, refused.State));
         Assert.Contains("larger than a backup can hold", Assert.Single(refused.Detail));
+        Assert.False(File.Exists(dest));
 
+        // Without the one it can't hold, the rest is a whole backup.
+        Assert.Equal(LineState.Ok, Assert.Single(await BackUp(chosen.Take(1).ToList())).State);
         var opened = SuiteBundle.Open(dest, limits, _scratch);
         Assert.Equal(new[] { "small" }, opened.Manifest.Apps.Select(a => a.Id));
         Assert.StartsWith("s", File.ReadAllText(opened.PathOf("small.jbtt-settings")));

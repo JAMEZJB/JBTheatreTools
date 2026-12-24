@@ -25,7 +25,7 @@ final class DamagedSettingsCLITests: XCTestCase {
     }
 
     /// The verbs show lock pauses, as the command line spells them.
-    private let lockedVerbs = ["--install", "--uninstall", "--restore-all", "--self-update"]
+    private let lockedVerbs = ["--install", "--install-file", "--uninstall", "--restore-all", "--self-update"]
     /// Verbs that never change what's installed: never refused, damaged file or not.
     private let freeVerbs = ["--list", "--installed", "--releases", "--download", "--launch", "--self-check",
                              "--self-download", "--code-id", "--backup-all"]
@@ -75,7 +75,7 @@ final class DamagedSettingsCLITests: XCTestCase {
         let selfWords = "show lock is on — turn it off in JB Theatre Tools (⌘L) first."
         // The suite-wide lock in the file.
         try write("{\"schema\": 1, \"enabled\": false, \"showLock\": true, \"apps\": {}}")
-        for verb in ["--install", "--uninstall", "--restore-all"] {
+        for verb in ["--install", "--install-file", "--uninstall", "--restore-all"] {
             XCTAssertEqual(CLI.showLockRefusal(verb, launcherLock: false, claude: claude), words, verb)
         }
         XCTAssertEqual(CLI.showLockRefusal("--self-update", launcherLock: false, claude: claude), selfWords)

@@ -33,6 +33,15 @@ enum ServerAuthStore {
         return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
     }
 
+    /// True unless the Keychain says none is saved: one it won't say about is asked for (and named) by a backup, never
+    /// taken for none. Never reads the value.
+    static func savedOrUnknown() -> Bool {
+        if cachedPassphrase != nil { return true }
+        var query = baseQuery
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        return PassphraseRead.mayBeSaved(SecItemCopyMatching(query as CFDictionary, nil))
+    }
+
     /// Returns the passphrase, reading the Keychain at most once per launch once read. May trigger the OS
     /// prompt on the first call after a version update (same cdhash behaviour as the PAT). Nil when none is saved or
     /// it couldn't be read (`read()` tells the two apart).
@@ -85,6 +94,9 @@ enum PassphraseRead: Equatable {
     case none
     /// One is saved, but macOS didn't hand it over: the person denied the Keychain prompt (or the read failed).
     case denied(OSStatus)
+
+    /// Whether one may be saved, by the Keychain's answer to a search: only "no such item" is none.
+    static func mayBeSaved(_ status: OSStatus) -> Bool { status != errSecItemNotFound }
 
     /// What the Keychain's answer comes to. Only "no such item" is none saved. A saved item whose data is empty, isn't
     /// UTF-8 or isn't data at all can't be read as a passphrase: unreadable (`errSecDecode`), like one macOS wouldn't

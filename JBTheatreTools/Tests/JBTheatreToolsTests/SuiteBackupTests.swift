@@ -169,11 +169,24 @@ final class SuiteBackupTests: XCTestCase {
         SettingsCLIRun(exitCode: code, result: result, timedOut: timedOut, launchError: nil)
     }
 
+    func testAppsThatMatchNothingStopTheCommand() {
+        let here = ["dmxtools", "pdftools"]
+        XCTAssertNil(BackupAllWords.appsProblem(nil, available: here, restore: false))
+        XCTAssertNil(BackupAllWords.appsProblem(["dmxtools"], available: here, restore: false))
+        XCTAssertEqual(BackupAllWords.appsProblem(["dmxtools", "pdftool"], available: here, restore: false),
+                       "--apps names apps that aren't installed here: pdftool. Nothing was saved. No backup file was written or changed.")
+        XCTAssertEqual(BackupAllWords.appsProblem(["zz", "aa"], available: here, restore: true),
+                       "--apps names apps that aren't in this backup: aa, zz. Nothing was changed.")
+        XCTAssertEqual(BackupAllWords.appsProblem([], available: here, restore: false),
+                       "--apps needs the ids of the apps, e.g. --apps dmxtools,pdftools.")
+    }
+
     func testDescribeAnswers() {
         XCTAssertEqual(SettingsCLIClassify.describe(run(0, ["ok": true, "items": ["Settings", "Presets (3)"], "secrets": ["count": 2]])),
                        .ready(items: ["Settings", "Presets (3)"], secretCount: 2))
-        // An app too old for the flags opens its window (killed at the timeout) or exits without answering.
-        XCTAssertEqual(SettingsCLIClassify.describe(run(nil, nil, timedOut: true)), .unsupported)
+        // No answer in time may be a busy app: named, with Retry, never passed over as too old.
+        XCTAssertEqual(SettingsCLIClassify.describe(run(nil, nil, timedOut: true)), .failed(SettingsCLIClassify.noAnswer))
+        // An app too old for the flags exits without answering, or says the usage is wrong.
         XCTAssertEqual(SettingsCLIClassify.describe(run(0, nil)), .unsupported)
         XCTAssertEqual(SettingsCLIClassify.describe(run(64, ["ok": false, "code": "usage", "error": "x"])), .unsupported)
         XCTAssertEqual(SettingsCLIClassify.describe(run(1, ["ok": false, "error": "Couldn't read"])), .failed("Couldn't read"))
@@ -203,7 +216,7 @@ final class SuiteBackupTests: XCTestCase {
         let r = SettingsCLI.runBlocking(script, ["--settings-describe"], passphrase: nil, timeout: 1)
         XCTAssertTrue(r.timedOut)
         XCTAssertLessThan(Date().timeIntervalSince(started), 10)
-        XCTAssertEqual(SettingsCLIClassify.describe(r), .unsupported)
+        XCTAssertEqual(SettingsCLIClassify.describe(r), .failed(SettingsCLIClassify.noAnswer))
     }
 
     func testThePassphraseGoesOnStdinNeverTheCommandLine() throws {

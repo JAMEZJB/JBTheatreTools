@@ -28,9 +28,10 @@ public static class LauncherRestoreSave
         return map;
     }
 
-    /// <summary>Puts a <see cref="Snapshot"/> back.</summary>
+    /// <summary>Puts a <see cref="Snapshot"/> back: a field that had no value then has none again.</summary>
     public static void Revert(ILauncherPrefs prefs, Dictionary<string, JsonNode?> snapshot)
     {
-        foreach (var (name, value) in snapshot) if (value != null) prefs.Set(name, value.DeepClone());
+        foreach (var (name, value) in snapshot)
+            if (value != null) prefs.Set(name, value.DeepClone()); else prefs.Clear(name);
     }
 }

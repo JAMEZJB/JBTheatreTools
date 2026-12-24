@@ -18,7 +18,8 @@ extension CLI {
             case "--passphrase-stdin": stdinPass = true
             case "--apps":
                 i += 1
-                if i < args.count { only = Set(args[i].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }) }
+                let ids = i < args.count && !args[i].hasPrefix("--") ? args[i] : ""
+                only = Set(ids.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
             case "--catalog", "--token", "--server", "--server-pass", "--tag": i += 1
             default: if !a.hasPrefix("--"), path == nil { path = a }
             }
@@ -38,10 +39,15 @@ extension CLI {
             ?? KeychainLauncherSecrets()
         let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.0.0"
         let im = InstallManager.shared
-        let targets = SuiteBackup.targets(apps: catalog.apps, installedVersion: { im.installedVersion($0) },
+        let installed = SuiteBackup.targets(apps: catalog.apps, installedVersion: { im.installedVersion($0) },
                                           installedPath: { im.installedPath($0) })
-            .filter { only?.contains($0.id) ?? true }
-        var code: Int32 = 0
+        // A restore checks the names against the backup instead, once it is open (an app in it may not be installed here).
+        if let problem = BackupAllWords.appsProblem(only, available: cmd == "--backup-all" ? installed.map(\.id) : Array(only ?? []),
+                                                    restore: false) {
+            fputs("error: \(problem)\n", stderr)
+            return 64
+        }
+        let targets = installed.filter { only?.contains($0.id) ?? true }
         let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
         func show(_ lines: [SuiteBackupLine]) {
             for l in lines {
@@ -57,12 +63,12 @@ extension CLI {
                 }
                 print("  \(tag.padding(toLength: 8, withPad: " ", startingAt: 0)) \(l.name)")
                 for d in l.detail { print("           \(d)") }
-                if l.state == .failed { code = 1 }
             }
         }
         if cmd == "--backup-all" {
             // The apps export into a staging folder under a scratch folder of this run's own. Ctrl+C is
             // `BackupInterrupt`'s (the same on Windows): the app being backed up finishes, and no backup file is written.
+            // Nor is one when any part can't be checked or saved: each is named, and the command ends with 1.
             let scratch = FileManager.default.temporaryDirectory
                 .appendingPathComponent("jbtt-backup-cli-\(UUID().uuidString)", isDirectory: true)
             do { try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
@@ -74,6 +80,7 @@ extension CLI {
             interrupt.install()
             defer { interrupt.finish() }
             var stoppedMessage: String?
+            var code: Int32 = 0
             runBlockingBackup {
                 // The steps are SuiteBackup.backUpAllCLI's (tested with stand-ins).
                 let run = await SuiteBackup.backUpAllCLI(targets, includeLauncher: !noLauncher, interrupt: interrupt,
@@ -81,9 +88,10 @@ extension CLI {
                     backUp: { chosen in try await SuiteBackup.backUpAll(chosen, includeLauncher: !noLauncher, prefs: prefs, secrets: secrets,
                                                                          launcherVersion: version, includeSecrets: includeSecrets,
                                                                          passphrase: pass, dest: url, interrupt: interrupt) })
-                if let error = run.error { fputs("error: \(error)\n", stderr); code = 1 }
+                if let error = run.error { fputs("error: \(error)\n", stderr) }
                 else if run.stopped == nil { print("Saved \(url.path)") }
                 stoppedMessage = run.stopped
+                code = run.exitCode
                 show(run.lines)
             }
             if let stoppedMessage {
@@ -111,6 +119,10 @@ extension CLI {
         case .ended(let exitCode, let message): fputs("\(message)\n", stderr); return exitCode
         }
         let m = opened.manifest
+        if let missing = BackupAllWords.appsProblem(only, available: m.apps.map(\.id), restore: true) {
+            fputs("error: \(missing)\n", stderr)
+            return 64
+        }
         print("Backup from \(m.source["machine"] ?? "another computer") (\(m.source["os"] ?? "?")), \(m.created)")
         let launcherData = noLauncher ? nil : m.launcherFile.flatMap { try? Data(contentsOf: opened.url($0)) }
         // A wrong passphrase stops here, before any app's settings change.
@@ -577,10 +589,17 @@ extension SuiteBackup {
         var lines: [SuiteBackupLine]
         var stopped: String?
         var error: String?
+
+        /// 130 stopped by Ctrl+C · 1 something couldn't be checked or saved (no file was written) · 0 saved.
+        var exitCode: Int32 {
+            if stopped != nil { return BackupInterrupt.exitCode }
+            return error != nil || lines.contains { $0.state == .failed } ? 1 : 0
+        }
     }
 
     /// `--backup-all`'s steps: asks each of `targets` what it would save (`probe`), then backs up those that can take
-    /// part (`backUp`). A Ctrl+C (`interrupt`) while the apps are asked stops before anything is backed up, and every
+    /// part (`backUp`). When one couldn't be asked, or can't be saved, nothing is: the error and the lines name each such
+    /// part, and no file is written. An app whose version can't back up yet is listed and holds nothing up. A Ctrl+C (`interrupt`) while the apps are asked stops before anything is backed up, and every
     /// part not backed up is listed (those already asked, those not asked yet, the launcher's own settings); one during
     /// the backup is `backUp`'s to stop. The same steps as Windows (`SuiteBackup.BackUpAllCliAsync`).
     static func backUpAllCLI(_ targets: [BackupTarget], includeLauncher: Bool, interrupt: BackupInterrupt,
@@ -605,8 +624,19 @@ extension SuiteBackup {
                                                       detail: [SettingsCLIClassify.unsupportedMessage]))
                 }
             }
+            let failed = lines.filter { $0.state == .failed }
+            if !failed.isEmpty {
+                if interrupt.flag.isCancelled {
+                    throw BackupStopped(lines: BackupInterrupt.notReached(chosen.map { ($0.target.id, $0.target.name) },
+                                                                          launcher: includeLauncher), exported: 0)
+                }
+                return CLIBackupResult(lines: lines, error: "\(BackupAllWords.couldntCheck(failed)) \(BackupAllWords.cliNext)")
+            }
             lines += try await backUp(chosen)
             return CLIBackupResult(lines: lines)
+        } catch let e as BackupIncomplete {
+            lines += e.lines
+            return CLIBackupResult(lines: lines, error: "\(e.localizedDescription) \(BackupAllWords.cliNext)")
         } catch let stop as BackupStopped {
             lines += stop.lines   // after the apps that couldn't take part: those reached, then those not
             return CLIBackupResult(lines: lines, stopped: BackupInterrupt.stoppedMessage(done: stop.exported, total: total))

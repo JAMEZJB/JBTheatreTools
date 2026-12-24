@@ -130,6 +130,11 @@ object SetupPlanner {
     /**
      * [allowDevTags] false (Development builds off on this device): an entry held at a development build is skipped —
      * listed under Skipped, not installed and not held — so the preview never promises what the import won't do.
+     *
+     * [canInstall] is asked for each edition that is not installed here (app id, edition id, null = the default): false
+     * when this platform has no build of it. That slot is skipped ([unavailable] says why) before anything else is
+     * decided for it, so it never adds an app-wide hold: a hold is added only for a slot that can be installed, or is
+     * installed already.
      */
     fun build(
         profile: SetupProfile,
@@ -137,6 +142,8 @@ object SetupPlanner {
         installedKeys: Set<String>,
         supportsVariants: Boolean = true,
         allowDevTags: Boolean = true,
+        canInstall: ((appId: String, variantId: String?) -> Boolean)? = null,
+        unavailable: String = "not available here",
     ): Plan {
         val byId = catalog.associateBy { it.id }
         val toInstall = ArrayList<Install>()
@@ -163,12 +170,54 @@ object SetupPlanner {
                 skipped.add("$label ${VersionCompare.display(e.version)} — a development build (not switched on here)")
                 continue
             }
+            if (key !in installedKeys && canInstall != null && !canInstall(app.id, variant)) {
+                skipped.add("$label — $unavailable")
+                continue
+            }
             if (e.held && app.id !in hold) hold.add(app.id)
             if (key in installedKeys) { already.add(label); continue }
             toInstall.add(Install(app.id, variant, if (e.held) e.version else null, label))
         }
         return Plan(toInstall, already, skipped, hold, hold.map { id -> byId[id]?.name ?: id })
     }
+
+    /**
+     * The plan for this device: [apps] is the catalog as Android shows it and [statuses] what the last check found. Only
+     * the default edition has Android builds. An app the check found releases of but no Android build in any is skipped;
+     * one that couldn't be checked yet is left to the install itself to answer.
+     */
+    fun forAndroid(profile: SetupProfile, apps: List<CatalogApp>, statuses: List<AppStatus>, devChannel: Boolean): Plan {
+        val byId = statuses.associateBy { it.app.id }
+        return build(
+            profile,
+            apps.map { a -> CatalogEntry(a.id, a.name, a.variants.map { it.id to it.label }) },
+            installedKeys = statuses.filter { it.isInstalled }.map { it.app.id }.toSet(),
+            supportsVariants = false,
+            allowDevTags = devChannel,
+            canInstall = { id, _ -> byId[id]?.noAndroidBuild != true },
+            unavailable = "no Android build",
+        )
+    }
+
+    /**
+     * What the preview's main button does: Install (something installs), Apply (a hold or the file's list layout
+     * changes), or Close (nothing in the file can be applied: there is nothing to confirm).
+     */
+    enum class Primary { INSTALL, APPLY, CLOSE }
+
+    fun primaryAction(plan: Plan, hasLayout: Boolean): Primary = when {
+        plan.toInstall.isNotEmpty() -> Primary.INSTALL
+        plan.holdIds.isNotEmpty() || hasLayout -> Primary.APPLY
+        else -> Primary.CLOSE
+    }
+
+    /**
+     * The main button can be pressed: an install or a hold always can; with only the file's list layout to apply, it can
+     * once that option is ticked (an unticked layout is nothing to apply).
+     */
+    fun primaryEnabled(plan: Plan, hasLayout: Boolean, layoutTicked: Boolean): Boolean =
+        plan.toInstall.isNotEmpty() || plan.holdIds.isNotEmpty() || (hasLayout && layoutTicked) ||
+            primaryAction(plan, hasLayout) == Primary.CLOSE
 
     /**
      * How the preview names this platform: the desktop launchers say "machine" and "Update All"; Android says "device"
@@ -184,8 +233,14 @@ object SetupPlanner {
     /** The preview text shown before an import runs. */
     fun summary(plan: Plan, wording: Wording = Wording.DESKTOP): String {
         val sb = StringBuilder()
-        if (plan.toInstall.isEmpty()) sb.append("Nothing to install — this ${wording.device} already has every app in the file.")
-        else {
+        if (plan.toInstall.isEmpty()) {
+            // Said as it is: nothing in the file fits here (all skipped), or what fits is there already.
+            sb.append(when {
+                plan.alreadyInstalled.isEmpty() && plan.skipped.isNotEmpty() -> "Nothing in this file can be applied on this ${wording.device}."
+                plan.skipped.isNotEmpty() -> "Nothing to install — every app in the file that fits this ${wording.device} is already installed."
+                else -> "Nothing to install — this ${wording.device} already has every app in the file."
+            })
+        } else {
             sb.append("Install ${plan.toInstall.size} app${if (plan.toInstall.size == 1) "" else "s"}:")
             for (i in plan.toInstall)
                 sb.append("\n  • ").append(i.label).append(if (i.tag != null) " ${VersionCompare.display(i.tag)} (held)" else "")

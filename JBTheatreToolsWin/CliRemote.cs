@@ -115,7 +115,7 @@ public static partial class Cli
         {
             if (RefuseIfOpen(slot, appName, "install-file") is int open) return open;
             File.Copy(file, cache, overwrite: true);
-            InstallManager.VerifyLocalFile(cache, assetName, sumsPath, app.Repo, tagName);
+            var signedHash = InstallManager.VerifyLocalFile(cache, assetName, sumsPath, app.Repo, tagName);
             Console.WriteLine($"Verified {assetName} (signed sha256, {app.Repo} {tagName}).");
             // Read again after the check, right before the install, as --install does: show lock turned on, or claude.json
             // damaged, while it verified installs nothing.
@@ -126,7 +126,8 @@ public static partial class Cli
             }
             if (RefuseIfOpen(slot, appName, "install-file") is int openNow) return openNow;   // opened while it verified
             var before = InstallManager.Shared.InstalledVersion(slot);
-            var dest = InstallManager.Shared.Install(app, tagName, cache, assetName, toApplications, variant);
+            var dest = InstallManager.Shared.Install(app, tagName, cache, assetName, toApplications, variant,
+                                                     expectedSha256: signedHash);
             History.Add(app.Id, appName, ActivityHistory.ActionFor(before, tagName), before, tagName);
             Log.Write($"cli: installed {slot} {tagName} from a file{(toApplications ? " (+shortcuts)" : "")} (sha256 ok)");
             Console.WriteLine($"Installed {appName} {tagName} → {dest}");

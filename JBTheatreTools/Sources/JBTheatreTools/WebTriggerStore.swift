@@ -27,6 +27,15 @@ enum WebTriggerStore {
         return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
     }
 
+    /// True unless the Keychain says none is saved: one it won't say about is asked for (and named) by a backup, never
+    /// taken for none. Never reads the value.
+    static func savedOrUnknown() -> Bool {
+        if cachedToken != nil { return true }
+        var query = baseQuery
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        return PassphraseRead.mayBeSaved(SecItemCopyMatching(query as CFDictionary, nil))
+    }
+
     /// The token, read from the Keychain at most once per launch; nil if none is saved (or access was denied).
     static func load() -> String? {
         if let cached = cachedToken { return cached }

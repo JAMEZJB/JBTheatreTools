@@ -10,6 +10,7 @@ import Foundation
 ///   JBTheatreTools --installed            [--json]
 ///   JBTheatreTools --releases <id>        [--token X]
 ///   JBTheatreTools --install  <id>        [--tag vX.Y.Z] [--edition E] [--token X]
+///   JBTheatreTools --install-file <id> <file> --tag vX.Y.Z [--edition E] [--sums SHA256SUMS]
 ///   JBTheatreTools --download <id> --tag vX.Y.Z --asset <name> --to <folder> [--edition E] [--json]
 ///   JBTheatreTools --uninstall <id>       [--edition E]
 ///   JBTheatreTools --launch   <id>
@@ -19,7 +20,7 @@ import Foundation
 ///   JBTheatreTools --help
 enum CLI {
     static let commands: Set<String> = [
-        "--list", "--installed", "--releases", "--install", "--download", "--uninstall",
+        "--list", "--installed", "--releases", "--install", "--install-file", "--download", "--uninstall",
         "--launch", "--self-check", "--self-download", "--self-update", "--code-id", "--help", "-h",
         "--backup-all", "--restore-all",
     ]
@@ -150,7 +151,7 @@ enum CLI {
                                      claude: lockCheckClaudeFile) {
             AppLog.shared.log("cli: \(cmd) refused: \(why)")
             fputs("error: \(why)\n", stderr)
-            exit(ExitCode.showLock)
+            exit(showLockCode(for: cmd))
         }
 
         var token = ProcessInfo.processInfo.environment["GITHUB_TOKEN"]
@@ -158,6 +159,7 @@ enum CLI {
         var tag: String?
         var toApplications = false
         var json = false
+        var sums: String?
         var assetName: String?
         var toFolder: String?
         var edition: String?
@@ -173,6 +175,7 @@ enum CLI {
             case "--tag":              i += 1; tag = i < args.count ? args[i] : nil
             case "--to-applications":  toApplications = true
             case "--json":             json = true
+            case "--sums":             i += 1; sums = i < args.count ? args[i] : nil
             case "--asset":            i += 1; assetName = i < args.count ? args[i] : nil
             case "--to":               i += 1; toFolder = i < args.count ? args[i] : nil
             case "--edition":          i += 1; edition = i < args.count ? args[i] : nil
@@ -182,11 +185,11 @@ enum CLI {
             }
             i += 1
         }
-        // Only verbs that talk to GitHub need credentials. Local verbs (--installed / --uninstall /
-        // --launch / --code-id) must never touch the Keychain: a read there can raise an OS prompt that
+        // Only verbs that talk to GitHub need credentials. Local verbs (--installed / --install-file /
+        // --uninstall / --launch / --code-id) must never touch the Keychain: a read there can raise an OS prompt that
         // a headless run can't answer.
         // --self-update: the launcher's repo is public — only credentials given on the command line are used.
-        let needsAuth = !["--installed", "--uninstall", "--launch", "--code-id", "--self-update",
+        let needsAuth = !["--installed", "--install-file", "--uninstall", "--launch", "--code-id", "--self-update",
                           "--backup-all", "--restore-all"].contains(cmd)
         if needsAuth, token == nil { token = TokenStore.load() }
         AppLog.shared.registerSecret(token)
@@ -203,7 +206,7 @@ enum CLI {
         // Normalise the shared install manifest the same way the GUI does (v1.15.0 → per-variant slots),
         // so the CLI sees the same slots as the app.
         InstallManager.shared.migrateVariantSlots(catalog.apps)
-        if cmd == "--install" || cmd == "--uninstall" { InstallManager.shared.followConnectors(catalog.apps) }
+        if ["--install", "--install-file", "--uninstall"].contains(cmd) { InstallManager.shared.followConnectors(catalog.apps) }
 
         // Resolve download auth: explicit server flags win (either flag implies server mode, the URL
         // defaulting to the built-in relay); then a usable token; then the GUI-configured server mode
@@ -232,6 +235,12 @@ enum CLI {
         case "--installed":  if json { installedJSON(catalog: catalog) } else { installed(catalog: catalog) }
         case "--releases":   releases(catalog: catalog, token: token, id: positional.first)
         case "--install":    install(catalog: catalog, token: token, id: positional.first, tag: tag, edition: edition, toApplications: toApplications)
+        case "--install-file":
+            let outcome = installFile(catalog: catalog,
+                                      options: InstallFileOptions(positional: positional, tag: tag, sums: sums, edition: edition,
+                                                                  toApplications: toApplications),
+                                      steps: .live)
+            exit(outcome.message.map { fail(outcome.code, $0) } ?? outcome.code)
         case "--download":
             exit(download(catalog: catalog, token: token, id: positional.first, tag: tag, assetName: assetName,
                           folder: toFolder, edition: edition, json: json))
@@ -501,7 +510,7 @@ enum CLI {
                 AppLog.shared.log("cli: installed \(slot) \(rel.tagName)\(toApplications ? " (Applications)" : "")\(verification == .verified ? " (sha256 ok)" : " (unverified)")")
                 print("Installed \(appName) \(rel.tagName) → \(dest.path)")
             } catch InstallError.appRunning {   // opened while it downloaded: install() never replaces a running app
-                exit(fail(ExitCode.appOpen, "\(appName) is open. Close it, then run this again (the command line never closes an open app)."))
+                exit(fail(ExitCode.appOpen, appOpenMessage(appName)))
             } catch { exit(failed(error)) }
         }
     }
@@ -512,9 +521,22 @@ enum CLI {
         static let download: Int32 = 5, rejected: Int32 = 6
         /// The app is open: the command line never installs over or removes it (the window asks first; nobody can here).
         static let appOpen: Int32 = 9
+        /// Another launcher window or command kept the install lock (--install-file): retry later.
+        static let busy: Int32 = 8
         /// Show lock is on, or claude.json is damaged (which counts as show lock on): 1, as show lock has always exited
-        /// here (`showLockRefusal`).
+        /// here (`showLockRefusal`), except for --install-file (`showLockCode`).
         static let showLock: Int32 = 1
+        /// The same refusal of --install-file: 7, as on Windows, where another program already reads it.
+        static let showLockInstallFile: Int32 = 7
+    }
+
+    /// The exit code show lock gives `cmd`.
+    static func showLockCode(for cmd: String) -> Int32 {
+        cmd == "--install-file" ? ExitCode.showLockInstallFile : ExitCode.showLock
+    }
+
+    static func appOpenMessage(_ appName: String) -> String {
+        "\(appName) is open. Close it, then run this again (the command line never closes an open app)."
     }
 
     /// The claude.json every show lock check in a command reads: the backup harness's test home has its own (the real one
@@ -526,13 +548,13 @@ enum CLI {
     }
 
     /// The verbs show lock pauses: they install, update or remove an app, update this launcher, or restore settings.
-    static let showLockedVerbs: Set<String> = ["--install", "--uninstall", "--restore-all", "--self-update"]
+    static let showLockedVerbs: Set<String> = ["--install", "--install-file", "--uninstall", "--restore-all", "--self-update"]
 
     /// The refusal while claude.json is damaged (docs/settings-file-lock.md, "Reading claude.json"): every app's show
     /// lock counts as on, so every show-locked verb is refused for every app until the file is replaced.
     static let damagedSettingsRefusal = "Claude's settings file is damaged, so show lock is treated as on. Open the launcher and use Replace Damaged File."
 
-    /// Why `cmd` is refused under show lock (exit `ExitCode.showLock`), or nil when it may go ahead: the launcher's own
+    /// Why `cmd` is refused under show lock (exit `showLockCode(for:)`), or nil when it may go ahead: the launcher's own
     /// lock (`launcherLock`), the suite-wide one in claude.json, or a damaged claude.json (fail closed). An app's own show
     /// lock doesn't stop the command line, as it doesn't stop that app's row in the window: it only leaves the app out of
     /// Update All and automatic updates, which the command line doesn't have. Other verbs are never refused here.
@@ -555,11 +577,11 @@ enum CLI {
     private static func refuseIfOpen(_ slot: String, _ appName: String, _ doing: String) {
         guard InstallManager.shared.runningInstance(slot) != nil else { return }
         AppLog.shared.log("cli: \(doing) \(slot) refused — it's open")
-        exit(fail(ExitCode.appOpen, "\(appName) is open. Close it, then run this again (the command line never closes an open app)."))
+        exit(fail(ExitCode.appOpen, appOpenMessage(appName)))
     }
 
     /// One "error: …" line on stderr; returns the exit code.
-    private static func fail(_ code: Int32, _ message: String) -> Int32 {
+    static func fail(_ code: Int32, _ message: String) -> Int32 {
         let line = message.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " ")
         fputs("error: \(line)\n", stderr)
         return code
@@ -579,12 +601,15 @@ enum CLI {
         return ExitCode.failed
     }
 
+    /// The exit code of a failed --download or --install-file.
     static func exitCode(for error: Error) -> Int32 {
         switch error {
         case ReleaseDownload.Failure.missingFile: return ExitCode.download
         case ReleaseDownload.Failure.badAssetName: return ExitCode.usage
-        case is ReleaseDownload.Failure, is Minisign.VerifyError, is DownloadLimits.TooLarge:
+        case is ReleaseDownload.Failure, is Minisign.VerifyError, is DownloadLimits.TooLarge, is InstallFileRejected,
+             InstallError.changedAfterVerify, InstallError.noAppInZip:
             return ExitCode.rejected
+        case is SupportLock.Busy: return ExitCode.busy
         case GitHubError.unauthorized, GitHubError.needsPassphrase, GitHubError.notAccessible: return ExitCode.noAccess
         case GitHubError.noRelease, GitHubError.assetNotFound: return ExitCode.notFound
         case is GitHubError, is URLError: return ExitCode.download
@@ -594,7 +619,7 @@ enum CLI {
 
     /// --download <id> --tag vX.Y.Z --asset <name> --to <folder> [--json]: fetches one build of a release (any
     /// platform's, e.g. a Windows exe from this Mac) with SHA256SUMS + SHA256SUMS.minisig into <folder>, verified as
-    /// --install-file will check them, for a PC without internet. Uses this launcher's saved credentials (never printed).
+    /// --install-file will check them, for a computer without internet. Uses this launcher's saved credentials (never printed).
     private static func download(catalog: Catalog, token: String?, id: String?, tag: String?, assetName: String?,
                                  folder: String?, edition: String?, json: Bool) -> Int32 {
         let usage = "usage: --download <id> --tag vX.Y.Z --asset <file name> --to <folder> [--edition <edition>] [--json]"
@@ -636,7 +661,7 @@ enum CLI {
                 }
                 let files = [asset] + [ReleaseDownload.sumsName, ReleaseDownload.sigName].compactMap { n in rel.assets.first { $0.name == n } }
                 guard files.count == 3 else {
-                    code = fail(ExitCode.rejected, "\(app.name) \(rel.tagName) isn't signed (no SHA256SUMS + SHA256SUMS.minisig), so a PC can't check it.")
+                    code = fail(ExitCode.rejected, "\(app.name) \(rel.tagName) isn't signed (no SHA256SUMS + SHA256SUMS.minisig), so another computer can't check it.")
                     return
                 }
                 if !json { print("Downloading \(asset.name) (\(byteString(asset.size))) @ \(rel.tagName)…") }
@@ -793,15 +818,20 @@ enum CLI {
           --installed            Show locally installed apps (--json: by catalog id, with this launcher's version)
           --releases  <id>       List all available versions of an app
           --install   <id>       Download & install (latest, or --tag vX.Y.Z for an older one)
+          --install-file <id> <file> --tag vX.Y.Z
+                                 Install a build already on this Mac. The release's SHA256SUMS and
+                                 SHA256SUMS.minisig must sit next to it (or pass --sums <path>); they're
+                                 checked against the suite key, so an altered or wrong file is refused.
           --download  <id> --tag vX.Y.Z --asset <file name> --to <folder>
                                  Fetch one build of a release (any platform's) with its SHA256SUMS and
-                                 SHA256SUMS.minisig into <folder>, verified, for a PC without internet
+                                 SHA256SUMS.minisig into <folder>, verified, for a computer without internet
                                  (it installs them with --install-file). --json: path, sums, sig, size, sha256
           --uninstall <id>       Remove an installed app
           --launch    <id>       Launch an installed app
           --self-check           Check whether a newer launcher release exists
           --self-update          Update this launcher in place (verified; the next start runs it)
           --backup-all  <file>   Back up every installed app's settings (+ this launcher's) into one file
+                                 (all of them, or no file: one that can't be saved is named)
           --restore-all <file>   Restore them from that file (installed apps only; quit each app first)
           --help                 This help
 
@@ -811,10 +841,13 @@ enum CLI {
                  --server-pass <p>   Suite passphrase for --server (else the saved Keychain one, which goes only
                                      to the configured download server; without one, the download server gives
                                      full releases only)
-                 --tag <vX.Y.Z>      Install a specific release (with --install)
-                 --to-applications   Install into the Applications folder (with --install)
+                 --tag <vX.Y.Z>      Install a specific release (with --install); the release the file came from
+                                     (with --install-file)
+                 --to-applications   Install into the Applications folder (with --install, --install-file)
                  --edition <e>       An app's Light or Full edition (light / full; default: its first) — with
-                                     --install, --uninstall and --download
+                                     --install, --install-file, --uninstall and --download
+                 --sums <path>       The release's SHA256SUMS, when it isn't next to the file (with
+                                     --install-file); its SHA256SUMS.minisig must be beside it
                  --catalog <path>    Use a specific catalog.json. Its download server must be https (plain http
                                      only to this computer), and it never gets the saved passphrase:
                                      --catalog x.json --server-pass P sends P to the https server x.json names
@@ -830,19 +863,26 @@ enum CLI {
 
         Exit codes (--download): 0 ok · 1 failed · 2 usage · 3 no access · 4 not found
                     5 download failed (retry; also when the download server is busy) · 6 verification failed
-                    9 the app is open (--install and --uninstall never close it: close it, then retry).
+                    9 the app is open (--install, --install-file and --uninstall never close it: close it, then
+                    retry).
                     Every network command: 2 when a server address is refused (plain http to another
                     computer), 5 when the download server is busy (--list stops asking and marks the
                     rest "busy"), 6 when a file is bigger than its release lists (--install,
                     --self-download, --self-update, --download). Errors are one line on stderr, "error: ".
+        Exit codes (--install-file): 0 ok · 1 failed · 2 usage · 4 no such file, or no macOS build
+                    6 verification failed / wrong file · 7 show lock on (the other commands exit 1 for it)
+                    8 busy (another install) — retry · 9 the app is open — close it, retry
         Exit codes (--restore-all): 0 done (an app not installed here is SKIPPED, whatever its part of the backup
                     holds) · 1 an installed app failed (its part can't be read, or its restore failed), or show
                     lock is on · 2 the passphrase is wrong or needed · 4 the backup can't be opened · 5 an app was
-                    open (close it, retry) · 64 no file given · 130 stopped by Ctrl+C: the app being restored
+                    open (close it, retry) · 64 no file given, or --apps names an app not in the backup · 130 stopped by Ctrl+C: the app being restored
                     finishes, the rest are not touched; a second Ctrl+C while the backup is still being opened
                     stops at once; a second Ctrl+C stops an app whose restore has run 30 s or more (its settings
                     may be only partly restored)
-        Exit codes (--backup-all): 0 saved · 1 an app failed, or nothing could be saved · 64 no file given ·
+        Exit codes (--backup-all): 0 saved (an app whose version can't back up yet is NOT YET, and left out) ·
+                    1 nothing saved: an app, the launcher's settings or a saved password couldn't be read or
+                    saved. Each is named, and no backup file is written or changed: try again, or leave it out
+                    (--apps, --no-launcher, or no --include-passwords) · 64 no file given, or --apps names an app not installed ·
                     130 stopped by Ctrl+C: the app being backed up finishes, the rest are skipped and no backup
                     file is written; a second Ctrl+C stops at once (the unfinished backup is removed)
         """)

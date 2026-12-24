@@ -124,7 +124,7 @@ and `--self-update`, with the launcher's own lock off, so a lock turned on in St
 the background still stops an install or update that is already downloading. An app's own `showLock` doesn't: it only
 leaves that app out of Update All and automatic updates (and out of one already running: it is asked again before each
 download and each install). `--install` reads the lock before the download and again right before it installs, as
-`--self-update` does.
+`--self-update` does; `--install-file` reads it before it starts and again once the file is verified.
 
 ## Files
 

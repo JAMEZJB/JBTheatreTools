@@ -59,9 +59,9 @@ final class BundleBudget {
 
     /// Making a backup: admits one more file of `size` bytes, or says why it can't go in. Nil = admitted.
     func fits(_ size: Int64, fileLimit: Int64) -> String? {
-        if files >= limits.entries { return "The backup can't hold more than \(limits.entries) files, so it was left out." }
-        if size > fileLimit { return "Its settings are larger than a backup can hold (\(ByteSize.format(fileLimit))), so they were left out." }
-        if size > declaredLeft { return "The backup is full (\(ByteSize.format(limits.totalBytes))), so its settings were left out." }
+        if files >= limits.entries { return "The backup can't hold more than \(limits.entries) files." }
+        if size > fileLimit { return "Its settings are larger than a backup can hold (\(ByteSize.format(fileLimit)))." }
+        if size > declaredLeft { return "The backup is full (\(ByteSize.format(limits.totalBytes)))." }
         files += 1
         declaredLeft -= max(0, size)
         return nil

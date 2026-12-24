@@ -127,33 +127,84 @@ final class FilePrefs: LauncherPrefs {
     }
 }
 
+/// Some of what was asked for couldn't be saved, so no backup file was written or replaced (a file already at that path
+/// is as it was). Thrown by `SuiteBackup.backUpAll`. The same on Windows (`BackupIncompleteException`).
+struct BackupIncomplete: LocalizedError {
+    /// A line for each part that couldn't be saved, with the reason.
+    let lines: [SuiteBackupLine]
+    /// Everything but the launcher's saved passwords could have been saved.
+    let passwordsOnly: Bool
+    var errorDescription: String? { BackupAllWords.couldntSave(lines) }
+}
+
+/// What Back up all says when something couldn't be checked or saved. The same words on Windows (`BackupAllWords` in
+/// BackupAllRun.cs).
+enum BackupAllWords {
+    static let nothingSaved = "Nothing was saved."
+    static let fileUntouched = "No backup file was written or changed."
+    /// The window: how to save the rest when only passwords couldn't be read.
+    static let withoutPasswords = "To save everything else, go back and untick Include saved passwords."
+    /// The command line: how to go on.
+    static let cliNext = "Try again, or leave out what can't be saved: --apps names the apps to back up, --no-launcher leaves out "
+        + "the launcher's own settings, and without --include-passwords no passwords are read."
+    /// After Back to list: the passphrase isn't kept, and passwords are never saved unprotected because of that.
+    static let passphraseAgain = "Enter the passphrase again, or untick Include saved passwords."
+
+    /// The window's notice, next to Retry.
+    static func checkNotice(_ names: [String]) -> String {
+        "Couldn't check: \(names.joined(separator: ", ")). Retry, or untick to leave out."
+    }
+    static func couldntCheck(_ lines: [SuiteBackupLine]) -> String {
+        "\(nothingSaved) Couldn't check: \(lines.map(\.name).joined(separator: ", ")). \(fileUntouched)"
+    }
+    static func couldntSave(_ lines: [SuiteBackupLine]) -> String {
+        "\(nothingSaved) Couldn't save: \(lines.map(\.name).joined(separator: ", ")). \(fileUntouched)"
+    }
+
+    /// What's wrong with `--apps`, or nil. A name that matches nothing would leave that app out without a word, and an
+    /// `--apps` with no names would mean every app, so both stop the command before it does anything. `named` nil: no
+    /// `--apps`. `available`: the apps installed here, or those in the backup.
+    static func appsProblem(_ named: Set<String>?, available: [String], restore: Bool) -> String? {
+        guard let named else { return nil }
+        if named.isEmpty { return "--apps needs the ids of the apps, e.g. --apps dmxtools,pdftools." }
+        let unknown = named.subtracting(available).sorted()
+        if unknown.isEmpty { return nil }
+        return "--apps names \(restore ? "apps that aren't in this backup" : "apps that aren't installed here"): "
+            + "\(unknown.joined(separator: ", ")). " + (restore ? "Nothing was changed." : "\(nothingSaved) \(fileUntouched)")
+    }
+}
+
 /// The launcher's saved passwords: the download passphrase, the GitHub token and the web trigger's token. Names only until the user ticks
 /// "Include saved passwords" — only then is a value read.
 protocol LauncherSecrets {
     /// Every password saved on this computer, by name, with its plain label. Never reads a value.
     func present() -> [(name: String, label: String)]
+    /// `present`, and those the Keychain wouldn't say: so passwords are offered, and one that can't be read is named when
+    /// they are asked for. Never reads a value.
+    func savedOrUnknown() -> [(name: String, label: String)]
     func read() -> [String: String]
     func write(_ values: [String: String]) throws
-    /// The values, and a line for each saved password that couldn't be read (so a backup says so, never silently leaves
-    /// it out).
+    /// The values, and a line for each saved password that couldn't be read (a backup that asked for them isn't written
+    /// then, and says so).
     func readAll() -> (values: [String: String], unread: [String])
 }
 
 extension LauncherSecrets {
+    func savedOrUnknown() -> [(name: String, label: String)] { present() }
     func readAll() -> (values: [String: String], unread: [String]) { (read(), []) }
 }
 
 struct KeychainLauncherSecrets: LauncherSecrets {
-    static let passphraseUnread = "The launcher's saved passphrase couldn't be read, so it isn't in this backup."
-    static let tokenUnread = "The launcher's saved GitHub token couldn't be read, so it isn't in this backup."
-    static let webTriggerUnread = "The launcher's saved web trigger token couldn't be read, so it isn't in this backup."
+    static let passphraseUnread = "The launcher's saved passphrase couldn't be read."
+    static let tokenUnread = "The launcher's saved GitHub token couldn't be read."
+    static let webTriggerUnread = "The launcher's saved web trigger token couldn't be read."
 
     /// The download passphrase as the window's `PassphraseAccess` already read it, so a backup never raises a second
     /// Keychain prompt (nor one after a refusal this session); nil: read here, once (the command line).
     var download: PassphraseRead?
 
     /// For a window backup with passwords: the download passphrase is read now, through the window's `access`.
-    static func window(_ access: PassphraseAccess, saved: () -> Bool = { ServerAuthStore.exists() }) -> KeychainLauncherSecrets {
+    static func window(_ access: PassphraseAccess, saved: () -> Bool = { ServerAuthStore.savedOrUnknown() }) -> KeychainLauncherSecrets {
         KeychainLauncherSecrets(download: downloadRead(access, saved: saved()))
     }
 
@@ -180,13 +231,18 @@ struct KeychainLauncherSecrets: LauncherSecrets {
         if WebTriggerStore.exists() { out.append(("webTriggerToken", "Web trigger token")) }
         return out
     }
+    func savedOrUnknown() -> [(name: String, label: String)] {
+        let saved: [String: () -> Bool] = ["downloadPassphrase": ServerAuthStore.savedOrUnknown, "githubToken": TokenStore.savedOrUnknown,
+                                           "webTriggerToken": WebTriggerStore.savedOrUnknown]
+        return LauncherSettings.secretLabels.filter { saved[$0.name]?() == true }
+    }
     func read() -> [String: String] { readAll().values }
 
     func readAll() -> (values: [String: String], unread: [String]) {
-        Self.readAll(download: download, keychain: { ServerAuthStore.exists() ? ServerAuthStore.read() : .none }, others: {
-            Self.saved([SavedSecret(name: "githubToken", unread: Self.tokenUnread, exists: TokenStore.exists, load: TokenStore.load),
+        Self.readAll(download: download, keychain: { ServerAuthStore.savedOrUnknown() ? ServerAuthStore.read() : .none }, others: {
+            Self.saved([SavedSecret(name: "githubToken", unread: Self.tokenUnread, exists: TokenStore.savedOrUnknown, load: TokenStore.load),
                         SavedSecret(name: "webTriggerToken", unread: Self.webTriggerUnread,
-                                    exists: WebTriggerStore.exists, load: WebTriggerStore.load)])
+                                    exists: WebTriggerStore.savedOrUnknown, load: WebTriggerStore.load)])
         })
     }
 
@@ -194,7 +250,7 @@ struct KeychainLauncherSecrets: LauncherSecrets {
     /// macOS didn't hand it over, or it holds nothing usable).
     struct SavedSecret {
         let name: String
-        /// The line a backup carries when it is saved but couldn't be read.
+        /// The line a backup's result carries when it is saved but couldn't be read.
         let unread: String
         let exists: () -> Bool
         let load: () -> String?
@@ -232,17 +288,27 @@ struct KeychainLauncherSecrets: LauncherSecrets {
     }
 }
 
-/// Passwords held in a JSON file (tests and the command line's test home only).
+/// Passwords held in a JSON file (tests and the command line's test home only). A name whose value isn't text stands for
+/// a password that is saved but can't be read.
 final class FileLauncherSecrets: LauncherSecrets {
     let url: URL
     init(url: URL) { self.url = url }
-    private var values: [String: String] {
-        ((try? Data(contentsOf: url)).flatMap(SuiteBackup.jsonObject) as? [String: String]) ?? [:]
-    }
+    private var file: [String: Any] { (try? Data(contentsOf: url)).flatMap(SuiteBackup.jsonObject) ?? [:] }
+    private var values: [String: String] { file.compactMapValues { $0 as? String } }
     func present() -> [(name: String, label: String)] {
         LauncherSettings.secretLabels.filter { values[$0.name]?.isEmpty == false }
     }
+    func savedOrUnknown() -> [(name: String, label: String)] {
+        let file = self.file
+        return LauncherSettings.secretLabels.filter { file[$0.name] != nil && (file[$0.name] as? String)?.isEmpty != true }
+    }
     func read() -> [String: String] { values }
+    func readAll() -> (values: [String: String], unread: [String]) {
+        let lines = ["downloadPassphrase": KeychainLauncherSecrets.passphraseUnread, "githubToken": KeychainLauncherSecrets.tokenUnread,
+                     "webTriggerToken": KeychainLauncherSecrets.webTriggerUnread]
+        let file = self.file
+        return (values, LauncherSettings.secretLabels.filter { file[$0.name] != nil && !(file[$0.name] is String) }.compactMap { lines[$0.name] })
+    }
     func write(_ new: [String: String]) throws {
         var v = values
         for (k, x) in new { v[k] = x }
@@ -350,7 +416,8 @@ enum LauncherSettings {
                            passphrase: passphrase, rounds: rounds).doc
     }
 
-    /// `document`, and a line for each saved password that couldn't be read (left out of it).
+    /// `document`, and a line for each saved password that was asked for but couldn't be read (left out of it, so it must
+    /// not be saved as if it were whole).
     static func documentNoting(prefs: LauncherPrefs, secrets: LauncherSecrets, version: String, includeSecrets: Bool,
                                passphrase: String?, rounds: Int = SettingsSeal.pbkdf2Rounds) throws -> (doc: [String: Any], unread: [String]) {
         let present = secrets.present()
@@ -364,8 +431,8 @@ enum LauncherSettings {
             "secret_slots": present.map { ["id": "store:launcher:\($0.name)", "label": $0.label] },
             "secrets": NSNull(),
         ]
-        if includeSecrets, !present.isEmpty {
-            let wanted = Set(present.map(\.name))
+        if includeSecrets {
+            let wanted = Set(secretLabels.map(\.name))
             var values: [String: String] = [:]
             let read = secrets.readAll()
             unread = read.unread
@@ -866,6 +933,7 @@ enum AppExportOutcome: Equatable {
 
 enum SettingsCLIClassify {
     static let unsupportedMessage = "This app's version can't back up its settings yet \u{2014} update it."
+    static let noAnswer = "It didn't answer in time. It may be busy, or too old to back up its settings: try again, or update it."
     static let stoppedExport = "Stopped (Ctrl+C) while it was still running."
     static let stoppedImport = "Stopped (Ctrl+C) while it was still running: its settings may be only partly restored. Restore it again."
 
@@ -881,6 +949,8 @@ enum SettingsCLIClassify {
             return .ready(items: items, secretCount: count)
         }
         if let e = r.launchError { return .failed("It couldn't be started (\(e)).") }
+        // No answer in time isn't "too old": it may be busy, so it is named and can be tried again, never passed over.
+        if r.timedOut && r.result == nil { return .failed(noAnswer) }
         if looksUnsupported(r) { return .unsupported }
         return .failed(r.message ?? "It stopped with an error (\(r.exitCode.map(String.init) ?? "?")).")
     }
@@ -968,7 +1038,8 @@ extension SuiteBackup {
         }
     }
 
-    /// Asks each installed edition in turn (Full first) until one answers; the one that did is the one used.
+    /// Asks each installed edition in turn (Full first) until one answers; the one that did is the one used. When none
+    /// does, a check that failed counts over one that is only too old: it may work on Retry, so it isn't passed over.
     static func probe(_ target: BackupTarget, child: RunningChild? = nil) async -> (slot: BackupSlot?, probe: AppBackupProbe) {
         var last: AppBackupProbe = .unsupported
         for slot in target.slots {
@@ -976,6 +1047,7 @@ extension SuiteBackup {
                                           child: child)
             let p = SettingsCLIClassify.describe(r)
             if case .ready = p { return (slot, p) }
+            if case .failed = last { continue }
             last = p
         }
         return (nil, last)
@@ -995,7 +1067,9 @@ struct SuiteBackupLine: Identifiable, Equatable {
 
 extension SuiteBackup {
     /// Runs every chosen app's export into one bundle at `dest`, plus the launcher's own settings when asked.
-    /// Returns a line per app; throws only when nothing at all could be saved or the file can't be written.
+    /// Returns a line per app. A backup is whole or not written at all: when any app or the launcher's part can't be
+    /// saved, or passwords were asked for and one couldn't be read, no file is written or replaced and `BackupIncomplete`
+    /// names each such part (the rest are still tried, so all are named at once).
     /// `interrupt` (the command line's Ctrl+C): the staging folder goes under its folder, each app runs as its running
     /// child, and once it is cancelled the app being backed up finishes, nothing else runs, no backup file is written
     /// and `BackupStopped` is thrown (the staging folder is removed either way).
@@ -1036,7 +1110,7 @@ extension SuiteBackup {
                 // Asked for a passphrase but the app wrote its passwords in plain text: never keep that file.
                 try? fm.removeItem(at: staging.appendingPathComponent(file))
                 lines.append(SuiteBackupLine(id: target.id, name: target.name, state: .failed,
-                                             detail: ["It didn't protect its passwords with the passphrase, so it was left out. Update it, or back up without passwords."]))
+                                             detail: ["It didn't protect its passwords with the passphrase, so it wasn't saved. Update it, or back up without passwords."]))
             case .ok(let n, let prot, let empty):
                 if let refusal = sizeRefusal(staging.appendingPathComponent(file), budget: budget, limits: limits) {
                     try? fm.removeItem(at: staging.appendingPathComponent(file))
@@ -1049,8 +1123,9 @@ extension SuiteBackup {
                 lines.append(SuiteBackupLine(id: target.id, name: target.name, state: empty ? .empty : .ok, detail: note))
             case .unsupported:
                 try? fm.removeItem(at: staging.appendingPathComponent(file))
-                lines.append(SuiteBackupLine(id: target.id, name: target.name, state: .unsupported,
-                                             detail: [SettingsCLIClassify.unsupportedMessage]))
+                // It answered when it was asked what it would save, so no answer now is a failure, not an old version.
+                lines.append(SuiteBackupLine(id: target.id, name: target.name, state: .failed,
+                                             detail: [r.timedOut ? "It took too long to answer." : "It didn't save its settings."]))
             case .failed(let m):
                 try? fm.removeItem(at: staging.appendingPathComponent(file))
                 lines.append(SuiteBackupLine(id: target.id, name: target.name, state: .failed, detail: [m]))
@@ -1058,33 +1133,43 @@ extension SuiteBackup {
         }
         if interrupt?.flag.isCancelled == true { throw stopped(after: chosen.count) }
         var launcherFileName: String?
+        var unreadPasswords = false
         if includeLauncher {
             progress(launcherId, "Backing up\u{2026}")
             do {
                 let (doc, unread) = try LauncherSettings.documentNoting(prefs: prefs, secrets: secrets, version: launcherVersion,
                                                                         includeSecrets: includeSecrets, passphrase: pass)
-                let data = try jsonData(doc)
-                if let refusal = budget.fits(Int64(data.count), fileLimit: limits.memberBytes) { throw Failure.other(refusal) }
-                try atomicWrite(data, to: staging.appendingPathComponent(launcherFile))
-                launcherFileName = launcherFile
-                let n = ((doc["secrets"] as? [String: Any])?["count"] as? NSNumber)?.intValue ?? 0
-                // A saved password that couldn't be read is said, never silently left out.
-                lines.append(SuiteBackupLine(id: launcherId, name: launcherName, state: unread.isEmpty ? .ok : .attention,
-                                             detail: (n == 0 ? [] : ["\(n) saved password\(n == 1 ? "" : "s")"
-                                                                     + (pass != nil ? ", locked with the passphrase" : ", not protected")])
-                                                + unread))
+                if !unread.isEmpty {
+                    unreadPasswords = true
+                    lines.append(SuiteBackupLine(id: launcherId, name: launcherName, state: .failed, detail: unread))
+                } else {
+                    let data = try jsonData(doc)
+                    if let refusal = budget.fits(Int64(data.count), fileLimit: limits.memberBytes) { throw Failure.other(refusal) }
+                    try atomicWrite(data, to: staging.appendingPathComponent(launcherFile))
+                    launcherFileName = launcherFile
+                    let n = ((doc["secrets"] as? [String: Any])?["count"] as? NSNumber)?.intValue ?? 0
+                    lines.append(SuiteBackupLine(id: launcherId, name: launcherName, state: .ok,
+                                                 detail: n == 0 ? [] : ["\(n) saved password\(n == 1 ? "" : "s")"
+                                                                        + (pass != nil ? ", locked with the passphrase" : ", not protected")]))
+                }
             } catch {
                 lines.append(SuiteBackupLine(id: launcherId, name: launcherName, state: .failed, detail: [error.localizedDescription]))
             }
         }
+        let failed = lines.filter { $0.state == .failed }
+        if !failed.isEmpty {
+            // Never a partial backup: the file isn't written, and one already there stays as it is.
+            if interrupt?.flag.isCancelled == true { throw BackupStopped(lines: lines, exported: exported) }
+            throw BackupIncomplete(lines: failed, passwordsOnly: unreadPasswords && failed.count == 1)
+        }
         guard !entries.isEmpty || launcherFileName != nil else {
-            throw Failure.other("Nothing could be backed up, so no file was saved.")
+            throw Failure.other("There was nothing to back up. No backup file was written.")
         }
         let manifest = SuiteBundleManifest(created: isoNow(), source: source(), launcherVersion: launcherVersion,
                                            apps: entries, launcherFile: launcherFileName)
         let manifestData = try jsonData(manifest.json)
         guard manifestData.count <= limits.manifestBytes else {
-            throw Failure.other("The backup's list of apps is too long to save, so no file was saved.")
+            throw Failure.other("The backup's list of apps is too long to save. No backup file was written.")
         }
         try atomicWrite(manifestData, to: staging.appendingPathComponent(manifestFile))
         progress("", "Saving the backup\u{2026}")
@@ -1098,7 +1183,7 @@ extension SuiteBackup {
     /// Why an app's exported settings file can't go into the backup (missing, or over a limit); nil = it fits.
     private static func sizeRefusal(_ url: URL, budget: BundleBudget, limits: BundleLimits) -> String? {
         guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber else {
-            return "It didn't save a settings file, so it was left out."
+            return "It didn't save a settings file."
         }
         return budget.fits(size.int64Value, fileLimit: limits.memberBytes)
     }

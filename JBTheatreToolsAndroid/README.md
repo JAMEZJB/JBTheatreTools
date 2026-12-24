@@ -26,7 +26,8 @@ The version comes from [`launcher.properties`](launcher.properties) and is the s
 - **Updates** — what has an update, with per-app progress, and a pinned **Update all**.
 - **About** — Appearance (Light / Dark / System), the download settings, show lock, automatic checks and
   update notifications, setup export / import, storage (with Clear download cache), recent activity,
-  Share diagnostics, the log, and the credit line.
+  Share diagnostics (a short summary, with no log lines), Copy detailed log (adds the recent log lines),
+  the log itself, and the credit line.
 
 The Apps tab has a search field and an All / Installed / Updates / Not installed filter. A tile's actions
 also offer its release notes (newest first, with dates), its details (version, install date, size,

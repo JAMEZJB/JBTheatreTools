@@ -17,7 +17,8 @@ class KeptLedger(
     interface Store {
         fun save(record: KeptBuild)
         fun load(): List<KeptBuild>
-        fun forget(record: KeptBuild, deleteBuild: Boolean)
+        /** True when nothing of [record] (nor, with [deleteBuild], its build) is left. */
+        fun forget(record: KeptBuild, deleteBuild: Boolean): Boolean
         fun forgetFile(fileName: String)
     }
 
@@ -99,12 +100,27 @@ class KeptLedger(
     /**
      * Deletes a kept build and its record, whatever it awaits: the person's Delete of a retry (the app is already gone,
      * so there is no dialog left to answer). A delete that depends on the device goes through [settle] or
-     * [discardIfAwaiting] instead.
+     * [discardIfAwaiting] instead. False when the disk refused: the record is still there, so it can be tried again.
      */
-    fun discard(record: KeptBuild): Unit = synchronized(lock) {
-        runCatching { store.forget(record, deleteBuild = true) }
+    fun discard(record: KeptBuild): Boolean = synchronized(lock) {
+        val deleted = runCatching { store.forget(record, deleteBuild = true) }
+            .onFailure { log("reinstall ${record.appId}: ${it.javaClass.simpleName}: ${it.message}") }
+            .getOrDefault(false)
+        if (!deleted) {
+            log("reinstall ${record.appId}: kept build ${record.fileName} couldn't be deleted; it stays")
+            return false
+        }
         unsaved[record.appId]?.takeIf { it.fileName == record.fileName }?.let { unsaved.remove(record.appId, it) }
-        Unit
+        true
+    }
+
+    /** How the warning's Delete ended ([discardIfAwaiting]). */
+    enum class Delete {
+        DELETED,
+        /** Nothing was touched: the answer had come, or the app had gone. */
+        CHANGED,
+        /** The disk refused: the build and its record are still there. */
+        FAILED,
     }
 
     /** A removal that was awaiting Android's answer has happened: the kept build is now an ordinary retry. */
@@ -116,17 +132,16 @@ class KeptLedger(
 
     /**
      * The warning's Delete: [record]'s build and record are deleted only if, at that moment and under the lock, its
-     * record is still on disk awaiting Android's answer AND [isInstalled] says the app is still there. True when it was
-     * deleted. A re-read that turns the record into a retry ([settle]) or a late answer that drops it ([dropAwaiting])
+     * record is still on disk awaiting Android's answer AND [isInstalled] says the app is still there. A re-read that turns the record into a retry ([settle]) or a late answer that drops it ([dropAwaiting])
      * can't slip in between the look and the delete; an OK on Android's dialog in the same instant still can, which is
      * why the warning asks the person to cancel that dialog first.
      */
-    fun discardIfAwaiting(record: KeptBuild, isInstalled: (String) -> Boolean): Boolean = synchronized(lock) {
+    fun discardIfAwaiting(record: KeptBuild, isInstalled: (String) -> Boolean): Delete = synchronized(lock) {
         val current = all().firstOrNull { it.appId == record.appId && it.fileName == record.fileName && it.awaitingRemoval }
-        if (current == null || !isInstalled(record.appId)) return false
-        discard(current)
+        if (current == null || !isInstalled(record.appId)) return Delete.CHANGED
+        if (!discard(current)) return Delete.FAILED
         log("reinstall ${record.appId}: kept build ${record.fileName} deleted (the person's Delete)")
-        true
+        Delete.DELETED
     }
 
     /**
@@ -149,8 +164,8 @@ class KeptLedger(
                 log("reinstall ${record.appId}: kept build ${record.fileName} kept (the app's state changed while looking)")
                 continue
             }
-            discard(record)
-            log("reinstall ${record.appId}: installed again; kept build ${record.fileName} deleted")
+            // One the disk won't delete isn't offered (the app is installed again); the next re-read tries once more.
+            if (discard(record)) log("reinstall ${record.appId}: installed again; kept build ${record.fileName} deleted")
         }
         val removed = review.nowRemoved.map { record ->
             nowRemoved(record).also { log("reinstall ${record.appId}: removed after all; ${record.tag} is offered to install") }
@@ -210,6 +225,11 @@ class KeptLedger(
     companion object {
         const val AWAITING_REASON = "Android was asked to remove it and hasn't answered yet"
         const val LATE_REASON = "Android's answer came after the launcher had stopped waiting"
+
+        /** What the person is told when the kept build [tag] of [appName] couldn't be deleted: it's still there. */
+        fun deleteFailed(appName: String, tag: String): String =
+            "Couldn't delete the kept ${VersionCompare.display(tag)} of $appName, so it's still here. " +
+                "Open $appName's details to try again."
 
         /**
          * Why a new downgrade of [appName] isn't started while the build [tag] still waits for Android's answer. It

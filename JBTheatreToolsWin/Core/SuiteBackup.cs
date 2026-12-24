@@ -109,7 +109,8 @@ public static class SuiteBackup
 
     // ── Back up all / Restore all ───────────────────────────────────────────────────────────────────
 
-    /// <summary>Asks each installed edition in turn (Full first) until one answers; the one that did is used.</summary>
+    /// <summary>Asks each installed edition in turn (Full first) until one answers; the one that did is used. When none
+    /// does, a check that failed counts over one that is only too old: it may work on Retry, so it isn't passed over.</summary>
     public static async Task<(BackupSlot? Slot, AppProbe Probe)> ProbeAsync(BackupTarget target, RunningChild? child = null)
     {
         AppProbe last = AppProbe.Unsupported();
@@ -118,13 +119,15 @@ public static class SuiteBackup
             var r = await SettingsCli.RunAsync(slot.Executable, new[] { "--settings-describe" }, null, DescribeTimeout, child).ConfigureAwait(false);
             var p = SettingsCli.Describe(r);
             if (p.State == AppProbeState.Ready) return (slot, p);
-            last = p;
+            if (last.State != AppProbeState.Failed) last = p;
         }
         return (null, last);
     }
 
     /// <summary>Runs every chosen app's export into one bundle at <paramref name="dest"/>, plus the launcher's own
-    /// settings when asked. A line per app; throws only when nothing at all could be saved.
+    /// settings when asked. A line per app. A backup is whole or not written at all: when any app or the launcher's part
+    /// can't be saved, or passwords were asked for and one couldn't be read, no file is written or replaced and
+    /// <see cref="BackupIncompleteException"/> names each such part (the rest are still tried, so all are named at once).
     /// <paramref name="interrupt"/> (the command line's Ctrl+C): the staging folder goes under its folder, each app runs
     /// as its running child, and once it is cancelled the app being backed up finishes, nothing else runs, no backup
     /// file is written and <see cref="BackupStoppedException"/> is thrown (the staging folder is removed either way).</summary>
@@ -165,7 +168,7 @@ public static class SuiteBackup
                     // Asked for a passphrase but the app wrote its passwords in plain text: never keep that file.
                     TryDelete(path);
                     lines.Add(new BackupLine(target.Id, target.Name, LineState.Failed,
-                        new() { "It didn't protect its passwords with the passphrase, so it was left out. Update it, or back up without passwords." }));
+                        new() { "It didn't protect its passwords with the passphrase, so it wasn't saved. Update it, or back up without passwords." }));
                 }
                 else if (o.State == ExportState.Ok && SizeRefusal(path, budget, limits) is { } refusal)
                 {
@@ -183,38 +186,54 @@ public static class SuiteBackup
                 else
                 {
                     TryDelete(path);
-                    lines.Add(o.State == ExportState.Unsupported
-                        ? new BackupLine(target.Id, target.Name, LineState.Unsupported, new() { UnsupportedMessage })
-                        : new BackupLine(target.Id, target.Name, LineState.Failed, new() { o.Message ?? "It stopped with an error." }));
+                    // It answered when it was asked what it would save, so no answer now is a failure, not an old version.
+                    lines.Add(new BackupLine(target.Id, target.Name, LineState.Failed, new() { o.State == ExportState.Unsupported
+                        ? (r.TimedOut ? "It took too long to answer." : "It didn't save its settings.") : o.Message ?? "It stopped with an error." }));
                 }
             }
             if (interrupt?.IsCancelled == true) throw Stopped(chosen.Count);
             string? launcherFile = null;
+            bool unreadPasswords = false;
             if (includeLauncher)
             {
                 progress?.Invoke(LauncherId, "Backing up…");
                 try
                 {
-                    var doc = LauncherSettings.Document(prefs, secrets, launcherVersion, includeSecrets, pass);
-                    var data = Json(doc);
-                    if (budget.Fits(data.Length, limits.MemberBytes) is { } refusal) throw new Failure(FailureKind.Other, refusal);
-                    AtomicWrite(Path.Combine(staging, LauncherFile), data);
-                    launcherFile = LauncherFile;
-                    int n = Int(doc["secrets"]?["count"]) ?? 0;
-                    lines.Add(new BackupLine(LauncherId, LauncherName, LineState.Ok, n == 0 ? new() :
-                        new() { $"{n} saved password{(n == 1 ? "" : "s")}, {(pass != null ? "locked with the passphrase" : "not protected")}" }));
+                    var (doc, unread) = LauncherSettings.DocumentNoting(prefs, secrets, launcherVersion, includeSecrets, pass);
+                    if (unread.Count > 0)
+                    {
+                        unreadPasswords = true;
+                        lines.Add(new BackupLine(LauncherId, LauncherName, LineState.Failed, unread));
+                    }
+                    else
+                    {
+                        var data = Json(doc);
+                        if (budget.Fits(data.Length, limits.MemberBytes) is { } refusal) throw new Failure(FailureKind.Other, refusal);
+                        AtomicWrite(Path.Combine(staging, LauncherFile), data);
+                        launcherFile = LauncherFile;
+                        int n = Int(doc["secrets"]?["count"]) ?? 0;
+                        lines.Add(new BackupLine(LauncherId, LauncherName, LineState.Ok, n == 0 ? new() :
+                            new() { $"{n} saved password{(n == 1 ? "" : "s")}, {(pass != null ? "locked with the passphrase" : "not protected")}" }));
+                    }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     lines.Add(new BackupLine(LauncherId, LauncherName, LineState.Failed, new() { ex.Message }));
                 }
             }
+            var failed = lines.Where(l => l.State == LineState.Failed).ToList();
+            if (failed.Count > 0)
+            {
+                // Never a partial backup: the file isn't written, and one already there stays as it is.
+                if (interrupt?.IsCancelled == true) throw new BackupStoppedException(lines, exported);
+                throw new BackupIncompleteException(failed, unreadPasswords && failed.Count == 1);
+            }
             if (entries.Count == 0 && launcherFile == null)
-                throw new Failure(FailureKind.Other, "Nothing could be backed up, so no file was saved.");
+                throw new Failure(FailureKind.Other, "There was nothing to back up. No backup file was written.");
             var manifest = new BundleManifest(IsoNow(), Source(), launcherVersion, entries, launcherFile);
             var manifestData = Json(manifest.ToJson());
             if (manifestData.Length > limits.ManifestBytes)
-                throw new Failure(FailureKind.Other, "The backup's list of apps is too long to save, so no file was saved.");
+                throw new Failure(FailureKind.Other, "The backup's list of apps is too long to save. No backup file was written.");
             AtomicWrite(Path.Combine(staging, ManifestFile), manifestData);
             progress?.Invoke("", "Saving the backup…");
             try { SuiteBundle.Write(staging, dest, interrupt); }
@@ -233,7 +252,7 @@ public static class SuiteBackup
     {
         long size;
         try { size = new FileInfo(path).Length; }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return "It didn't save a settings file, so it was left out."; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return "It didn't save a settings file."; }
         return budget.Fits(size, limits.MemberBytes);
     }
 
@@ -317,10 +336,16 @@ public static class SuiteBackup
 
     /// <summary>What <c>--backup-all</c> came to: its lines, and either the stop's message (a Ctrl+C: it ends with 130),
     /// the error that stopped it, or neither (the file was written).</summary>
-    public sealed record CliBackupResult(List<BackupLine> Lines, string? Stopped, string? Error);
+    public sealed record CliBackupResult(List<BackupLine> Lines, string? Stopped, string? Error)
+    {
+        /// <summary>130 stopped by Ctrl+C · 1 something couldn't be checked or saved (no file was written) · 0 saved.</summary>
+        public int ExitCode => Stopped != null ? BackupInterrupt.ExitCode : Error != null || Lines.Any(l => l.State == LineState.Failed) ? 1 : 0;
+    }
 
     /// <summary><c>--backup-all</c>'s steps: asks each of <paramref name="targets"/> what it would save
-    /// (<paramref name="probe"/>), then backs up those that can take part (<paramref name="backUp"/>). A Ctrl+C
+    /// (<paramref name="probe"/>), then backs up those that can take part (<paramref name="backUp"/>). When one couldn't be
+    /// asked, or can't be saved, nothing is: the error and the lines name each such part, and no file is written. An app
+    /// whose version can't back up yet is listed and holds nothing up. A Ctrl+C
     /// (<paramref name="interrupt"/>) while the apps are asked stops before anything is backed up, and every part not
     /// backed up is listed (those already asked, those not asked yet, the launcher's own settings); one during the
     /// backup is <paramref name="backUp"/>'s to stop. The same steps as the Mac (<c>CLI.backUpAllParts</c>).</summary>
@@ -345,8 +370,20 @@ public static class SuiteBackup
                     ? new BackupLine(t.Id, t.Name, LineState.Failed, new() { p.Message ?? "It couldn't be checked." })
                     : new BackupLine(t.Id, t.Name, LineState.Unsupported, new() { UnsupportedMessage }));
             }
+            var failed = lines.Where(l => l.State == LineState.Failed).ToList();
+            if (failed.Count > 0)
+            {
+                if (interrupt.IsCancelled)
+                    throw new BackupStoppedException(BackupInterrupt.NotReachedLines(chosen.Select(c => (c.Target.Id, c.Target.Name)), includeLauncher).ToList(), 0);
+                return new CliBackupResult(lines, null, $"{BackupAllWords.CouldntCheck(failed)} {BackupAllWords.CliNext}");
+            }
             lines.AddRange(await backUp(chosen).ConfigureAwait(false));
             return new CliBackupResult(lines, null, null);
+        }
+        catch (BackupIncompleteException ex)
+        {
+            lines.AddRange(ex.Lines);
+            return new CliBackupResult(lines, null, $"{ex.Message} {BackupAllWords.CliNext}");
         }
         catch (BackupStoppedException stop)
         {
@@ -775,14 +812,22 @@ public interface ILauncherPrefs
 {
     JsonNode? Get(string name);
     void Set(string name, JsonNode value);
+    /// <summary>Back to no value: <see cref="Get"/> answers null again, as before one was ever set.</summary>
+    void Clear(string name);
 }
 
 /// <summary>The launcher's saved passwords (the download passphrase, a GitHub token). Names only until the user ticks
 /// "Include saved passwords" — only then is a value read.</summary>
 public interface ILauncherSecrets
 {
+    /// <summary>The ones that are saved and can be read.</summary>
     IReadOnlyList<(string Name, string Label)> Present();
+    /// <summary>The ones that are saved, and those the password store wouldn't say: so passwords are offered, and one that
+    /// can't be read is named when they are asked for.</summary>
+    IReadOnlyList<(string Name, string Label)> SavedOrUnknown() => Present();
     Dictionary<string, string> Read();
+    /// <summary>The values, and the name of each password that couldn't be read.</summary>
+    (Dictionary<string, string> Values, List<string> Unread) ReadAll() => (Read(), new());
     void Write(IReadOnlyDictionary<string, string> values);
 }
 
@@ -802,9 +847,14 @@ public sealed class FileLauncherPrefs : ILauncherPrefs
         _values[name] = value.DeepClone();
         SuiteBackup.AtomicWrite(_path, SuiteBackup.Json(_values));
     }
+    public void Clear(string name)
+    {
+        if (_values.Remove(name)) SuiteBackup.AtomicWrite(_path, SuiteBackup.Json(_values));
+    }
 }
 
-/// <summary>Passwords in a JSON file (tests and the command line's test home only).</summary>
+/// <summary>Passwords in a JSON file (tests and the command line's test home only). A name whose value isn't text stands
+/// for a password that is saved but can't be read.</summary>
 public sealed class FileLauncherSecrets : ILauncherSecrets
 {
     private readonly string _path;
@@ -815,6 +865,17 @@ public sealed class FileLauncherSecrets : ILauncherSecrets
         var d = new Dictionary<string, string>();
         if (o != null) foreach (var (k, v) in o) if (SuiteBackup.Str(v) is { Length: > 0 } s) d[k] = s;
         return d;
+    }
+    public (Dictionary<string, string> Values, List<string> Unread) ReadAll()
+    {
+        var o = File.Exists(_path) ? SuiteBackup.ParseObject(File.ReadAllBytes(_path)) : null;
+        return (Read(), LauncherSettings.SecretLabels.Select(x => x.Name)
+            .Where(n => o != null && o.TryGetPropertyValue(n, out var v) && SuiteBackup.Str(v) == null).ToList());
+    }
+    public IReadOnlyList<(string Name, string Label)> SavedOrUnknown()
+    {
+        var (values, unread) = ReadAll();
+        return LauncherSettings.SecretLabels.Where(x => values.ContainsKey(x.Name) || unread.Contains(x.Name)).ToList();
     }
     public IReadOnlyList<(string Name, string Label)> Present()
     {
@@ -867,6 +928,14 @@ public static class LauncherSettings
     public static readonly (string Name, string Label)[] SecretLabels =
         { ("downloadPassphrase", "Download passphrase"), ("githubToken", "GitHub token"), ("webTriggerToken", "Web trigger token") };
 
+    /// <summary>What a backup says of a saved password it couldn't read, by its name. The same words as the Mac.</summary>
+    public static string UnreadLine(string name) => name switch
+    {
+        "downloadPassphrase" => "The launcher's saved passphrase couldn't be read.",
+        "githubToken" => "The launcher's saved GitHub token couldn't be read.",
+        _ => "The launcher's saved web trigger token couldn't be read.",
+    };
+
     private const string StorePrefix = "store:launcher:";
 
     private static bool Valid(JsonNode? v, Kind kind, string[]? allowed)
@@ -912,9 +981,16 @@ public static class LauncherSettings
     }
 
     public static JsonObject Document(ILauncherPrefs prefs, ILauncherSecrets secrets, string version, bool includeSecrets,
-                                      string? passphrase, int rounds = SettingsSeal.Pbkdf2Rounds)
+                                      string? passphrase, int rounds = SettingsSeal.Pbkdf2Rounds) =>
+        DocumentNoting(prefs, secrets, version, includeSecrets, passphrase, rounds).Doc;
+
+    /// <summary><see cref="Document"/>, and a line for each saved password that was asked for but couldn't be read (left
+    /// out of it, so it must not be saved as if it were whole).</summary>
+    public static (JsonObject Doc, List<string> Unread) DocumentNoting(ILauncherPrefs prefs, ILauncherSecrets secrets, string version,
+                                      bool includeSecrets, string? passphrase, int rounds = SettingsSeal.Pbkdf2Rounds)
     {
         var present = secrets.Present();
+        var unread = new List<string>();
         var slots = new JsonArray();
         foreach (var (name, label) in present) slots.Add(new JsonObject { ["id"] = StorePrefix + name, ["label"] = label });
         var doc = new JsonObject
@@ -930,11 +1006,13 @@ public static class LauncherSettings
             ["secret_slots"] = slots,
             ["secrets"] = null,
         };
-        if (includeSecrets && present.Count > 0)
+        if (includeSecrets)
         {
-            var wanted = present.Select(p => p.Name).ToHashSet();
+            var wanted = SecretLabels.Select(p => p.Name).ToHashSet();
             var values = new SortedDictionary<string, string>(StringComparer.Ordinal);
-            foreach (var (k, v) in secrets.Read()) if (wanted.Contains(k) && v.Length > 0) values[StorePrefix + k] = v;
+            var read = secrets.ReadAll();
+            unread.AddRange(read.Unread.Select(UnreadLine));
+            foreach (var (k, v) in read.Values) if (wanted.Contains(k) && v.Length > 0) values[StorePrefix + k] = v;
             if (values.Count > 0)
             {
                 if (!string.IsNullOrEmpty(passphrase))
@@ -955,7 +1033,7 @@ public static class LauncherSettings
                 }
             }
         }
-        return doc;
+        return (doc, unread);
     }
 
     public sealed record Info(string Version, string? Created, string? Machine, bool HasSecrets, bool Protected, List<string> SecretLabels);
@@ -1278,9 +1356,9 @@ public sealed class BundleBudget
     /// backup never holds more than its own restore accepts). Null = admitted.</summary>
     public string? Fits(long size, long fileLimit)
     {
-        if (_files >= _limits.Entries) return $"The backup can't hold more than {_limits.Entries} files, so it was left out.";
-        if (size > fileLimit) return $"Its settings are larger than a backup can hold ({ByteSize.Format(fileLimit)}), so they were left out.";
-        if (size > _declaredLeft) return $"The backup is full ({ByteSize.Format(_limits.TotalBytes)}), so its settings were left out.";
+        if (_files >= _limits.Entries) return $"The backup can't hold more than {_limits.Entries} files.";
+        if (size > fileLimit) return $"Its settings are larger than a backup can hold ({ByteSize.Format(fileLimit)}).";
+        if (size > _declaredLeft) return $"The backup is full ({ByteSize.Format(_limits.TotalBytes)}).";
         _files++;
         _declaredLeft -= Math.Max(0, size);
         return null;
@@ -1718,6 +1796,7 @@ public static class SettingsCli
         finally { child?.Ended(); }
     }
 
+    public const string NoAnswer = "It didn't answer in time. It may be busy, or too old to back up its settings: try again, or update it.";
     public const string StoppedExport = "Stopped (Ctrl+C) while it was still running.";
     public const string StoppedImport = "Stopped (Ctrl+C) while it was still running: its settings may be only partly restored. Restore it again.";
 
@@ -1734,6 +1813,8 @@ public static class SettingsCli
             return new AppProbe(AppProbeState.Ready, items, SuiteBackup.Int(r.Result?["secrets"]?["count"]) ?? 0, null);
         }
         if (r.LaunchError != null) return new AppProbe(AppProbeState.Failed, new(), 0, $"It couldn't be started ({r.LaunchError}).");
+        // No answer in time isn't "too old": it may be busy, so it is named and can be tried again, never passed over.
+        if (r.TimedOut && r.Result == null) return new AppProbe(AppProbeState.Failed, new(), 0, NoAnswer);
         if (LooksUnsupported(r)) return AppProbe.Unsupported();
         return new AppProbe(AppProbeState.Failed, new(), 0, Err(r));
     }

@@ -19,7 +19,7 @@ public static partial class Cli
                 case "--no-passwords": noSecrets = true; break;
                 case "--no-launcher": noLauncher = true; break;
                 case "--passphrase-stdin": stdinPass = true; break;
-                case "--apps": if (++i < args.Length) only = args[i].Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).ToHashSet(); break;
+                case "--apps": only = (++i < args.Length && !args[i].StartsWith("--", StringComparison.Ordinal) ? args[i] : "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).ToHashSet(); break;
                 case "--catalog" or "--token" or "--server" or "--server-pass" or "--tag": i++; break;
                 default: if (!a.StartsWith("--", StringComparison.Ordinal)) path ??= a; break;
             }
@@ -53,10 +53,12 @@ public static partial class Cli
             return refused.Code;
         }
         var im = InstallManager.Shared;
-        var targets = SuiteBackup.Targets(catalog.Apps.Select(a => a.ToBackupApp()), im.InstalledVersion, im.InstalledPath)
-                                 .Where(t => only?.Contains(t.Id) ?? true).ToList();
+        var installed = SuiteBackup.Targets(catalog.Apps.Select(a => a.ToBackupApp()), im.InstalledVersion, im.InstalledPath);
+        // A restore checks the names against the backup instead, once it is open (an app in it may not be installed here).
+        if (BackupAllWords.AppsProblem(only, cmd == "--backup-all" ? installed.Select(t => t.Id) : only ?? new(), restore: false) is { } problem)
+        { Console.Error.WriteLine($"error: {problem}"); return 64; }
+        var targets = installed.Where(t => only?.Contains(t.Id) ?? true).ToList();
         var version = typeof(Cli).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
-        int code = 0;
         void Show(IEnumerable<BackupLine> lines)
         {
             foreach (var l in lines)
@@ -68,7 +70,6 @@ public static partial class Cli
                 };
                 Console.WriteLine($"  {Pad(tag, 8)} {l.Name}");
                 foreach (var d in l.Detail) Console.WriteLine($"           {d}");
-                if (l.State == LineState.Failed) code = 1;
             }
         }
         var file = Path.GetFullPath(path);
@@ -93,6 +94,8 @@ public static partial class Cli
             var opening = interrupt.Open(() => SuiteBundle.Open(file, scratchRoot: scratch, token: interrupt.Token));
             if (opening.Opened is not { } opened) { Console.Error.WriteLine(opening.Message); return opening.Exit; }
             var m = opened.Manifest;
+            if (BackupAllWords.AppsProblem(only, m.Apps.Select(a => a.Id), restore: true) is { } missing)
+            { Console.Error.WriteLine($"error: {missing}"); return 64; }
             Console.WriteLine($"Backup from {SuiteBackup.Str(m.Source["machine"]) ?? "another computer"} ({SuiteBackup.Str(m.Source["os"]) ?? "?"}), {m.Created}");
             byte[]? launcher = !noLauncher && m.LauncherFile != null && File.Exists(opened.PathOf(m.LauncherFile))
                 ? File.ReadAllBytes(opened.PathOf(m.LauncherFile)) : null;
@@ -137,6 +140,7 @@ public static partial class Cli
 
         // --backup-all. The apps export into a staging folder under a scratch folder of this run's own. Ctrl+C is
         // BackupInterrupt's (the same on the Mac): the app being backed up finishes, and no backup file is written.
+        // Nor is one when any part can't be checked or saved: each is named, and the command ends with 1.
         async Task<int> BackUpAllCommandAsync()
         {
             var scratch = Path.Combine(Path.GetTempPath(), "jbtt-backup-cli-" + Guid.NewGuid().ToString("N"));
@@ -159,10 +163,10 @@ public static partial class Cli
                 Console.Error.WriteLine(run.Stopped);
                 return BackupInterrupt.ExitCode;
             }
-            if (run.Error != null) { Console.Error.WriteLine($"error: {run.Error}"); code = 1; }
+            if (run.Error != null) Console.Error.WriteLine($"error: {run.Error}");
             else Console.WriteLine($"Saved {file}");
             Show(run.Lines);
-            return code;
+            return run.ExitCode;
         }
     }
 

@@ -307,7 +307,7 @@ final class SuiteBundleLimitsTests: XCTestCase {
         XCTAssertTrue(two.fits(1, fileLimit: 50)?.contains("more than 2 files") == true)
     }
 
-    func testABackupLeavesOutWhatItsOwnRestoreWouldRefuse() async throws {
+    func testABackupItsOwnRestoreWouldRefuseIsNotWritten() async throws {
         func fakeApp(_ name: String, _ payload: String) throws -> URL {
             let script = dir.appendingPathComponent(name)
             try """
@@ -333,15 +333,26 @@ final class SuiteBundleLimitsTests: XCTestCase {
         let chosen = [(target: BackupTarget(id: "small", name: "Small", slots: [smallSlot]), slot: smallSlot),
                       (target: BackupTarget(id: "big", name: "Big", slots: [bigSlot]), slot: bigSlot)]
         let dest = dir.appendingPathComponent("out.jbtt-backup")
-        let lines = try await SuiteBackup.backUpAll(chosen, includeLauncher: false,
-                                                    prefs: FilePrefs(url: dir.appendingPathComponent("prefs.json")),
-                                                    secrets: FileLauncherSecrets(url: dir.appendingPathComponent("secrets.json")),
-                                                    launcherVersion: "1.42.0", includeSecrets: false, passphrase: nil, dest: dest,
-                                                    limits: limits)
-        XCTAssertEqual(lines.first { $0.id == "small" }?.state, .ok)
-        let refused = lines.first { $0.id == "big" }
-        XCTAssertEqual(refused?.state, .failed)
-        XCTAssertTrue(refused?.detail.first?.contains("larger than a backup can hold") == true)
+        func backUp(_ apps: [(target: BackupTarget, slot: BackupSlot)]) async throws -> [SuiteBackupLine] {
+            try await SuiteBackup.backUpAll(apps, includeLauncher: false,
+                                            prefs: FilePrefs(url: dir.appendingPathComponent("prefs.json")),
+                                            secrets: FileLauncherSecrets(url: dir.appendingPathComponent("secrets.json")),
+                                            launcherVersion: "1.42.0", includeSecrets: false, passphrase: nil, dest: dest,
+                                            limits: limits)
+        }
+        do {
+            _ = try await backUp(chosen)
+            XCTFail("a backup without the big app was written")
+        } catch let e as BackupIncomplete {
+            XCTAssertEqual(e.lines.map(\.id), ["big"])
+            XCTAssertEqual(e.lines.first?.state, .failed)
+            XCTAssertTrue(e.lines.first?.detail.first?.contains("larger than a backup can hold") == true)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
+
+        // Without the one it can't hold, the rest is a whole backup.
+        let lines = try await backUp([chosen[0]])
+        XCTAssertEqual(lines.map(\.state), [.ok])
 
         let opened = try SuiteBundle.open(dest, limits: limits, scratchRoot: scratch)
         XCTAssertEqual(opened.manifest.apps.map(\.id), ["small"])

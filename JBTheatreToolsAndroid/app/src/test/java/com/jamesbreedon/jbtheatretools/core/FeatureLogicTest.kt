@@ -327,14 +327,14 @@ class FeatureLogicTest {
 
     @Test fun diagnosticsCarryNoSecrets() {
         val log = (1..50).map { "line $it" } + listOf(
-            "oops Authorization: Bearer ghp_abcdefghijklmnop leaked",
-            "pat github_pat_11ABCDEFG0123456789_abcdef here",
+            "oops Authorization: Bearer ghp_placeholdersynthetic01 leaked",
+            "pat github_pat_placeholder0123456789_synthetic here",
         )
         val report = Diagnostics.build(Diagnostics.Info(
             "1.30.0", "Windows 11", "x64", "Download server", "jbtheatretools.jamesbreedon.com", false, true,
             "Launcher only", listOf(Diagnostics.AppLine("DMX Tools", "v1.1.0", "v1.2.0", "Update", true)), log,
             Instant.parse("2026-09-25T12:00:00Z"),
-        ))
+        ), detailed = true)
         assertTrue(report.startsWith("JB Theatre Tools diagnostics — 2026-09-25 12:00:00 UTC\nLauncher: v1.30.0\nSystem: Windows 11 (x64)\n"))
         assertTrue(report.contains("Downloads via: Download server (jbtheatretools.jamesbreedon.com)\n"))
         assertTrue(report.contains("Show lock: on · Development builds: off\n"))
@@ -342,8 +342,8 @@ class FeatureLogicTest {
         assertTrue(report.contains("Recent log (40 lines):"))
         assertFalse(report.contains("line 12\n"))
         assertTrue(report.contains("line 13\n"))
-        assertFalse(report.contains("ghp_abcdefghijklmnop"))
-        assertFalse(report.contains("github_pat_11ABCDEFG"))
+        assertFalse(report.contains("ghp_placeholdersynthetic01"))
+        assertFalse(report.contains("github_pat_placeholder"))
         assertTrue(report.contains("[redacted]"))
         assertEquals("Basic [redacted]", Diagnostics.redact("Basic c3VpdGU6cGFzcw=="))
         assertEquals("installed dmx v1.2.0", Diagnostics.redact("installed dmx v1.2.0"))
