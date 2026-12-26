@@ -17,6 +17,13 @@ internal sealed class CSharpSource
 
     public static CSharpSource Read(string path) => Parse(File.ReadAllText(path));
 
+    /// <summary>The main window's source, whichever of its files a piece of it is in (MainForm.cs and MainForm.*.cs).</summary>
+    public static CSharpSource Window(string folder) => Joined(folder, "MainForm*.cs");
+    /// <summary>The pages' source (SettingsPages.cs and SettingsPages.*.cs).</summary>
+    public static CSharpSource Pages(string folder) => Joined(folder, "SettingsPages*.cs");
+    private static CSharpSource Joined(string folder, string files) =>
+        Parse(string.Join("\n", Directory.GetFiles(folder, files).OrderBy(f => f, StringComparer.Ordinal).Select(File.ReadAllText)));
+
     public static CSharpSource Parse(string text)
     {
         var code = new StringBuilder(text.Length);

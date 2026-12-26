@@ -1062,16 +1062,19 @@ public static class LauncherSettings
     {
         var (doc, info) = Inspect(data);
         if (!restoreSecrets || !info.Protected || doc["secrets"] is not JsonObject sec) return;
-        if (string.IsNullOrEmpty(passphrase)) throw new SuiteBackup.Failure(SuiteBackup.FailureKind.PassphraseNeeded);
         Open(sec, passphrase);
     }
 
-    private static Dictionary<string, string> Open(JsonObject sec, string passphrase)
+    /// <summary>The sealed passwords. What can be judged without the passphrase comes first: nobody is asked for one that
+    /// couldn't help.</summary>
+    private static Dictionary<string, string> Open(JsonObject sec, string? passphrase)
     {
         try
         {
+            SettingsSeal.Check(sec);
+            if (string.IsNullOrEmpty(passphrase)) throw new SuiteBackup.Failure(SuiteBackup.FailureKind.PassphraseNeeded);
             var plain = SettingsSeal.Unseal(sec, passphrase, SuiteBackup.Aad(SuiteBackup.LauncherId));
-            var o = SuiteBackup.ParseObject(plain) ?? new JsonObject();
+            var o = SuiteBackup.ParseObject(plain) ?? throw new SettingsSeal.SealException(SettingsSeal.Failure.Damaged);
             return o.Where(x => SuiteBackup.Str(x.Value) != null).ToDictionary(x => x.Key, x => SuiteBackup.Str(x.Value)!);
         }
         catch (SettingsSeal.SealException e) when (e.Kind == SettingsSeal.Failure.WrongPassphrase)
@@ -1092,10 +1095,7 @@ public static class LauncherSettings
         if (restoreSecrets && doc["secrets"] is JsonObject sec)
         {
             if (SuiteBackup.Bool(sec["protected"]) == true)
-            {
-                if (string.IsNullOrEmpty(passphrase)) throw new SuiteBackup.Failure(SuiteBackup.FailureKind.PassphraseNeeded);
                 values = Open(sec, passphrase);
-            }
             else if (sec["values"] is JsonObject plain)
                 foreach (var (k, v) in plain) if (SuiteBackup.Str(v) is { } s) values[k] = s;
         }

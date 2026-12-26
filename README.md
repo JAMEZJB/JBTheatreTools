@@ -38,9 +38,12 @@ The same features on every launcher (the few that don't apply to Android are mar
   shown for this computer is listed greyed out, with the reason. Android can't install an older version over a
   newer one, so there the app is removed first (asked first — its saved settings on the device are reset) and the
   older version installs straight after.
-- **Arrange the list** — pin apps to the top, hide apps from the list (Show hidden apps brings them back), move
+- **Find anything** *(desktop)* — Find at the top of the sidebar (⌘K / Ctrl+K) goes to any app, page or setting by any
+  word you might use for it. Settings, Activity, Updates and the rest are pages in the one window; groups in the sidebar
+  fold away, and so does the sidebar.
+- **Arrange the list** — pin apps to the top, hide apps from the list (they wait on the Hidden page; Show hidden apps on Android), move
   apps up or down within their section (Reset app order undoes it), fold sections and move them, and choose a list
-  or grid view. On Android it's all in each app's details (tap or long-press) and on the section headings.
+  or grid view (the switch above the apps). On Android it's all in each app's details (tap or long-press) and on the section headings.
 - **Activity history** — installs, updates, downgrades, uninstalls and failures, newest first, with times
   (⌘Y on macOS, Ctrl+H on Windows).
 - **Export / import a setup** — save which apps (and editions) are installed, their versions, holds and
@@ -75,8 +78,8 @@ The same features on every launcher (the few that don't apply to Android are mar
 - **Quick launch** — a menu-bar icon on macOS and a Launch submenu in the Windows tray (optionally always
   shown) open any installed app directly; on Android up to four installed apps, most recently opened
   first, become shortcuts on the launcher's icon.
-- **Keyboard shortcuts** *(desktop)* — refresh (⌘R / F5), find, update all (⌘U / Ctrl+U),
-  show lock, activity, settings (⌘, / Ctrl+,) and list / grid view (⌘1 ⌘2 / Ctrl+1 Ctrl+2).
+- **Keyboard shortcuts** *(desktop)* — find (⌘K / Ctrl+K), filter the apps (⌘F / Ctrl+F), refresh (⌘R / F5),
+  update all (⌘U / Ctrl+U), show lock, activity, settings (⌘, / Ctrl+,) and list / grid view (⌘1 ⌘2 / Ctrl+1 Ctrl+2).
 - **Diagnostics** — one click copies (or on Android shares) a plain-text support summary: versions,
   settings and every app's state, with no log lines and no download host. A separate Copy detailed
   log adds the recent log lines (read it before sending, as log lines can contain file names). Your
@@ -93,7 +96,7 @@ The same features on every launcher (the few that don't apply to Android are mar
   instead. The command line does the same with `--self-update`. Android updates itself too.
 - **What's new in the launcher** — after the launcher updates itself it offers, once, the notes of every
   release since the version you had.
-- **Back up / restore every app's settings** *(desktop)* — Settings → Settings backup → Back up all apps… asks each installed app
+- **Back up / restore every app's settings** *(desktop)* — Backup & setup → Back up all apps… asks each installed app
   to save its settings (`<app> --settings-export`) and adds the launcher's own, all in one
   `JB Theatre Tools backup <date>.jbtt-backup` file. Saved passwords go in only when you tick "Include saved
   passwords", sealed with an optional passphrase (PBKDF2-SHA256 + HMAC-SHA256). A backup is never partial: an app
@@ -114,8 +117,8 @@ The same features on every launcher (the few that don't apply to Android are mar
   `connectors.json` next to the install list (on Windows through a folder link that follows updates; each entry's
   `path` is the program itself, for a process running as administrator, which Windows won't let follow that link), shares
   show lock with Stagehand and the apps through `claude.json` ("Show lock for every app" in Settings → Claude, and each
-  app's own Show lock in its details, marked "Show lock on" on its row), and has Open Stagehand in Settings and the More
-  menu once Stagehand is installed. If `claude.json` is damaged, show lock can't be shared with the apps until
+  app's own Show lock in its ⋯ menu, marked with a lock on its row or tile), and has Open Stagehand in Settings → Claude
+  once Stagehand is installed. If `claude.json` is damaged, show lock can't be shared with the apps until
   Replace Damaged File puts a fresh one in its place (Claude off, permissions back to their defaults, the damaged copy
   kept beside it); the file's lock is described in [docs/settings-file-lock.md](docs/settings-file-lock.md). Every launcher run (the window, or any command) checks those links and remakes
   one that's missing or out of date, and launcher processes running at once take turns, so none undoes another's
@@ -141,7 +144,12 @@ The same features on every launcher (the few that don't apply to Android are mar
   takes over when it closes. Settings says who is answering presses; switching the trigger off removes the hidden copy.
   Settings has a short guide.
   Not on Android: the dashboard and Node-RED run on a show computer, not a phone or tablet.
-- **Set up a computer from another one** *(Mac and Windows command line)* —
+- **Set up a computer that has no internet** *(desktop)* — on a computer with internet, Download for Another Computer
+  (Backup & setup, or an app's ⋯ menu) saves an app's newest release for Windows or macOS, in a folder of its own, with
+  the two files that vouch for it. Copy that folder to the other computer and choose Install from a File there: the
+  launcher works out the app, edition and version from the signed files, and refuses anything that was changed, renamed
+  or made for another kind of computer.
+- **The same from the command line** *(Mac and Windows)* —
   `--installed --json` and `--list --json` list apps by catalog id (`--list --json` also gives every platform's file
   name for each edition); `--install-file <id> <file> --tag vX.Y.Z` installs a build copied onto a
   Mac or PC with no internet, checked against the release's own signed `SHA256SUMS` + `SHA256SUMS.minisig` (copied with

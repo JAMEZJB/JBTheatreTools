@@ -96,7 +96,7 @@ public class SetupPreviewTests
     public void TheWindowGivesThePlannerTheWindowsBuildCheck()
     {
         var win = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
-        var main = CSharpSource.Read(Path.Combine(win, "MainForm.cs"));
+        var main = CSharpSource.Window(win);
         var import = main.Block(main.IndexOf("private async Task ImportSetupAsync()"));
         Assert.True(import.Contains("canInstall:"));
         Assert.True(import.Contains("new ImportPreviewDialog(SetupPlanner.Summary(plan),plan,"));

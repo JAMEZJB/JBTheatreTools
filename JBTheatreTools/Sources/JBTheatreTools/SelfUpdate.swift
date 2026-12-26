@@ -166,7 +166,7 @@ enum SelfUpdate {
     @MainActor private static var startedOnce = false
 
     @MainActor static func started() {
-        guard !startedOnce else { return }   // every new window appears too (⌘N)
+        guard !startedOnce else { return }
         startedOnce = true
         let after = afterUpdate
         afterUpdate = nil

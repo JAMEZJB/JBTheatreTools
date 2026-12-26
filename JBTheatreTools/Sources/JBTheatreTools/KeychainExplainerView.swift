@@ -13,6 +13,7 @@ struct KeychainExplainerView: View {
                     .foregroundStyle(.tint)
                 Text("After an update, macOS needs your permission again")
                     .font(JBFont.title)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Text("Because this is a new version of JB Theatre Tools, macOS will now ask for your "
@@ -21,8 +22,7 @@ struct KeychainExplainerView: View {
                 .font(JBFont.body)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("Tip: click **Always Allow** in the next dialog and it won't ask again until the "
-                 + "next update.")
+            Text("Tip: click **Always Allow** in the next dialog and it won't ask again until the next update.")
                 .font(JBFont.small)
                 .foregroundStyle(Color.jbText2)
                 .fixedSize(horizontal: false, vertical: true)

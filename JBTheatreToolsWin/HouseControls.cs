@@ -14,10 +14,16 @@ namespace JBTheatreTools;
 /// SECONDARY = raised fill with a strong hairline; ICON = no fill, a slate glyph, a hover wash only (rule 21).</summary>
 /// <summary>Primary = accent fill (the action); Danger = danger fill (a destructive action); Secondary = raised + hairline;
 /// Icon = glyph only.</summary>
-public enum HouseRole { Primary, Secondary, Icon, Danger }
+public enum HouseRole
+{
+    Primary, Secondary, Icon, Danger,
+    /// <summary>A small rounded button in the text colour of its <see cref="HouseButton.Tone"/> on a wash of the same: a
+    /// tile's Update, Retry, Cancel and Open.</summary>
+    Pill,
+}
 
 /// <summary>A vector glyph a <see cref="HouseButton"/> draws in place of its text (the text stays its accessible name).</summary>
-public enum HouseGlyph { None, More, Up, Down }
+public enum HouseGlyph { None, More, Up, Down, Close, ChevronRight, ChevronDown }
 
 /// <summary>Shared drawing helpers for the house controls.</summary>
 internal static class HouseDraw
@@ -45,7 +51,7 @@ internal static class HouseDraw
     }
 
     /// <summary>Disabled controls render at 45% (the kit's disabled opacity), pre-blended over what's behind them.</summary>
-    public static Color Fade(Color c, Color back, bool enabled) => enabled ? c : Theme.Blend(c, back, 0.45);
+    public static Color Fade(Color c, Color back, bool enabled) => enabled || c == back ? c : Theme.Off(c, back);
 
     /// <summary>The keyboard-focus ring: 2 px in the accent (or <paramref name="color"/>), inset so it stays inside
     /// the control's bounds.</summary>
@@ -66,17 +72,23 @@ internal static class HouseDraw
         g.DrawLines(pen, new[] { new PointF(cx - w / 2, cy - h / 2), new PointF(cx, cy + h / 2), new PointF(cx + w / 2, cy - h / 2) });
     }
 
-    // Windows' own symbol font (Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets on Windows 10) for the header
-    // buttons' leading symbols; without either, the buttons are text-only.
-    private static readonly FontFamily? IconFamily = ResolveFamily("Segoe Fluent Icons") ?? ResolveFamily("Segoe MDL2 Assets");
-
-    private static FontFamily? ResolveFamily(string name)
+    /// <summary>One of the outline icons, its 24-unit square fitted into <paramref name="r"/>.</summary>
+    /// <param name="stroke">The line's width in the icon's own 24 units (2 as drawn by its makers).</param>
+    public static void Icon(Graphics g, HouseIcon icon, RectangleF r, Color color, float stroke = 2f)
     {
-        try { return new FontFamily(name); }
-        catch { return null; }   // not installed (or a non-Windows build host)
+        var was = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float k = r.Width / 24f;
+        using var pen = new Pen(color, stroke * k) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+        foreach (var line in HouseIcons.Lines(icon))
+        {
+            using var path = new GraphicsPath();
+            path.AddBeziers(line.Points.Select(p => new PointF(r.X + p.X * k, r.Y + p.Y * k)).ToArray());
+            if (line.Closed) path.CloseFigure();
+            g.DrawPath(pen, path);
+        }
+        g.SmoothingMode = was;
     }
-
-    public static Font? IconFont(float px) => IconFamily == null ? null : new Font(IconFamily, px, FontStyle.Regular, GraphicsUnit.Pixel);
 
     public const TextFormatFlags TextFlags = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
 
@@ -211,10 +223,13 @@ public sealed class HouseButton : Button
     private HouseRole _role;
     private bool _compact, _chevron, _hover, _pressed, _showSymbol = true;
     private HouseGlyph _glyph;
-    private string? _symbol;
+    private HouseIcon _icon;
+    private bool _iconOnly, _tight;
+    private Color? _tint;
+    private RowTone _tone = RowTone.Accent;
     private float _textPt;
     private int _dpi;
-    private Font? _font, _symbolFont;
+    private Font? _font;
     private Size? _pref;   // measured size, until the text / font / role changes
 
     private int S(int v) => Theme.Px(v, DeviceDpi);
@@ -237,7 +252,7 @@ public sealed class HouseButton : Button
     }
 
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public HouseRole Role { get => _role; set { if (_role == value) return; _role = value; Remeasure(); } }
+    public HouseRole Role { get => _role; set { if (_role == value) return; _role = value; BuildFonts(); } }
 
     /// <summary>The list-row size: 11 px text, 9×3 padding, 20 px minimum height.</summary>
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -250,15 +265,51 @@ public sealed class HouseButton : Button
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public HouseGlyph Glyph { get => _glyph; set { if (_glyph == value) return; _glyph = value; Remeasure(); } }
 
-    /// <summary>A leading symbol from Windows' icon font (e.g. "" refresh), drawn before the text.</summary>
+    /// <summary>A leading outline icon, drawn before the text.</summary>
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public string? Symbol { get => _symbol; set { if (_symbol == value) return; _symbol = value; BuildFonts(); } }
+    public HouseIcon Icon { get => _icon; set { if (_icon == value) return; _icon = value; Remeasure(); } }
 
-    /// <summary>False drops the <see cref="Symbol"/> (a narrow window's header makes room for the title this way).</summary>
+    /// <summary>False drops the <see cref="Icon"/> (a narrow window's header makes room for the title this way).</summary>
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public bool ShowSymbol { get => _showSymbol; set { if (_showSymbol == value) return; _showSymbol = value; Remeasure(); } }
 
-    private Font? ShownSymbolFont => _showSymbol ? _symbolFont : null;
+    /// <summary>Only the <see cref="Icon"/>, in a 24 × 24 square: where there is no room for the word. The words stay in
+    /// its tip and its spoken name, which the owner sets.</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool IconOnly { get => _iconOnly; set { if (_iconOnly == value) return; _iconOnly = value; Remeasure(); } }
+
+    /// <summary>Something is on and must be seen ("Show lock on"): the words in this colour on a wash of it.</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Color? Tint { get => _tint; set { if (_tint == value) return; _tint = value; Invalidate(); } }
+
+    /// <summary>A <see cref="HouseRole.Pill"/>'s colour: accent, danger, or grey.</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public RowTone Tone { get => _tone; set { if (_tone == value) return; _tone = value; Invalidate(); } }
+
+    /// <summary>A pill with 7 at its sides, not 10: two of them share a tile's line.</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool Tight { get => _tight; set { if (_tight == value) return; _tight = value; Remeasure(); } }
+
+    /// <summary>A button that opens and closes something (null: it doesn't): a screen reader hears which it is now.</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool? Expanded
+    {
+        get => _expanded;
+        set { if (_expanded == value) return; _expanded = value; if (IsHandleCreated) AccessibilityNotifyClients(AccessibleEvents.StateChange, -1); }
+    }
+    private bool? _expanded;
+
+    protected override AccessibleObject CreateAccessibilityInstance() => new Accessible(this);
+
+    private sealed class Accessible(HouseButton owner) : ButtonBaseAccessibleObject(owner)
+    {
+        public override AccessibleRole Role => owner.AccessibleRole == AccessibleRole.Default ? AccessibleRole.PushButton : owner.AccessibleRole;
+        public override AccessibleStates State => base.State
+            | (owner._expanded switch { true => AccessibleStates.Expanded, false => AccessibleStates.Collapsed, _ => 0 });
+    }
+
+    /// <summary>The keyboard is on it and Windows is showing where: draw the ring.</summary>
+    private bool Ringed => Focused && ShowFocusCues;
 
     /// <summary>Overrides the text size (points), e.g. the section header's small arrows. 0 = by <see cref="Compact"/>.</summary>
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -270,20 +321,14 @@ public sealed class HouseButton : Button
     private void BuildFonts()
     {
         _dpi = DeviceDpi;
-        float px = (_textPt > 0 ? _textPt : (_compact ? 8.25f : Theme.PtBody)) * _dpi / 72f;
+        float pt = _textPt > 0 ? _textPt : _role == HouseRole.Pill ? Theme.PtLabel : _compact ? 8.25f : Theme.PtBody;
+        float px = pt * _dpi / 72f;
         if (_font == null || Math.Abs(_font.Size - px) > 0.01f)
         {
             var old = _font;
-            _font = Theme.Ui(_textPt > 0 ? _textPt : (_compact ? 8.25f : Theme.PtBody), HouseWeight.Medium, _dpi);   // mac .medium
+            _font = Theme.Ui(pt, _role == HouseRole.Pill ? HouseWeight.SemiBold : HouseWeight.Medium, _dpi);   // mac .medium
             Font = _font;
             if (old != null && !ReferenceEquals(Font, old)) old.Dispose();
-        }
-        float symbolPx = Sf(_compact ? 11f : 13f);
-        if (_symbol == null) { _symbolFont?.Dispose(); _symbolFont = null; }
-        else if (_symbolFont == null || Math.Abs(_symbolFont.Size - symbolPx) > 0.01f)
-        {
-            _symbolFont?.Dispose();   // private to this button (never handed to Control.Font)
-            _symbolFont = HouseDraw.IconFont(symbolPx);
         }
         Remeasure();
     }
@@ -314,7 +359,8 @@ public sealed class HouseButton : Button
         BuildFonts();
     }
 
-    private int SymbolWidth => ShownSymbolFont is { } f ? TextRenderer.MeasureText(_symbol, f, Size.Empty, HouseDraw.TextFlags).Width : 0;
+    private int SymbolWidth => _icon != HouseIcon.None && _showSymbol ? S(_compact ? 13 : 15) : 0;
+    private int PadX => _role == HouseRole.Icon ? S(4) : _role == HouseRole.Pill ? S(_tight ? 7 : 10) : S(_compact ? 9 : 12);
 
     /// <summary>The house control height (the stock button is 23 px tall), for buttons given only a width.</summary>
     protected override Size DefaultSize => new(75, 28);
@@ -322,15 +368,16 @@ public sealed class HouseButton : Button
     public override Size GetPreferredSize(Size proposedSize)
     {
         if (_pref is { } cached) return cached;
-        int padX = _role == HouseRole.Icon ? S(4) : S(_compact ? 9 : 12);
-        int padY = S(_compact ? 3 : 5);
-        int minH = S(_compact ? 20 : 26);
+        if (_iconOnly) return (Size)(_pref = new Size(S(_compact ? 24 : 32), S(_compact ? 24 : 28)));
+        int padX = PadX;
+        int padY = _role == HouseRole.Pill ? S(1) : S(_compact ? 3 : 5);
+        int minH = S(_role == HouseRole.Pill ? 18 : _compact ? 24 : 26);
         Size content;
         if (_glyph != HouseGlyph.None) content = new Size(S(12), S(12));
         else
         {
             content = TextRenderer.MeasureText(Text, Font, Size.Empty, HouseDraw.TextFlags);
-            if (ShownSymbolFont != null) content.Width += SymbolWidth + S(6);
+            if (SymbolWidth > 0) content.Width += SymbolWidth + (Text.Length > 0 ? S(6) : 0);
             if (_chevron) content.Width += S(14);
         }
         var size = new Size(content.Width + 2 * padX, Math.Max(minH, content.Height + 2 * padY));
@@ -379,8 +426,28 @@ public sealed class HouseButton : Button
         bool dark = Theme.CurrentDark, on = Enabled;
         Color fill, fg;
         Color? border = null;
-        switch (_role)
+        if (Theme.Contrast)
         {
+            // Two pairs of colours and an edge: what is filled is chosen or the main action, all else is an outline.
+            bool filled = _role is HouseRole.Primary or HouseRole.Danger || _tint != null || _pressed || _hover;
+            (fill, fg) = filled && on ? (SystemColors.Highlight, SystemColors.HighlightText) : (back, on ? SystemColors.ControlText : SystemColors.GrayText);
+            if (_role != HouseRole.Icon || Ringed) border = on ? SystemColors.ControlText : SystemColors.GrayText;
+        }
+        else if (_tint is { } tint)
+        {
+            fill = Theme.Blend(tint, Theme.Surface(dark), _pressed ? 0.26 : _hover ? 0.20 : 0.14);
+            fg = Theme.WarnText;
+            border = Theme.Blend(tint, Theme.Surface(dark), 0.5);
+        }
+        else switch (_role)
+        {
+            case HouseRole.Pill:
+                bool grey = _tone is not (RowTone.Accent or RowTone.Danger);
+                var ink = grey ? Theme.Fg(dark) : Theme.Tone(_tone);
+                fill = Theme.Blend(grey ? Theme.Fg(dark) : _tone == RowTone.Danger ? Theme.Danger : Theme.Accent, back,
+                                   (grey ? 0.09 : 0.16) + (_pressed ? 0.14 : _hover ? 0.07 : 0));
+                fg = ink;
+                break;
             case HouseRole.Primary:
                 fill = _pressed ? Theme.Blend(Theme.Accent, back, 0.8) : _hover ? Theme.Blend(Theme.Fg(dark), Theme.Accent, 0.06) : Theme.Accent;
                 fg = Theme.OnAccent;
@@ -399,10 +466,13 @@ public sealed class HouseButton : Button
                 fg = Theme.Selector;
                 break;
         }
-        fill = HouseDraw.Fade(fill, back, on);
-        fg = HouseDraw.Fade(fg, fill, on);
+        if (!Theme.Contrast)
+        {
+            fill = HouseDraw.Fade(fill, back, on);
+            fg = HouseDraw.Fade(fg, fill, on);
+        }
 
-        float radius = Sf(Theme.RCtl);
+        float radius = _role == HouseRole.Pill ? Height / 2f : Sf(Theme.RCtl);
         if (fill != back)
         {
             using var path = HouseDraw.Rounded(new RectangleF(0, 0, Width, Height), radius);
@@ -417,24 +487,28 @@ public sealed class HouseButton : Button
         }
 
         if (_glyph != HouseGlyph.None) DrawGlyph(g, fg);
+        else if (_iconOnly)
+        {
+            float side = Sf(_compact ? 15f : 17f);
+            HouseDraw.Icon(g, _icon, new RectangleF((Width - side) / 2, (Height - side) / 2, side, side), fg);
+        }
         else DrawContent(g, fg, fill);
 
-        if (Focused && ShowFocusCues)
-            HouseDraw.FocusRing(g, Size, DeviceDpi, _role is HouseRole.Primary or HouseRole.Danger ? Theme.OnAccent : Theme.Accent);
+        if (Ringed)
+            HouseDraw.FocusRing(g, Size, DeviceDpi, fill == Theme.Accent || _role == HouseRole.Danger ? Theme.OnAccent : Theme.Accent);
     }
 
     private void DrawContent(Graphics g, Color fg, Color fill)
     {
         var textSize = TextRenderer.MeasureText(Text, Font, Size.Empty, HouseDraw.TextFlags);
         int symW = SymbolWidth;
-        int total = textSize.Width + (symW > 0 ? symW + S(6) : 0) + (_chevron ? S(14) : 0);
-        int padX = _role == HouseRole.Icon ? S(4) : S(_compact ? 9 : 12);
+        int total = textSize.Width + (symW > 0 ? symW + (Text.Length > 0 ? S(6) : 0) : 0) + (_chevron ? S(14) : 0);
+        int padX = Math.Min(PadX, Math.Max(S(3), (Width - total) / 2));   // a fixed width may be tighter than the usual sides
         // Centred when the button is wider than its content (a fixed-width button), else left at the padding.
         int x = Math.Max(padX, (Width - total) / 2);
         if (symW > 0)
         {
-            TextRenderer.DrawText(g, _symbol, ShownSymbolFont, new Rectangle(x, 0, symW, Height), fg, fill,
-                                  HouseDraw.TextFlags | TextFormatFlags.VerticalCenter);
+            HouseDraw.Icon(g, _icon, new RectangleF(x, (Height - symW) / 2f, symW, symW), fg);
             x += symW + S(6);
         }
         int textW = Math.Min(textSize.Width, Math.Max(0, Width - x - padX - (_chevron ? S(14) : 0)));
@@ -443,7 +517,7 @@ public sealed class HouseButton : Button
         if (_chevron)
         {
             // Slate on a secondary pill (rule 21: selectors are slate, not the accent); the label colour on a filled one.
-            var chevron = _role == HouseRole.Secondary ? HouseDraw.Fade(Theme.Selector, fill, Enabled) : fg;
+            var chevron = _role == HouseRole.Secondary && !Theme.Contrast ? HouseDraw.Fade(Theme.Selector, fill, Enabled) : fg;
             HouseDraw.Chevron(g, x + textW + S(6) + Sf(4f), Height / 2f, Sf(8f), chevron, Sf(1.6f));
         }
     }
@@ -464,13 +538,20 @@ public sealed class HouseButton : Button
                 float w = Sf(8f), h = Sf(5f), s = _glyph == HouseGlyph.Up ? -1 : 1;
                 g.FillPolygon(brush, new[] { new PointF(cx - w / 2, cy - s * h / 2), new PointF(cx + w / 2, cy - s * h / 2), new PointF(cx, cy + s * h / 2) });
                 break;
+            case HouseGlyph.Close:
+            case HouseGlyph.ChevronRight:
+            case HouseGlyph.ChevronDown:
+                float side = Sf(14f);
+                HouseDraw.Icon(g, _glyph switch { HouseGlyph.Close => HouseIcon.X, HouseGlyph.ChevronRight => HouseIcon.ChevronRight, _ => HouseIcon.ChevronDown },
+                               new RectangleF(cx - side / 2, cy - side / 2, side, side), fg);
+                break;
         }
     }
 
     protected override void Dispose(bool disposing)
     {
         base.Dispose(disposing);
-        if (disposing) { _font?.Dispose(); _symbolFont?.Dispose(); _font = _symbolFont = null; }
+        if (disposing) { _font?.Dispose(); _font = null; }
     }
 }
 
@@ -630,7 +711,7 @@ public sealed class HouseSegmented : Control
             var segBack = trough;
             if (selected)
             {
-                segBack = HouseDraw.Fade(Theme.Surface(dark), back, on);
+                segBack = Theme.Contrast ? (on ? SystemColors.Highlight : back) : HouseDraw.Fade(Theme.Surface(dark), back, on);
                 var rf = new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1f, r.Height - 1f);
                 using var path = HouseDraw.Rounded(rf, radius - Theme.Pxf(2, DeviceDpi));
                 using var brush = new SolidBrush(segBack);
@@ -638,12 +719,12 @@ public sealed class HouseSegmented : Control
                 g.FillPath(brush, path);
                 g.DrawPath(pen, path);
             }
-            var fg = selected || (i == _hot && on) ? Theme.Fg(dark) : Theme.Sub(dark);
+            var fg = selected && Theme.Contrast ? SystemColors.HighlightText : selected || (i == _hot && on) ? Theme.Fg(dark) : Theme.Sub(dark);
             TextRenderer.DrawText(g, _items[i], Font, r, HouseDraw.Fade(fg, segBack, on), segBack,
                                   HouseDraw.TextFlags | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
 
-        if (Focused && ShowFocusCues) HouseDraw.FocusRing(g, Size, DeviceDpi, Theme.Accent);
+        if (Focused && ShowFocusCues) HouseDraw.FocusRing(g, Size, DeviceDpi, Theme.Contrast ? SystemColors.WindowText : Theme.Accent);
     }
 
     protected override void Dispose(bool disposing)
@@ -728,6 +809,11 @@ public sealed class HouseTextField : Panel
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public string Placeholder { get => _box.Cue; set => _box.Cue = value; }
 
+    /// <summary>Room kept at the right, in device pixels, for what stands inside the field (the filter's count and its X).</summary>
+    [Browsable(false), DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public int RightRoom { get => _rightRoom; set { if (_rightRoom == value) return; _rightRoom = value; PerformLayout(); } }
+    private int _rightRoom;
+
     public HouseTextField(bool searchGlyph = false)
     {
         _searchGlyph = searchGlyph;
@@ -745,7 +831,7 @@ public sealed class HouseTextField : Panel
     {
         _box.BackColor = Theme.Sunken(dark);
         _box.ForeColor = Theme.Fg(dark);
-        _box.CueColor = Theme.Muted(dark);
+        _box.CueColor = Theme.Sub(dark);   // on the sunken ground the third grey is too faint
         Invalidate();
     }
 
@@ -754,7 +840,7 @@ public sealed class HouseTextField : Panel
         base.OnLayout(levent);
         int left = _searchGlyph ? S(26) : S(8);
         _box.Location = new Point(left, (Height - _box.Height) / 2);
-        _box.Width = Math.Max(S(20), Width - left - S(8));
+        _box.Width = Math.Max(S(20), Width - left - S(8) - RightRoom);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -767,17 +853,14 @@ public sealed class HouseTextField : Panel
         using (var path = HouseDraw.Rounded(new RectangleF(0, 0, Width, Height), radius))
         using (var brush = new SolidBrush(Theme.Sunken(dark)))
             g.FillPath(brush, path);
-        var edge = _box.Focused ? Theme.Blend(Theme.Accent, Theme.Sunken(dark), 0.6) : Theme.Line(dark);
+        var edge = _box.Focused ? Theme.Blend(Theme.Accent, Theme.Sunken(dark), 0.6) : Theme.LineStrong(dark);
         using (var path = HouseDraw.Rounded(new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f), radius))
         using (var pen = new Pen(edge))
             g.DrawPath(pen, path);
 
         if (!_searchGlyph) return;
-        // Magnifier: a 7 px lens and a short handle, in the tertiary tone.
-        float k = DeviceDpi / 96f, cx = S(9) + 3.5f * k, cy = Height / 2f - 1f * k;
-        using var lens = new Pen(Theme.Muted(dark), 1.4f * k) { StartCap = LineCap.Round, EndCap = LineCap.Round };
-        g.DrawEllipse(lens, cx - 3.5f * k, cy - 3.5f * k, 7f * k, 7f * k);
-        g.DrawLine(lens, cx + 2.6f * k, cy + 2.6f * k, cx + 5.2f * k, cy + 5.2f * k);
+        float side = Theme.Pxf(14f, DeviceDpi);
+        HouseDraw.Icon(g, HouseIcon.Search, new RectangleF(S(8), (Height - side) / 2f, side, side), Theme.Sub(dark));
     }
 }
 
@@ -836,11 +919,11 @@ public sealed class HouseComboBox : ComboBox
             var wash = new RectangleF(e.Bounds.X + inset, e.Bounds.Y + Theme.Pxf(1f, DeviceDpi),
                                       e.Bounds.Width - 2 * inset, e.Bounds.Height - Theme.Pxf(2f, DeviceDpi));
             using var path = HouseDraw.Rounded(wash, Theme.Pxf(Theme.RCtl, DeviceDpi));
-            using var brush = new SolidBrush(Theme.Blend(Theme.Fg(dark), surface, 0.08));
+            using var brush = new SolidBrush(Theme.Contrast ? SystemColors.Highlight : Theme.Blend(Theme.Fg(dark), surface, 0.08));
             g.FillPath(brush, path);
         }
         var r = new Rectangle(e.Bounds.X + Theme.Px(9, DeviceDpi), e.Bounds.Y, Math.Max(0, e.Bounds.Width - Theme.Px(12, DeviceDpi)), e.Bounds.Height);
-        TextRenderer.DrawText(g, GetItemText(Items[e.Index]), Font, r, Theme.Fg(dark),
+        TextRenderer.DrawText(g, GetItemText(Items[e.Index]), Font, r, selected ? Theme.OnLit(dark) : Theme.Fg(dark),
                               HouseDraw.TextFlags | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
     }
 
@@ -984,6 +1067,7 @@ public sealed class IdentityTileControl : Control
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
                  | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.Selectable, false);   // a picture: the arrow keys pass over it too
         TabStop = false;
         AccessibleRole = AccessibleRole.Graphic;
         AccessibleName = "JB Theatre Tools";
@@ -1015,6 +1099,11 @@ public sealed class HousePanel : Panel
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public int Radius { get; set; } = 8;
 
+    /// <summary>Find just led here: an accent border, for a moment.</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool Found { get => _found; set { if (_found == value) return; _found = value; Invalidate(); } }
+    private bool _found;
+
     protected override void OnPaintBackground(PaintEventArgs e)
     {
         var g = e.Graphics;
@@ -1024,8 +1113,9 @@ public sealed class HousePanel : Panel
         using (var path = HouseDraw.Rounded(new RectangleF(0, 0, Width, Height), radius))
         using (var brush = new SolidBrush(BackColor))
             g.FillPath(brush, path);
-        using (var path = HouseDraw.Rounded(new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f), radius))
-        using (var pen = new Pen(Theme.Line(Theme.CurrentDark)))
+        float line = _found ? Theme.Pxf(2, DeviceDpi) : 1f;
+        using (var path = HouseDraw.Rounded(new RectangleF(line / 2, line / 2, Width - line, Height - line), radius))
+        using (var pen = new Pen(_found ? Theme.Accent : Theme.Line(Theme.CurrentDark), line))
             g.DrawPath(pen, path);
     }
 
@@ -1209,7 +1299,7 @@ public sealed class HouseProgressBar : Control
             value = Math.Clamp(value, 0, 1);
             if (Math.Abs(value - _value) < 0.0005) return;
             _value = value;
-            AccessibleDescription = $"{Math.Round(_value * 100)}%";
+            if (IsHandleCreated) AccessibilityNotifyClients(AccessibleEvents.ValueChange, -1);
             if (!_indeterminate) Invalidate();
         }
     }
@@ -1221,7 +1311,17 @@ public sealed class HouseProgressBar : Control
         set { if (_indeterminate == value) return; _indeterminate = value; UpdateTimer(); Invalidate(); }
     }
 
-    private void UpdateTimer() => _timer.Enabled = _indeterminate && Visible && IsHandleCreated;
+    // With Windows' animation effects off the bar stands still, and the words ("Verifying…") carry it.
+    private void UpdateTimer() => _timer.Enabled = _indeterminate && Visible && IsHandleCreated && !(_still = Theme.LessMotion);
+    private bool _still;
+
+    protected override AccessibleObject CreateAccessibilityInstance() => new ProgressAccessible(this);
+
+    private sealed class ProgressAccessible(HouseProgressBar owner) : ControlAccessibleObject(owner)
+    {
+        public override AccessibleRole Role => AccessibleRole.ProgressBar;
+        public override string? Value { get => owner._indeterminate ? null : $"{Math.Round(owner._value * 100)}%"; set { } }
+    }
 
     protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); UpdateTimer(); }
     protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); UpdateTimer(); }
@@ -1238,14 +1338,15 @@ public sealed class HouseProgressBar : Control
         float h = Height, r = h / 2f;
         var track = new RectangleF(0, 0, Width, h);
         using var trackPath = HouseDraw.Rounded(track, r);
-        using (var brush = new SolidBrush(Theme.Line(dark))) g.FillPath(brush, trackPath);
+        using (var brush = new SolidBrush(Theme.Contrast ? SystemColors.Window : Theme.Line(dark))) g.FillPath(brush, trackPath);
+        if (Theme.Contrast) using (var edge = new Pen(SystemColors.WindowText)) g.DrawPath(edge, trackPath);
 
         RectangleF fill;
         if (_indeterminate)
         {
             // A segment a third of the track wide, crossing it every 1.4 s (clock-based, so a late tick doesn't stutter).
             float seg = Math.Max(h * 4, Width / 3f);
-            float t = (Environment.TickCount64 % 1400) / 1400f;
+            float t = _still ? 0.5f : (Environment.TickCount64 % 1400) / 1400f;
             fill = new RectangleF(-seg + t * (Width + seg), 0, seg, h);
         }
         else
@@ -1307,6 +1408,8 @@ internal static class HouseMenu
             menu.HandleCreated += (_, _) => HouseDraw.RoundPopup(menu.Handle, Theme.Line(Theme.CurrentDark));
             menu.Opened += (_, _) => HouseDraw.RoundPopup(menu.Handle, Theme.Line(Theme.CurrentDark));
             menu.Closed += (_, _) => Tip.Hide(menu);
+            menu.Opened += (_, _) => MenuTyping.Opened(menu);
+            menu.Closed += (_, _) => MenuTyping.Closed(menu);
         }
         foreach (ToolStripItem item in menu.Items) ApplyItem(item, dpi);
     }
@@ -1332,6 +1435,56 @@ internal static class HouseMenu
             item.MouseLeave += (_, _) => { if (item.Owner is { } owner) Tip.Hide(owner); };
         }
         if (item is ToolStripMenuItem mi && mi.HasDropDownItems) Apply(mi.DropDown, dpi);
+    }
+}
+
+/// <summary>Letters typed while a house menu is open. Windows Forms presses an entry at once when it is the only one that
+/// starts with the letter, so a key meant to find Uninstall would run it. Here a letter only moves (<see cref="TypeAhead"/>),
+/// and Enter presses.</summary>
+internal sealed class MenuTyping : IMessageFilter
+{
+    private static readonly MenuTyping Filter = new();
+    private static readonly List<ToolStripDropDown> Open = new();
+    private readonly TypeAhead _type = new();
+
+    /// <summary>A house menu is open: no shortcut of the window's acts behind it.</summary>
+    public static bool AnyOpen { get { Open.RemoveAll(m => m.IsDisposed || !m.Visible); return Open.Count > 0; } }
+
+    public static void Opened(ToolStripDropDown menu)
+    {
+        if (Open.Count == 0) Application.AddMessageFilter(Filter);
+        Open.Remove(menu);
+        Open.Add(menu);
+        Filter._type.Clear();
+    }
+
+    public static void Closed(ToolStripDropDown menu)
+    {
+        Open.Remove(menu);
+        Filter._type.Clear();
+        if (Open.Count == 0) Application.RemoveMessageFilter(Filter);
+    }
+
+    public bool PreFilterMessage(ref Message m)
+    {
+        const int KeyDown = 0x0100, Char = 0x0102, Space = 0x20;
+        if (m.Msg is not (KeyDown or Char) || !AnyOpen) return false;
+        var now = TimeSpan.FromMilliseconds(Environment.TickCount64);
+        int key = (int)(long)m.WParam;
+        // While letters are being gathered a space is one of them; otherwise it presses, as always.
+        if (m.Msg == KeyDown) return key == Space && _type.Typing(now) && Move(' ', now);
+        if (key == Space) return _type.Typing(now);
+        return !char.IsControl((char)key) && Move((char)key, now);
+    }
+
+    private bool Move(char letter, TimeSpan now)
+    {
+        var menu = Open[^1];
+        var items = menu.Items.Cast<ToolStripItem>().ToList();
+        int at = _type.Type(letter, now, items.Select(i => i is ToolStripMenuItem && i.Available ? i.Text : null).ToList(),
+                            items.FindIndex(i => i.Selected));
+        if (at >= 0) items[at].Select();
+        return true;   // a letter that finds nothing does nothing
     }
 }
 
@@ -1371,7 +1524,7 @@ internal sealed class HouseMenuRenderer : ToolStripProfessionalRenderer
         float left = shown.Left - item.Bounds.Left + inset, right = Math.Min(item.Width, shown.Right - item.Bounds.Left) - inset;
         var r = new RectangleF(left, Theme.Pxf(1f, dpi), right - left, item.Height - Theme.Pxf(2f, dpi));
         using var path = HouseDraw.Rounded(r, Theme.Pxf(Theme.RCtl, dpi));
-        using var brush = new SolidBrush(Theme.Blend(Theme.Fg(Dark), Theme.Surface(Dark), 0.08));
+        using var brush = new SolidBrush(Theme.Contrast ? SystemColors.Highlight : Theme.Blend(Theme.Fg(Dark), Theme.Surface(Dark), 0.08));
         g.FillPath(brush, path);
     }
 
@@ -1379,8 +1532,9 @@ internal sealed class HouseMenuRenderer : ToolStripProfessionalRenderer
     {
         bool dark = Dark;
         bool shortcut = e.Item is ToolStripMenuItem mi && !string.IsNullOrEmpty(e.Text) && e.Text != mi.Text;
-        var color = !e.Item.Enabled ? Theme.Muted(dark) : shortcut ? Theme.Sub(dark)
-                  : ReferenceEquals(e.Item.Tag, HouseMenuRenderer.DangerTag) ? Theme.Danger : Theme.Fg(dark);
+        bool lit = Theme.Contrast && e.Item.Enabled && (e.Item.Selected || e.Item.Pressed);
+        var color = lit ? SystemColors.HighlightText : !e.Item.Enabled ? (Theme.Contrast ? SystemColors.GrayText : Theme.Muted(dark)) : shortcut ? Theme.Sub(dark)
+                  : ReferenceEquals(e.Item.Tag, HouseMenuRenderer.DangerTag) ? Theme.DangerText : Theme.Fg(dark);
         TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, color, e.TextFormat | TextFormatFlags.NoPrefix);
     }
 
@@ -1391,7 +1545,8 @@ internal sealed class HouseMenuRenderer : ToolStripProfessionalRenderer
         g.SmoothingMode = SmoothingMode.AntiAlias;
         var r = e.ImageRectangle;
         float s = Theme.Pxf(12f, dpi), cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f;
-        var color = e.Item.Enabled ? Theme.Accent : Theme.Muted(Dark);
+        var color = !e.Item.Enabled ? Theme.Muted(Dark) : !Theme.Contrast ? Theme.Accent
+                  : e.Item.Selected ? SystemColors.HighlightText : SystemColors.WindowText;
         using var pen = new Pen(color, Theme.Pxf(1.8f, dpi)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
         g.DrawLines(pen, new[]
         {

@@ -278,6 +278,10 @@ enum WebTriggerHTTP {
         guard ctype == "application/json" else {
             return (WebTriggerReply(400, ["ok": false, "error": "Send a JSON body (e.g. {} or {\"token\": \"…\"})."]), text)
         }
+        // Without a length nobody can tell whether the whole request arrived, so nothing runs.
+        guard req.headers["content-length"] != nil else {
+            return (WebTriggerReply(400, ["ok": false, "error": "Send the body with its Content-Length ({} is enough)."]), text)
+        }
         guard req.length >= 0, req.length <= WebTriggerContract.maxBody, let bodyData = req.body else {
             return (WebTriggerReply(400, ["ok": false, "error": "The request body is too large."]), text)
         }
@@ -337,6 +341,34 @@ enum WebTriggerHTTP {
 /// Owns the listening socket (Network.framework). `run(actionId, source)` does the work on the main actor, as if the
 /// person had pressed the button; `listing()` gives GET /actions; the token is set by the app ("" = none); `log` gets one
 /// plain line per start / stop / refusal (never the token).
+/// How many connections the trigger serves at once: 16, of which one other computer can have 8, and 4 only this computer can
+/// take. So one faulty machine on the network can't shut out the rest, and no other machine can shut out this one. Every
+/// connection carries one request, so a dashboard never comes near its 8. The same on Windows.
+struct WebTriggerPlaces {
+    static let total = 16, perOther = 8, keptForHere = 4
+    private(set) var open = 0
+    private var others: [String: Int] = [:]
+
+    /// True = served; hand it back with `leave`. False = dropped, never queued.
+    mutating func enter(_ caller: String, here: Bool) -> Bool {
+        if here {
+            guard open < Self.total else { return false }
+        } else {
+            guard others.values.reduce(0, +) < Self.total - Self.keptForHere, open < Self.total,
+                  others[caller, default: 0] < Self.perOther else { return false }
+            others[caller, default: 0] += 1
+        }
+        open += 1
+        return true
+    }
+
+    mutating func leave(_ caller: String, here: Bool) {
+        open = max(0, open - 1)
+        guard !here, let n = others[caller] else { return }
+        others[caller] = n > 1 ? n - 1 : nil
+    }
+}
+
 final class WebTriggerServer: @unchecked Sendable {
     typealias Runner = @Sendable (_ actionId: String, _ source: String) async -> WebTriggerReply
     typealias Lister = @Sendable () async -> [WebTriggerAction]
@@ -349,7 +381,7 @@ final class WebTriggerServer: @unchecked Sendable {
     private let lock = NSLock()
     private var listener: NWListener?
     private var tokenValue = ""
-    private var connections = 0
+    private var places = WebTriggerPlaces()
     private var _address = ""
     private var _port = 0
     private var _error = ""
@@ -482,16 +514,24 @@ final class WebTriggerServer: @unchecked Sendable {
     }
 
     private func accept(_ conn: NWConnection) {
-        let ok: Bool = locked {
-            guard connections < 16 else { return false }
-            connections += 1
-            return true
-        }
-        guard ok else { conn.cancel(); return }   // too many at once: drop, never queue
-        WebTriggerConnection(conn: conn, server: self).begin()
+        let ip = WebTriggerServer.caller(conn)
+        // This computer: loopback, or its own network address, when the trigger listens on that one.
+        let here = WebTriggerContract.parseIP(ip)?.isLoopback == true || locked { _address == "\(ip):\(_port)" }
+        guard locked({ places.enter(ip, here: here) }) else { conn.cancel(); return }   // too many at once: drop, never queue
+        WebTriggerConnection(conn: conn, server: self, ip: ip, here: here).begin()
     }
 
-    fileprivate func connectionDone() { locked { connections = max(0, connections - 1) } }
+    fileprivate func connectionDone(_ ip: String, here: Bool) { locked { places.leave(ip, here: here) } }
+
+    private static func caller(_ conn: NWConnection) -> String {
+        guard case .hostPort(let host, _) = conn.endpoint else { return "?" }
+        switch host {
+        case .ipv4(let a): return "\(a)"
+        case .ipv6(let a): return "\(a)"
+        case .name(let n, _): return n
+        @unknown default: return "?"
+        }
+    }
 
     fileprivate var callbackQueue: DispatchQueue { queue }
 
@@ -635,10 +675,14 @@ private final class WebTriggerConnection: @unchecked Sendable {
     private let server: WebTriggerServer
     private var buffer = Data()
     private var finished = false
+    private let ip: String
+    private let here: Bool
 
-    init(conn: NWConnection, server: WebTriggerServer) {
+    init(conn: NWConnection, server: WebTriggerServer, ip: String, here: Bool) {
         self.conn = conn
         self.server = server
+        self.ip = ip
+        self.here = here
     }
 
     func begin() {
@@ -658,7 +702,7 @@ private final class WebTriggerConnection: @unchecked Sendable {
                 self.send(WebTriggerHTTP.response(WebTriggerReply(400, ["ok": false, "error": "Bad request."]),
                                                   text: false, product: self.server.product))
             case .request(let req):
-                let ip = self.remoteIP()
+                let ip = self.ip
                 let server = self.server
                 Task { [self] in
                     let data = await server.answer(req, ip: ip)
@@ -666,18 +710,6 @@ private final class WebTriggerConnection: @unchecked Sendable {
                 }
             }
         }
-    }
-
-    private func remoteIP() -> String {
-        if case .hostPort(let host, _) = conn.endpoint {
-            switch host {
-            case .ipv4(let a): return "\(a)"
-            case .ipv6(let a): return "\(a)"
-            case .name(let n, _): return n
-            @unknown default: return "?"
-            }
-        }
-        return "?"
     }
 
     private func send(_ data: Data) {
@@ -689,6 +721,6 @@ private final class WebTriggerConnection: @unchecked Sendable {
         if finished { return }
         finished = true
         conn.cancel()
-        server.connectionDone()
+        server.connectionDone(ip, here: here)
     }
 }

@@ -74,6 +74,19 @@ public class AppDataFoldersTests
         }
     }
 
+    /// <summary>Every app in the catalogue has its picture in the launcher: without it an app that isn't installed shows a
+    /// letter, and one whose .exe has no icon shows Windows' own blank window.</summary>
+    [Fact]
+    public void EveryAppsPictureIsBuiltIn()
+    {
+        var project = File.ReadAllText(Path.Combine(RepoRoot(), "JBTheatreToolsWin", "JBTheatreTools.csproj"));
+        Assert.All(Catalog.Load(Path.Combine(RepoRoot(), "catalog.json")).Apps, app =>
+        {
+            Assert.True(File.Exists(Path.Combine(RepoRoot(), "icons", app.Id + ".png")), $"icons/{app.Id}.png");
+            Assert.Contains($"Include=\"../icons/{app.Id}.png\" LogicalName=\"rowicon-{app.Id}.png\"", project);
+        });
+    }
+
     /// The repo root (catalog.json), from this source file's path.
     private static string RepoRoot([CallerFilePath] string here = "") =>
         Path.GetFullPath(Path.Combine(Path.GetDirectoryName(here)!, "..", ".."));

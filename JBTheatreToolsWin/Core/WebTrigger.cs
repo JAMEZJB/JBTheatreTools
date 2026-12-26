@@ -141,6 +141,46 @@ public sealed class OneAtATime
     public void Exit() => Volatile.Write(ref _held, 0);
 }
 
+/// <summary>How many connections the trigger serves at once: 16, of which one other computer can have 8, and 4 only this
+/// computer can take. So one faulty machine on the network can't shut out the rest, and no other machine can shut out this
+/// one. Every connection carries one request, so a dashboard never comes near its 8. The same on the Mac.</summary>
+public sealed class WebTriggerPlaces
+{
+    public const int Total = 16, PerOther = 8, KeptForHere = 4;
+    private readonly object _lock = new();
+    private readonly Dictionary<string, int> _others = new();
+    private int _open;
+
+    public int Open { get { lock (_lock) return _open; } }
+
+    /// <summary>True = served; hand it back with <see cref="Leave"/>. False = dropped, never queued.</summary>
+    public bool Enter(string caller, bool here)
+    {
+        lock (_lock)
+        {
+            if (_open >= Total) return false;
+            if (!here)
+            {
+                int mine = _others.GetValueOrDefault(caller);
+                if (mine >= PerOther || _others.Values.Sum() >= Total - KeptForHere) return false;
+                _others[caller] = mine + 1;
+            }
+            _open++;
+            return true;
+        }
+    }
+
+    public void Leave(string caller, bool here)
+    {
+        lock (_lock)
+        {
+            _open = Math.Max(0, _open - 1);
+            if (here || !_others.TryGetValue(caller, out var n)) return;
+            if (n > 1) _others[caller] = n - 1; else _others.Remove(caller);
+        }
+    }
+}
+
 /// <summary>Owns the listening socket. <c>run(actionId, source)</c> does the work (the launcher's own checks, as if the
 /// person had pressed the button in the window); <c>listing()</c> → [{id, name}]; <c>token()</c> → '' when none is set;
 /// <c>log</c> gets one plain line per start / stop / refusal (never the token).</summary>
@@ -149,14 +189,15 @@ public sealed class WebTriggerServer
     public delegate (int Status, JsonObject Reply) Runner(string actionId, string source);
 
     private const int MaxHeaderBytes = 8192;
-    private const int MaxConnections = 16;
+    /// <summary>A whole request must arrive in this time, however slowly it is sent.</summary>
+    public static readonly TimeSpan RequestTime = TimeSpan.FromSeconds(10);
     private static readonly JsonSerializerOptions JsonOut = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     private readonly Runner _run;
     private readonly Func<IReadOnlyList<(string Id, string Name)>?> _listing;
     private readonly Func<string> _expected;
     private readonly Action<string> _log;
-    private readonly SemaphoreSlim _connections = new(MaxConnections, MaxConnections);
+    private readonly WebTriggerPlaces _places = new();
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
 
@@ -272,12 +313,22 @@ public sealed class WebTriggerServer
                 try { await Task.Delay(50, ct).ConfigureAwait(false); } catch (OperationCanceledException) { return; }
                 continue;
             }
-            if (!_connections.Wait(0)) { client.Dispose(); continue; }   // too many at once: drop, never queue
+            string caller;
+            bool here;
+            try
+            {
+                var remote = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+                caller = remote?.ToString() ?? "?";
+                // This computer: loopback, or its own network address at both ends.
+                here = remote != null && (IPAddress.IsLoopback(remote) || remote.Equals((client.Client.LocalEndPoint as IPEndPoint)?.Address));
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { client.Dispose(); continue; }
+            if (!_places.Enter(caller, here)) { client.Dispose(); continue; }   // too many at once: drop, never queue
             _ = Task.Run(() =>
             {
                 try { Serve(client); }
                 catch (Exception) { /* one bad connection never stops the listener */ }
-                finally { client.Dispose(); _connections.Release(); }
+                finally { client.Dispose(); _places.Leave(caller, here); }
             });
         }
     }
@@ -331,12 +382,20 @@ public sealed class WebTriggerServer
 
     private static Request? ReadRequest(Stream stream)
     {
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        int Read(byte[] into, int at, int count)
+        {
+            var left = RequestTime - started.Elapsed;
+            if (left <= TimeSpan.Zero) throw new IOException("The request took too long to arrive.");
+            stream.ReadTimeout = (int)Math.Clamp(left.TotalMilliseconds, 1, 5000);
+            return stream.Read(into, at, count);
+        }
         var buf = new byte[MaxHeaderBytes];
         int have = 0, headerEnd = -1;
         while (headerEnd < 0)
         {
             if (have >= MaxHeaderBytes) return null;
-            int n = stream.Read(buf, have, MaxHeaderBytes - have);
+            int n = Read(buf, have, MaxHeaderBytes - have);
             if (n <= 0) return null;
             have += n;
             headerEnd = IndexOf(buf, have, "\r\n\r\n"u8);
@@ -365,7 +424,7 @@ public sealed class WebTriggerServer
             Array.Copy(buf, start, body, 0, Math.Max(0, got));
             while (got < length)
             {
-                int n = stream.Read(body, got, length - got);
+                int n = Read(body, got, length - got);
                 if (n <= 0) return null;
                 got += n;
             }
@@ -422,6 +481,9 @@ public sealed class WebTriggerServer
         var ctype = (Header(req, "Content-Type") ?? "").Split(';')[0].Trim().ToLowerInvariant();
         if (ctype != "application/json")
             return (400, new JsonObject { ["ok"] = false, ["error"] = "Send a JSON body (e.g. {} or {\"token\": \"…\"})." }, text);
+        // Without a length nobody can tell whether the whole request arrived, so nothing runs.
+        if (Header(req, "Content-Length") == null)
+            return (400, new JsonObject { ["ok"] = false, ["error"] = "Send the body with its Content-Length ({} is enough)." }, text);
         if (req.Length is < 0 or > WebTriggerContract.MaxBody || req.Body == null)
             return (400, new JsonObject { ["ok"] = false, ["error"] = "The request body is too large." }, text);
         JsonNode? body;

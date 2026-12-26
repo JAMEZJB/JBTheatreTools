@@ -71,7 +71,7 @@ public static class SettingsFileWrite
     }
 }
 
-/// <summary>The saved web trigger settings and what Settings does with them (SettingsDialog.cs passes the launcher's
+/// <summary>The saved web trigger settings and what Settings does with them (SettingsPages.cs passes the launcher's
 /// settings, its Credential Manager entry and the main window's apply callback; the tests pass an in-memory one).</summary>
 public interface IWebTriggerStore
 {
@@ -105,7 +105,7 @@ public interface IWebTriggerStore
 /// leave the field as typed), and the problem to keep showing until it is addressed ('' = none).</summary>
 public sealed record TriggerOutcome(bool Checked, bool ClearTokenField, string? Bind, string Error);
 
-/// <summary>Settings' Dashboard web trigger section: SettingsDialog.SaveTrigger and RemoveTriggerToken hand their
+/// <summary>Settings' Dashboard web trigger section: SettingsPages.SaveTrigger and RemoveTriggerToken hand their
 /// decisions here, and the status line (also refreshed every second) goes through <see cref="Status"/>, so a problem
 /// stays in view until a later save clears it.</summary>
 public sealed class WebTriggerPanel

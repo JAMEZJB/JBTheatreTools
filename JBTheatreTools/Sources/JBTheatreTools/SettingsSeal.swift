@@ -26,6 +26,7 @@ enum SettingsSeal {
         case wrongPassphrase
         case damaged
         case unsupported
+        case wontRun
         case emptyPassphrase
 
         var errorDescription: String? {
@@ -33,6 +34,7 @@ enum SettingsSeal {
             case .wrongPassphrase: return "That passphrase doesn't open this backup."
             case .damaged: return "The backup's password section is damaged."
             case .unsupported: return "The backup's password section was made by a newer app."
+            case .wontRun: return "The backup's password section uses settings this app won't run."
             case .emptyPassphrase: return "Enter a passphrase."
             }
         }
@@ -109,25 +111,42 @@ enum SettingsSeal {
         ]
     }
 
-    static func unseal(_ box: [String: Any], passphrase: String, aad: Data) throws -> Data {
-        guard box["alg"] as? String == algorithm, let kdf = box["kdf"] as? [String: Any] else { throw SealError.unsupported }
-        guard kdf["name"] as? String == pbkdf2Name else { throw SealError.unsupported }
-        guard let rounds = (kdf["iterations"] as? NSNumber)?.intValue, (minRounds...maxRounds).contains(rounds) else {
-            throw SealError.unsupported
+    /// The parts of a sealed box, once its form has been checked.
+    struct Parts { let rounds: Int, salt: Data, nonce: Data, ct: Data, tag: Data }
+
+    /// Everything about a sealed box that can be judged without the passphrase, in the order every app of the suite uses,
+    /// so a damaged file is called damaged and never "wrong passphrase". Call it before asking for a missing passphrase.
+    @discardableResult
+    static func check(_ box: [String: Any]) throws -> Parts {
+        guard let alg = box["alg"] as? String else { throw SealError.damaged }
+        guard alg == algorithm else { throw SealError.unsupported }
+        guard let kdf = box["kdf"] as? [String: Any], let name = kdf["name"] as? String else { throw SealError.damaged }
+        guard name == pbkdf2Name else { throw SealError.unsupported }
+        // A whole JSON number: not text, not true, not 600000.0.
+        guard let n = kdf["iterations"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), !CFNumberIsFloatType(n) else {
+            throw SealError.damaged
         }
-        func b64(_ v: Any?) throws -> Data {
-            guard let s = v as? String, let d = Data(base64Encoded: s) else { throw SealError.damaged }
+        guard n.compare(NSNumber(value: minRounds)) != .orderedAscending,
+              n.compare(NSNumber(value: maxRounds)) != .orderedDescending else { throw SealError.wontRun }
+        func b64(_ v: Any?, count: Int? = nil) throws -> Data {
+            guard let s = v as? String, let d = Data(base64Encoded: s), !d.isEmpty, count == nil || d.count == count else {
+                throw SealError.damaged
+            }
             return d
         }
-        let salt = try b64(kdf["salt"]), nonce = try b64(box["nonce"]), ct = try b64(box["ct"]), given = try b64(box["tag"])
-        let key = pbkdf2(passphrase, salt: salt, rounds: rounds)
+        return Parts(rounds: n.intValue, salt: try b64(kdf["salt"], count: 16), nonce: try b64(box["nonce"], count: 16),
+                     ct: try b64(box["ct"]), tag: try b64(box["tag"], count: SHA256.byteCount))
+    }
+
+    static func unseal(_ box: [String: Any], passphrase: String, aad: Data) throws -> Data {
+        let p = try check(box)
+        let key = pbkdf2(passphrase, salt: p.salt, rounds: p.rounds)
         // CryptoKit's check compares in constant time.
-        guard given.count == SHA256.byteCount,
-              HMAC<SHA256>.isValidAuthenticationCode(given, authenticating: tagMessage(aad: aad, nonce: nonce, ct: ct),
+        guard HMAC<SHA256>.isValidAuthenticationCode(p.tag, authenticating: tagMessage(aad: aad, nonce: p.nonce, ct: p.ct),
                                                      using: SymmetricKey(data: key.suffix(32))) else {
             throw SealError.wrongPassphrase
         }
-        return xor(ct, stream(key: Data(key.prefix(32)), nonce: nonce, count: ct.count))
+        return xor(p.ct, stream(key: Data(key.prefix(32)), nonce: p.nonce, count: p.ct.count))
     }
 
     private static func tagMessage(aad: Data, nonce: Data, ct: Data) -> Data {

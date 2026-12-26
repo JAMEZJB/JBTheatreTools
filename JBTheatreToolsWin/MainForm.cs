@@ -6,77 +6,28 @@ using System.Text.Json.Nodes;
 
 namespace JBTheatreTools;
 
-public sealed class MainForm : Form
+public sealed partial class MainForm : Form
 {
     private readonly AppSettings _settings = AppSettings.LoadHonouringOff();   // an Off that couldn't be saved last time counts as Off, and is saved again
     private Catalog _catalog = new();
     private readonly List<AppRowControl> _rows = new();
 
     private readonly RowList _list = new();
-    private readonly Panel _tokenBanner = new();
-    private readonly Label _tokenBannerText = new();
-    private readonly Panel _updateBanner = new();
-    private readonly Label _updateBannerText = new();
-    // Header buttons in the house roles (macOS header): Download / Update All is the one accent-filled primary; the
-    // rest are quiet secondaries with Windows' own symbols (Segoe Fluent Icons / MDL2) where the mac shows SF Symbols.
-    private readonly HouseButton _refresh = new(HouseRole.Secondary) { Symbol = "\uE72C" };
-    private readonly HouseButton _downloadAll = new(HouseRole.Primary);
-    private readonly HouseButton _viewToggle = new(HouseRole.Secondary);
-    private readonly HouseButton _settingsBtn = new(HouseRole.Secondary) { Symbol = "\uE713" };
-    private readonly IdentityTileControl _identity = new();
-    private readonly Label _title = new();
-    private readonly Label _subtitle = new();
-    /// <summary>"24 installed · 0 updates available" under the subtitle (parity with the Android status row).</summary>
-    private readonly Label _statusLine = new();
-    private readonly Label _credit = new();
-    private readonly Panel _header = new();
-    private readonly Panel _footer = new();
-    private readonly HouseButton _updateBtn = new(HouseRole.Primary);
-    private readonly HouseButton _tokenBtn = new(HouseRole.Secondary);
-    private readonly HouseButton _moreBtn = new(HouseRole.Secondary) { Symbol = "\uE712", Chevron = true };
 
-    // Show lock (installs / updates / removals paused) and the one-time "Updated to vX" notice.
-    private readonly Panel _lockBanner = new();
-    private readonly Label _lockBannerText = new();
-    private readonly HouseButton _unlockBtn = new(HouseRole.Primary);   // the confirm behind it keeps the lock on by default
-    /// <summary>Retry, shown when claude.json couldn't take the launcher's show lock (the apps don't see it).</summary>
-    private readonly HouseButton _retryLockBtn = new(HouseRole.Secondary);
-    /// <summary>"Replace Damaged File", shown when the reason is a damaged claude.json (a Retry can't land on it).</summary>
-    private readonly HouseButton _replaceDamagedBtn = new(HouseRole.Secondary);
     /// <summary>The suite-wide show lock in claude.json, and a write to it that didn't land.</summary>
     /// <remarks>One quick try on the UI thread (about 60 ms at most), the patient write (2 s for claude.json.lock) off it.</remarks>
     private readonly SharedShowLock _sharedLock = SharedShowLock.ClaudeFile();
     /// <summary>The app details' per-app show lock writes, and any that failed (said in the lock banner, with Retry).</summary>
     private readonly AppShowLockWrites _appLockWrites = AppShowLockWrites.ClaudeFile();
-    private readonly Panel _whatsNewBanner = new();
-    private readonly Label _whatsNewText = new();
-    private readonly HouseButton _whatsNewBtn = new(HouseRole.Secondary);
-    private readonly HouseButton _whatsNewDismiss = new(HouseRole.Secondary);
-
-    // Find & filter bar, and the empty-result line shown in the list. The search field is a borderless TextBox in a
-    // house well; the status filter is the macOS filter bar's segmented control (All / Installed / Updates / Not installed).
-    private readonly Panel _filterBar = new();
-    private readonly HouseTextField _searchBox = new(searchGlyph: true);
-    private TextBox _search => _searchBox.Box;
-    private readonly HouseSegmented _statusFilter =
-        new(Enum.GetValues<StatusFilter>().Select(AppFilter.Label)) { AccessibleName = "Show" };
-    private readonly Label _filterCount = new();
-    // The find bar matched nothing (the macOS noMatches band): a magnifier, what was searched for, and Clear Filter.
-    private readonly Panel _noMatches = new();
-    private readonly Label _noMatchesText = new();
-    private readonly HouseButton _clearFilter = new(HouseRole.Secondary) { Text = "Clear Filter", AutoSize = true };
-
     // Scheduled checks, batch control and per-row download cancellation.
     private readonly System.Windows.Forms.Timer _scheduler = new() { Interval = 60_000 };
     private DateTimeOffset? _lastCheck;
     private bool _refreshing;
-    private bool _showCheckingStatus;
     private bool _batchRunning;
     private CancellationTokenSource? _batchCts;
     private readonly Dictionary<AppRowControl, Dictionary<string, CancellationTokenSource>> _rowCts = new();
     private bool _hiddenToTray;
     private bool _balloonShowing;
-    private bool _historyOpening;
     private readonly ToolTip _headerTip = HouseTip.Create();
 
     // DPI: every pixel number in this form is a 96-DPI design value scaled through S() at the form's
@@ -84,7 +35,6 @@ public sealed class MainForm : Form
     // framework's AutoScale pass is switched OFF (AutoScaleMode.None) so there is exactly one source of
     // truth — RescaleChrome/RescaleAll — which also runs on a Per-Monitor V2 DPI change.
     private int _chromeDpi;
-    private readonly List<Font> _chromeFonts = new();
     private int S(int v) => Theme.Px(v, DeviceDpi);
     /// <summary>Width the list's rows / section headers stretch to: the list's client width less its padding, and less
     /// the vertical scrollbar when the content is about to need one (see RowList).</summary>
@@ -98,30 +48,6 @@ public sealed class MainForm : Form
                 w -= SystemInformation.GetVerticalScrollBarWidthForDpi(DeviceDpi);
             return Math.Max(S(200), w);
         }
-    }
-
-    /// <summary>The app list. Its rows and section headers are sized to the list's width at the START of each of its
-    /// layout passes (<see cref="BeforeLayout"/>), before WinForms works out the scrollbars. They used to be sized in a
-    /// Resize handler, which runs after the pass the resize itself triggers: shrinking the window laid out the old,
-    /// wider rows first, the horizontal scrollbar came on, and once on, ScrollableControl keeps its display rectangle at
-    /// the old width — so the scrollbar stayed (the minimum-width bug) although every row fitted. Sizing them first,
-    /// and leaving room for a vertical scrollbar the pass is about to add, means they never overflow.</summary>
-    private sealed class RowList : FlowLayoutPanel
-    {
-        public Action? BeforeLayout;
-
-        public RowList() { DoubleBuffered = true; }   // the live drag-reorder reflow doesn't flicker
-
-        protected override void OnLayout(LayoutEventArgs levent)
-        {
-            SuspendLayout();   // the width changes below mustn't each start a layout of their own
-            try { BeforeLayout?.Invoke(); }
-            finally { ResumeLayout(false); }
-            base.OnLayout(levent);
-        }
-
-        // A scrollbar appearing or going changes only the client size, which doesn't lay the panel out by itself.
-        protected override void OnClientSizeChanged(EventArgs e) { base.OnClientSizeChanged(e); PerformLayout(); }
     }
 
     // Tray support for the "keep running" close behaviour.
@@ -140,64 +66,20 @@ public sealed class MainForm : Form
     private const string PinnedKey = "pinned";
     private const string Uncategorised = "Other";
 
-    // Notice-banner messages (the banner doubles as the no-creds / bad-creds / no-access notice).
-    // Worded per auth mode: "token" = GitHub PAT, "server" = download server (full releases need no passphrase; the
-    // suite passphrase adds development builds).
-    // Download-server mode can always download, so its no-creds wording only shows in a build with no download server.
+    /// <summary>Why an import can't download: said in its own box.</summary>
     private string NoCredsMsg => _settings.AuthMode == "server"
         ? "Downloads aren't available: this build has no download server."
-        : "Add a GitHub token to enable downloads  —  Settings → paste a fine-grained PAT.";
-    private string BadCredsMsg => _settings.AuthMode == "server"
-        ? "The download server rejected the passphrase  —  check it in Settings."
-        : "Your GitHub token is invalid or expired  —  open Settings to paste a new one.";
-    private string NoAccessMsg => _settings.AuthMode == "server"
-        ? "No apps are reachable right now  —  check the passphrase in Settings, or ask whoever set up your access."
-        : "This token can’t access any apps  —  check its repository access, or ask whoever set up your access.";
-    // Download server without a passphrase: there is no passphrase to check.
-    private const string AllHiddenMsg = EmptyListNotice.AllHiddenText;
-    private const string NoAccessFullReleasesMsg = "No apps are reachable right now  —  try again in a moment.";
+        : "Add a GitHub token first: Settings, Download access.";
 
     public MainForm()
     {
         Text = "JB Theatre Tools";
         AutoScaleMode = AutoScaleMode.None;   // see the DPI note on the fields above
-        ClientSize = new Size(S(800), S(560));   // the header's subtitle fits beside the buttons at this width (Inter)
+        ClientSize = new Size(S(800), S(560));   // the sidebar fits beside the page at this width
         StartPosition = FormStartPosition.CenterScreen;
         TryLoadIcon();
 
-        var root = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 8,
-        };
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));    // header
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));    // launcher-update banner
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));    // "updated to vX" banner
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));    // show-lock banner
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));    // token banner
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));    // find & filter bar
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); // list
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));    // footer (credit)
-
-        root.Controls.Add(BuildHeader(), 0, 0);
-        root.Controls.Add(BuildUpdateBanner(), 0, 1);
-        root.Controls.Add(BuildWhatsNewBanner(), 0, 2);
-        root.Controls.Add(BuildLockBanner(), 0, 3);
-        root.Controls.Add(BuildTokenBanner(), 0, 4);
-        root.Controls.Add(BuildFilterBar(), 0, 5);
-
-        _list.Dock = DockStyle.Fill;
-        _list.FlowDirection = FlowDirection.TopDown;
-        _list.WrapContents = false;
-        _list.AutoScroll = true;
-        _list.BeforeLayout = FitListWidths;
-        _list.HandleCreated += (_, _) => HouseDraw.NativeTheme(_list, Theme.CurrentDark);
-        root.Controls.Add(_list, 0, 6);
-
-        root.Controls.Add(BuildFooter(), 0, 7);
-
-        Controls.Add(root);
+        BuildWindow();
 
         RescaleChrome();   // fonts, heights, paddings and fixed positions from the DPI (before the rows measure the list)
         Versions.DevChannel = _settings.DevChannel;   // before any release is picked
@@ -206,6 +88,7 @@ public sealed class MainForm : Form
         AdoptClaudeShowLock(initial: true);
         Activated += (_, _) => AdoptClaudeShowLock(initial: false);
         LoadCatalog();
+        Application.AddMessageFilter(_presses);
         if (WhatsNewCache.Load() is { } cachedNotes) ApplyWhatsNew(cachedNotes);   // last relay copy, for offline starts
         ApplyTheme();
         SetupTray();
@@ -219,18 +102,18 @@ public sealed class MainForm : Form
                 OfferStartFresh(damagedNote);
             // Again once visible: on Windows 11 (26100) DWM didn't honour the dark title bar set before the first show.
             Theme.ApplyTitleBar(this, Theme.IsDark(_settings.Appearance));
-            // Start in the search box (house plan: type to find an app), not on the first header button.
+            // Start in the filter box (type to narrow the apps), not on the first button.
             _search.Focus();
             // After an in-place update: tell the previous launcher this one is up (it then closes), and remove its old exe.
             LauncherUpdate.Started();
             LauncherInstall.AfterInstall();   // the first start after installing itself: the downloaded copy goes
-            RefreshDownloadAllButton();   // lays the header out (status line included) before any question covers it
+            RefreshDownloadAllButton();   // lays the top bar out before any question covers it
             if (OfferToInstallLauncher()) return;   // installed itself: the installed copy takes over
             PrepareLauncherWhatsNew();
             ApplyLock();
             _scheduler.Start();
             StartWebTrigger();   // the launcher's own process listens (with the window, or from the tray), and only when on
-            ShowNotice(AuthClient.CanDownload(_settings, _catalog.DownloadServer) ? null : NoCredsMsg);
+            ShowNotice(AuthClient.CanDownload(_settings, _catalog.DownloadServer) ? AccessNotice.None : AccessNotice.Missing);
             if (_settings.UpdateMode == "everyLaunch")
             {
                 await RefreshAllAsync();
@@ -347,199 +230,6 @@ public sealed class MainForm : Form
         _settings.Save();
     }
 
-    // --- UI construction ---
-
-    private Control BuildHeader()
-    {
-        var header = _header;
-        header.Dock = DockStyle.Fill;   // height, padding and the label positions come from RescaleChrome
-
-        _title.Text = "JB Theatre Tools";
-        _title.AutoSize = true;
-        _title.UseMnemonic = false;   // render a literal "&" (none here today, but future-proof)
-
-        // UseMnemonic=false so the literal "&" shows (default true eats "& " as an Alt-mnemonic prefix).
-        _subtitle.Text = "Install, update & launch the JB tool suite";
-        _subtitle.AutoSize = true;
-        _subtitle.UseMnemonic = false;
-
-        _statusLine.AutoSize = true;
-        _statusLine.UseMnemonic = false;
-
-        _refresh.Text = "Refresh";
-        _refresh.AutoSize = true;
-        _refresh.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        _refresh.Click += async (_, _) => await RefreshAllAsync();
-
-        // A single "Download All ▾" dropdown (parity with the macOS header menu): Update all (N),
-        // Download all apps, and — when any app ships a Full edition — Download all incl. Full editions.
-        _downloadAll.Text = "Download All";
-        _downloadAll.Chevron = true;
-        _downloadAll.AutoSize = true;
-        _downloadAll.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        _downloadAll.Visible = false;
-        _downloadAll.Click += (_, _) => { if (_batchRunning) StopBatch(); else ShowDownloadAllMenu(); };
-
-        _viewToggle.AutoSize = true;
-        _viewToggle.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        _viewToggle.Click += (_, _) => ToggleViewMode();
-
-        // Everything that isn't per-app: show lock, activity, setup files, diagnostics.
-        _moreBtn.Text = "More";
-        _moreBtn.AutoSize = true;
-        _moreBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        _moreBtn.Click += (_, _) => ShowMoreMenu();
-
-        _settingsBtn.Text = "Settings";
-        _settingsBtn.AutoSize = true;
-        _settingsBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        _settingsBtn.Click += (_, _) => OpenSettings();
-
-        // The macOS header's help tags (house tooltips).
-        _headerTip.SetToolTip(_refresh, "Check every app for updates (F5)");
-        _headerTip.SetToolTip(_viewToggle, "Switch between list and grid view (Ctrl+1 / Ctrl+2)");
-        _headerTip.SetToolTip(_moreBtn, "Show lock, activity, setup files and diagnostics");
-        _headerTip.SetToolTip(_settingsBtn, "Settings (Ctrl+,)");
-
-        header.Controls.AddRange(new Control[] { _identity, _title, _subtitle, _statusLine, _downloadAll, _viewToggle, _moreBtn, _refresh, _settingsBtn });
-        header.Resize += (_, _) => LayoutHeaderButtons();
-        return header;
-    }
-
-    /// <summary>Right-aligns the header buttons (Settings, Refresh, More, view toggle, Download All), centred on the
-    /// header's height (the macOS header is one centre-aligned row). The header never changes height with the window
-    /// width: when the buttons would reach the text column they first drop their symbols, then the subtitle and the
-    /// status line step aside (the macOS subtitle drops out the same way), and at the narrowest the identity tile
-    /// goes so the title keeps clear of the buttons.</summary>
-    private void LayoutHeaderButtons()
-    {
-        var buttons = new[] { _settingsBtn, _refresh, _moreBtn, _viewToggle, _downloadAll };
-        int Place()
-        {
-            int y = Math.Max(S(8), (_header.Height - _settingsBtn.Height) / 2);
-            int x = _header.Width - S(14), left = x;
-            foreach (var b in buttons)
-            {
-                b.Location = new Point(x - b.Width, y);
-                x = b.Left - S(8);
-                if (b.Visible) left = b.Left;
-            }
-            return left;
-        }
-        int withTile = S(14) + S(36) + S(12);   // the text column beside the identity tile
-        foreach (var b in buttons) b.ShowSymbol = true;
-        int leftmost = Place();
-        if (leftmost < withTile + Math.Max(_subtitle.Width, _statusLine.Width) + S(16))
-        {
-            foreach (var b in buttons) b.ShowSymbol = false;
-            leftmost = Place();
-        }
-        _identity.Visible = withTile + _title.Width + S(16) <= leftmost;
-        int tx = _identity.Visible ? withTile : S(14);
-        _title.Left = _subtitle.Left = _statusLine.Left = tx;
-        _subtitle.Visible = tx + _subtitle.Width + S(16) <= leftmost;
-        _statusLine.Visible = tx + _statusLine.Width + S(16) <= leftmost;
-        // The text column is centred on the header whichever lines show, so a subtitle that steps aside leaves no gap
-        // between the title and the status line (2 px between lines, as designed).
-        var lines = new List<Control> { _title };
-        if (_subtitle.Visible) lines.Add(_subtitle);
-        if (_statusLine.Visible) lines.Add(_statusLine);
-        int y = (_header.Height - (lines.Sum(l => l.Height) + S(2) * (lines.Count - 1))) / 2;
-        foreach (var l in lines) { l.Top = y; y = l.Bottom + S(2); }
-    }
-
-    private Control BuildUpdateBanner()
-    {
-        _updateBanner.Dock = DockStyle.Fill;   // height + positions come from RescaleChrome / LayoutBanner
-        _updateBanner.Visible = false;   // colours come from ApplyTheme (the accent wash is theme-dependent)
-
-        _updateBannerText.AutoSize = true;
-        _updateBannerText.UseMnemonic = false; // render the literal "&" (e.g. "quit & replace") — default true eats it
-        _updateBanner.Paint += (_, e) => BannerEdge(e, _updateBanner, Theme.Accent);
-
-        var download = _updateBtn;
-        download.Text = "Update";
-        download.AutoSize = true;
-        download.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        download.Click += async (_, _) => await UpdateLauncherAsync();
-
-        _updateBanner.Controls.Add(_updateBannerText);
-        _updateBanner.Controls.Add(download);
-        _updateBanner.Resize += (_, _) => LayoutBanner(_updateBanner, _updateBannerText, download);
-        _updateBannerText.TextChanged += (_, _) => LayoutBanner(_updateBanner, _updateBannerText, download);   // new text, new height
-        return _updateBanner;
-    }
-
-    /// <summary>A banner's height and the placement of its text + action button, from the DPI: the text
-    /// sits at (14, 13) and the button right-aligned at y=8 in the 44px design. The text wraps within the
-    /// space left of the buttons (a long notice ran on under them at the default and minimum widths), and
-    /// the banner grows to fit it: its height is the 44px design, floored at what the wrapped text needs.</summary>
-    private void LayoutBanner(Panel banner, Label text, params Button[] actions)
-    {
-        int x = banner.Width - S(14);
-        foreach (var action in actions)   // right to left, in the order given
-        {
-            action.Location = new Point(x - action.Width, S(8));
-            x = action.Left - S(8);
-        }
-        text.Location = new Point(S(14), S(13));
-        // AutoSize + a maximum width = a label that wraps and grows downwards.
-        text.MaximumSize = new Size(Math.Max(S(120), x - S(12) - text.Left), 0);
-        banner.Height = Math.Max(S(44), text.Bottom + S(10));
-    }
-
-    /// <summary>Closes a banner the way the kit's `.banner` does: a 40% hairline of the semantic colour
-    /// along the bottom edge (parity with the macOS `bannerTint`), never a shadow.</summary>
-    private static void BannerEdge(PaintEventArgs e, Control banner, Color tint)
-    {
-        using var pen = new Pen(Theme.Blend(tint, banner.BackColor, 0.40));
-        e.Graphics.DrawLine(pen, 0, banner.Height - 1, banner.Width, banner.Height - 1);
-    }
-
-    /// <summary>The show-lock notice: shown while installs, updates and removals are paused.</summary>
-    private Control BuildLockBanner()
-    {
-        _lockBanner.Dock = DockStyle.Fill;
-        _lockBanner.Visible = false;
-        _lockBannerText.AutoSize = true;
-        _lockBannerText.UseMnemonic = false;
-        _lockBannerText.Text = "Show lock is on — installs, updates and uninstalls are paused. Launching still works.";
-        _lockBanner.Paint += (_, e) => BannerEdge(e, _lockBanner, LockTint);
-        _unlockBtn.Text = "Turn Off";
-        _unlockBtn.AutoSize = true;
-        _unlockBtn.Click += (_, _) => RequestShowLock(false);
-        _retryLockBtn.Text = "Retry";
-        _retryLockBtn.AutoSize = true;
-        _retryLockBtn.Visible = false;
-        _retryLockBtn.AccessibleName = "Retry show lock for apps";
-        _retryLockBtn.Click += (_, _) => RetrySharedLock();
-        _replaceDamagedBtn.Text = "Replace Damaged File";
-        _replaceDamagedBtn.AutoSize = true;
-        _replaceDamagedBtn.Visible = false;
-        _replaceDamagedBtn.AccessibleName = "Replace Claude's damaged settings file";
-        _replaceDamagedBtn.Click += (_, _) => ReplaceDamagedClaudeFile();
-        _lockBanner.Controls.Add(_lockBannerText);
-        _lockBanner.Controls.Add(_unlockBtn);
-        _lockBanner.Controls.Add(_retryLockBtn);
-        _lockBanner.Controls.Add(_replaceDamagedBtn);
-        _lockBanner.Resize += (_, _) => LayoutLockBanner();
-        _lockBannerText.TextChanged += (_, _) => LayoutLockBanner();
-        return _lockBanner;
-    }
-
-    /// <summary>The lock banner's buttons, right to left: Turn Off (while locked), then Retry (while a write waits), then
-    /// Replace Damaged File (whenever claude.json is damaged).
-    /// Chosen from the state, not from Visible: while the window is hidden in the tray every control reads not visible,
-    /// and the banner laid out then would place no button at all.</summary>
-    private void LayoutLockBanner()
-    {
-        var buttons = new List<Button>();
-        if (Locked) buttons.Add(_unlockBtn);
-        if (LockBanner.OfferRetry) buttons.Add(_retryLockBtn);
-        if (ClaudeFileDamaged) buttons.Add(_replaceDamagedBtn);
-        LayoutBanner(_lockBanner, _lockBannerText, buttons.ToArray());
-    }
-
     /// <summary>claude.json is damaged (as last read: at start and whenever the window comes forward), or a show lock write
     /// waits on a damaged file.</summary>
     private bool ClaudeFileDamaged => LockBanner.OfferReplace;
@@ -548,126 +238,12 @@ public sealed class MainForm : Form
     /// damaged at the last read (<see cref="RefreshLockedApps"/>).</summary>
     private SharedShowLock.Banner LockBanner => _sharedLock.BannerNow(_appLockWrites.Warning(AppName), _lockedApps.EveryApp);
 
-    /// <summary>Info blue for the lock itself; warn orange while the apps don't see it.</summary>
-    private Color LockTint => LockWarning != null ? Theme.Warn : Theme.Info;
-
     /// <summary>What the lock banner says is wrong: the suite lock or an app's own switch that claude.json couldn't take,
     /// or a damaged claude.json; null when the apps see what the launcher does.</summary>
     private string? LockWarning => LockBanner.Warning;
 
     private string AppName(string id) =>
         _rows.FirstOrDefault(r => r.App.Id == id)?.DisplayName ?? _catalog.Apps.FirstOrDefault(a => a.Id == id)?.Name ?? id;
-
-    /// <summary>The one-time "Updated to vX" notice after the launcher itself was updated.</summary>
-    private Control BuildWhatsNewBanner()
-    {
-        _whatsNewBanner.Dock = DockStyle.Fill;
-        _whatsNewBanner.Visible = false;
-        _whatsNewText.AutoSize = true;
-        _whatsNewText.UseMnemonic = false;
-        _whatsNewBanner.Paint += (_, e) => BannerEdge(e, _whatsNewBanner, Theme.Accent);
-        _whatsNewBtn.Text = "What's new";
-        _whatsNewBtn.AutoSize = true;
-        _whatsNewBtn.Click += async (_, _) => await ShowLauncherWhatsNewAsync();
-        _whatsNewDismiss.Text = "Dismiss";
-        _whatsNewDismiss.AutoSize = true;
-        _whatsNewDismiss.Click += (_, _) => DismissLauncherWhatsNew();
-        _whatsNewBanner.Controls.Add(_whatsNewText);
-        _whatsNewBanner.Controls.Add(_whatsNewBtn);
-        _whatsNewBanner.Controls.Add(_whatsNewDismiss);
-        _whatsNewBanner.Resize += (_, _) => LayoutBanner(_whatsNewBanner, _whatsNewText, _whatsNewDismiss, _whatsNewBtn);
-        _whatsNewText.TextChanged += (_, _) => LayoutBanner(_whatsNewBanner, _whatsNewText, _whatsNewDismiss, _whatsNewBtn);
-        return _whatsNewBanner;
-    }
-
-    /// <summary>Find &amp; filter: a search field, the status filter (the macOS filter bar's segmented control) and a
-    /// count. Narrowing the list shows collapsed sections open and pauses reordering (see <see cref="FilterActive"/>).</summary>
-    private Control BuildFilterBar()
-    {
-        _filterBar.Dock = DockStyle.Fill;
-        _searchBox.Placeholder = "Search apps  (Ctrl+F)";
-        _search.AccessibleName = "Search apps";
-        _search.TextChanged += (_, _) => ReindexList();
-        _search.KeyDown += (_, e) =>
-        {
-            if (e.KeyCode == Keys.Escape && _search.Text.Length > 0) { _search.Clear(); e.Handled = e.SuppressKeyPress = true; }
-        };
-        _statusFilter.SelectedIndex = 0;   // segments are StatusFilter order: All / Installed / Updates / Not installed
-        _statusFilter.SelectedIndexChanged += (_, _) => ReindexList();
-        _filterCount.AutoSize = true;
-        _filterCount.UseMnemonic = false;
-        _filterBar.Controls.AddRange(new Control[] { _searchBox, _statusFilter, _filterCount });
-        _filterBar.Resize += (_, _) => LayoutFilterBar();
-
-        _noMatchesText.AutoSize = true;
-        _noMatchesText.UseMnemonic = false;
-        _noMatchesText.AutoEllipsis = false;
-        _clearFilter.Click += (_, _) => { _search.Clear(); _statusFilter.SelectedIndex = 0; };
-        _noMatches.Controls.Add(_noMatchesText);
-        _noMatches.Controls.Add(_clearFilter);
-        _noMatches.Visible = false;
-        _noMatches.Resize += (_, _) => LayoutNoMatches();
-        _noMatches.Paint += (_, e) =>
-        {
-            // Magnifier in the tertiary tone (the search field's glyph), and the band's 40% hairline (the kit's .banner).
-            var g = e.Graphics;
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            float k = DeviceDpi / 96f, cx = S(14) + 4.5f * k, cy = _noMatches.Height / 2f - 1f * k;
-            var muted = Theme.Muted(Theme.CurrentDark);
-            using var lens = new Pen(muted, 1.5f * k) { StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round };
-            g.DrawEllipse(lens, cx - 4.5f * k, cy - 4.5f * k, 9f * k, 9f * k);
-            g.DrawLine(lens, cx + 3.3f * k, cy + 3.3f * k, cx + 6.6f * k, cy + 6.6f * k);
-            using var edge = new Pen(Theme.Blend(muted, _noMatches.BackColor, 0.40));
-            g.DrawLine(edge, 0, _noMatches.Height - 1, _noMatches.Width, _noMatches.Height - 1);
-        };
-        return _filterBar;
-    }
-
-    /// <summary>The search field takes up to 260 px (less at narrow widths, never under 140), the segmented filter
-    /// sits after it, and the count after that; the field matches the filter's height so the bar reads as one row.</summary>
-    /// <summary>The no-match band: the text after the magnifier, Clear Filter right-aligned, 12 px padding.</summary>
-    private void LayoutNoMatches()
-    {
-        int pad = S(12);
-        _clearFilter.Rescale();
-        _noMatches.Height = Math.Max(_clearFilter.Height, _noMatchesText.Height) + 2 * pad;
-        _clearFilter.Location = new Point(_noMatches.Width - pad - _clearFilter.Width, (_noMatches.Height - _clearFilter.Height) / 2);
-        _noMatchesText.MaximumSize = new Size(Math.Max(S(80), _clearFilter.Left - S(12) - S(36)), 0);
-        _noMatchesText.Location = new Point(S(36), (_noMatches.Height - _noMatchesText.Height) / 2);
-    }
-
-    private void LayoutFilterBar()
-    {
-        int h = Math.Max(_statusFilter.Height, _search.Height + S(8));
-        int room = _filterBar.Width - S(14) - S(10) - _statusFilter.Width - S(12) - _filterCount.Width - S(14);
-        _searchBox.Bounds = new Rectangle(S(14), S(6), Math.Clamp(room, S(140), S(260)), h);
-        _statusFilter.Location = new Point(_searchBox.Right + S(10), S(6) + (h - _statusFilter.Height) / 2);
-        _filterBar.Height = h + S(12);
-        _filterCount.Location = new Point(_statusFilter.Right + S(12), (_filterBar.Height - _filterCount.Height) / 2);
-    }
-
-    private Control BuildTokenBanner()
-    {
-        _tokenBanner.Dock = DockStyle.Fill;   // height + positions come from RescaleChrome / LayoutBanner
-        // v2 rule 25: this notice is a WARN — orange, never yellow. Colours come from ApplyTheme.
-        _tokenBanner.Visible = false;
-
-        _tokenBannerText.Text = NoCredsMsg;
-        _tokenBannerText.AutoSize = true;
-        _tokenBanner.Paint += (_, e) => BannerEdge(e, _tokenBanner, Theme.Warn);
-
-        var open = _tokenBtn;
-        open.Text = "Open Settings";
-        open.AutoSize = true;
-        open.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        open.Click += (_, _) => OpenSettings();
-
-        _tokenBanner.Controls.Add(_tokenBannerText);
-        _tokenBanner.Controls.Add(open);
-        _tokenBanner.Resize += (_, _) => LayoutBanner(_tokenBanner, _tokenBannerText, open);
-        _tokenBannerText.TextChanged += (_, _) => LayoutBanner(_tokenBanner, _tokenBannerText, open);
-        return _tokenBanner;
-    }
 
     private void TryLoadIcon()
     {
@@ -683,80 +259,7 @@ public sealed class MainForm : Form
         catch { /* generic icon is fine */ }
     }
 
-    private Control BuildFooter()
-    {
-        var footer = _footer;
-        footer.Dock = DockStyle.Fill;   // height comes from RescaleChrome
-        // UseMnemonic=false so the literal "&" renders (default true treats it as an Alt-shortcut
-        // prefix, eating the "&" and the following space → a double space).
-        _credit.UseMnemonic = false;
-        // Rule 28 — the house credit line, carrying the launcher's own version.
-        // Non-breaking double spaces around the dot, so it reads as a separator rather than a run-on.
-        _credit.Text = $"Created by: James Breedon & Claude Code\u00a0\u00a0·\u00a0\u00a0v{CurrentVersion()}";
-        _credit.AutoSize = true;
-        _credit.Anchor = AnchorStyles.None;
-        footer.Controls.Add(_credit);
-        footer.Resize += (_, _) => LayoutFooter();
-        return footer;
-    }
-
-    private void LayoutFooter() => _credit.Location = new Point((_footer.Width - _credit.Width) / 2, S(5));
-
     // ── DPI ──────────────────────────────────────────────────────────────────────────────────────
-
-    /// <summary>Derives the window chrome — the house fonts, the header / banner / footer heights and
-    /// paddings, the minimum size and every fixed label position — from the form's current DPI. Runs from
-    /// the constructor and again after a DPI change. Heights are the 96-DPI design values scaled, floored
-    /// at what the (pixel-rounded) text actually needs.</summary>
-    private void RescaleChrome()
-    {
-        if (DeviceDpi != _chromeDpi)
-        {
-            _chromeDpi = DeviceDpi;
-            var old = _chromeFonts.ToList();
-            _chromeFonts.Clear();
-            Font F(float pt, bool semibold = false) { var f = Theme.Ui(pt, semibold, _chromeDpi); _chromeFonts.Add(f); return f; }
-            _title.Font = F(Theme.PtTitle, semibold: true);              // t-title 15px/600
-            _subtitle.Font = F(Theme.PtSmall);                           // t-small 12px
-            _statusLine.Font = F(Theme.PtSmall);                         // t-small 12px
-            _search.Font = F(Theme.PtBody);                              // body 13px
-            _updateBannerText.Font = F(Theme.PtTitle, semibold: true);   // t-status 15px/600
-            _tokenBannerText.Font = F(Theme.PtTitle, semibold: true);    // t-status 15px/600
-            _lockBannerText.Font = F(Theme.PtTitle, semibold: true);     // t-status 15px/600
-            _whatsNewText.Font = F(Theme.PtTitle, semibold: true);       // t-status 15px/600
-            _filterCount.Font = F(Theme.PtSmall);                        // t-small 12px
-            _noMatchesText.Font = F(Theme.PtBody);                       // body 13px
-            _credit.Font = F(Theme.PtSmall);                             // t-small 12px
-            foreach (var f in old) f.Dispose();
-        }
-        MinimumSize = new Size(S(640), S(460));
-        _list.Padding = new Padding(S(10));
-        // The house controls size themselves from their DPI; make sure they have before the layout below reads them.
-        foreach (var b in new[] { _downloadAll, _viewToggle, _moreBtn, _refresh, _settingsBtn, _updateBtn, _tokenBtn, _unlockBtn, _whatsNewBtn, _whatsNewDismiss })
-            b.Rescale();
-        _statusFilter.Rescale();
-
-        _header.Padding = new Padding(S(14), S(10), S(14), S(10));
-        // Identity tile, then the title / subtitle / status column beside it (LayoutHeaderButtons centres the column on
-        // the lines that fit). The header is the 76 px design, floored at the three lines + 10 px above and below.
-        int tx = S(14) + S(36) + S(12);
-        _title.Location = new Point(tx, S(10));
-        _header.Height = Math.Max(S(76), _title.Height + _subtitle.Height + _statusLine.Height + S(2) * 2 + S(10) * 2);
-        _identity.Size = new Size(S(36), S(36));
-        _identity.Location = new Point(S(14), (_header.Height - _identity.Height) / 2);
-        LayoutHeaderButtons();
-
-        LayoutBanner(_updateBanner, _updateBannerText, _updateBtn);
-        LayoutBanner(_tokenBanner, _tokenBannerText, _tokenBtn);
-        LayoutLockBanner();
-        LayoutBanner(_whatsNewBanner, _whatsNewText, _whatsNewDismiss, _whatsNewBtn);
-        LayoutFilterBar();
-        _noMatches.Margin = new Padding(0, S(6), 0, 0);
-        LayoutNoMatches();
-
-        _footer.Height = S(28);
-        LayoutFooter();
-    }
 
     /// <summary>Everything on the form from the current DPI: the chrome, then every row and section header
     /// (each re-derives its own fonts + geometry), then the list widths.</summary>
@@ -769,15 +272,14 @@ public sealed class MainForm : Form
             RescaleChrome();
             foreach (var r in _rows) r.Rescale();
             foreach (var h in _headers.Values) h.Rescale();
-            int w = ListInnerWidth;
-            foreach (var h in _headers.Values) h.Width = w;
-            if (_settings.ViewMode != "grid") foreach (var r in _rows) r.Width = w;
+            FitListWidths();
         }
         finally
         {
             _list.ResumeLayout(true);
             ResumeLayout(true);
         }
+        LayoutWindow();
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -851,12 +353,13 @@ public sealed class MainForm : Form
             }
             catch (Exception ex) { Log.Write($"start menu entries: {ex.Message}"); }
         });
-        _list.Controls.Clear();
+        foreach (var old in _rows) _list.Controls.Remove(old);   // what stands above and below the apps stays
         _rows.Clear();
         foreach (var app in _catalog.Apps)
         {
             var row = new AppRowControl(app) { Width = Math.Max(S(400), ListInnerWidth) };
             row.InstallRequested += InstallAsync;
+            row.CheckRequested += AskRefresh;
             row.InstallVersionRequested += InstallVersionAsync;
             row.InstallPickedVersionRequested += (r, t) => InstallSlotAsync(r, t, null, lenient: true);
             row.UninstallRequested += Uninstall;
@@ -865,7 +368,12 @@ public sealed class MainForm : Form
             row.ReorderStart += OnReorderStart;
             row.ReorderMove += OnReorderMove;
             row.ReorderEnd += OnReorderEnd;
+            row.DragLost += CancelDrag;
             row.CanMove = CanMoveRow;
+            row.Pressed += RowPressed;
+            row.Enter += (_, _) => RowEntered(row);
+            row.KeyPressedOnRow += RowKey;
+            row.OpenedChanged += r => Say(r.Opened ? $"{r.DisplayName}, showing more. {r.DetailWords}" : $"{r.DisplayName}, showing less");
             row.ShortcutToggleRequested += ToggleShortcut;
             row.HasDesktopShortcut = r => InstallManager.Shared.HasDesktopShortcut(InstallKey(r.App));
             row.HasStartMenuShortcut = r => InstallManager.Shared.HasStartMenuShortcut(InstallKey(r.App));
@@ -877,6 +385,7 @@ public sealed class MainForm : Form
             row.CancelRequested += CancelRow;
             row.CancellationAvailableQuery = r => _rowCts.TryGetValue(r, out var downloads) && downloads.Values.Any(cts => !cts.IsCancellationRequested);
             row.HoldToggleRequested += ToggleHold;
+            row.AppLockRequested += (r, on) => _ = SetAppShowLockAsync(r.App.Id, on);
             row.IsHeldQuery = r => IsHeld(r.App.Id);
             row.DetailsRequested += ShowDetails;
             row.ReleaseNotesRequested += ShowReleaseNotes;
@@ -904,20 +413,8 @@ public sealed class MainForm : Form
             _rows.Add(row);
             _list.Controls.Add(row);
         }
-        _list.Controls.Add(_noMatches);   // the empty-result line; ReindexList places or parks it
         ApplyRowOrder();
         ApplyViewMode();
-    }
-
-    /// <summary>Stretches the section headers (full-width in BOTH modes: in grid a full-width header forces a wrap, so it
-    /// reads as a section break), the no-match band and, in list mode, the rows to the list's width. Grid tiles are
-    /// fixed-size. Runs at the start of every list layout (RowList.BeforeLayout); only changed widths are set.</summary>
-    private void FitListWidths()
-    {
-        int w = ListInnerWidth;
-        foreach (var h in _headers.Values) if (h.Width != w) h.Width = w;
-        if (_noMatches.Width != w) _noMatches.Width = w;
-        if (_settings.ViewMode != "grid") foreach (var r in _rows) if (r.Width != w) r.Width = w;
     }
 
     // --- Row ordering (per-machine, persisted in settings.json) ---
@@ -965,6 +462,7 @@ public sealed class MainForm : Form
         RecomputeRow(row);
         ReindexList();
         RefreshDownloadAllButton();   // the edition the row shows is the one Download All installs
+        Say(SpokenWords.Edition(row.App.Name, row.App.VariantLabel(variantId) ?? variantId, row.Installed));
         Log.Write($"variant for {row.App.Id} → {variantId}");
     }
 
@@ -1090,8 +588,7 @@ public sealed class MainForm : Form
     }
 
     /// <summary>Launches an installed edition other than the chosen one (the row's own Launch is for the chosen one).</summary>
-    private void LaunchEdition(AppRowControl row, string? vid) =>
-        LaunchKey(row.App.InstallKey(vid), row.App.Name + row.App.VariantSuffix(vid));
+    private void LaunchEdition(AppRowControl row, string? vid) => OpenSlot(row, vid);
 
     private Task UpdateEditionAsync(AppRowControl row, string? vid) => InstallSlotAsync(row, null, vid);
 
@@ -1203,34 +700,6 @@ public sealed class MainForm : Form
 
     // ── View mode (detailed list vs compact icon grid) ───────────────────────────────────────
 
-    private void ToggleViewMode()
-    {
-        _settings.ViewMode = _settings.ViewMode == "grid" ? "list" : "grid";
-        _settings.Save();
-        ApplyViewMode();
-    }
-
-    /// <summary>Applies the current view mode: list = full-width detailed rows; grid = fixed-size tiles
-    /// that wrap into a grid.</summary>
-    private void ApplyViewMode()
-    {
-        bool grid = _settings.ViewMode == "grid";
-        _viewToggle.Text = grid ? "List view" : "Grid view";
-        _viewToggle.Symbol = grid ? "\uEA37" : "\uF0E2";   // List / GridView
-        LayoutHeaderButtons();   // the label width changed
-        _list.SuspendLayout();
-        _list.WrapContents = grid;
-        _list.FlowDirection = grid ? FlowDirection.LeftToRight : FlowDirection.TopDown;
-        int width = ListInnerWidth;
-        foreach (var r in _rows)
-        {
-            r.SetCompact(grid);
-            if (!grid) r.Width = width;
-        }
-        _list.ResumeLayout();
-        ReindexList();
-    }
-
     /// <summary>True when the row has a same-group VISIBLE neighbour in that direction (never while the list is
     /// filtered — moving within a subset would scramble the hidden rows' order).</summary>
     private bool CanMoveRow(AppRowControl row, bool up) => !FilterActive && GroupNeighbour(row, up) >= 0;
@@ -1244,6 +713,9 @@ public sealed class MainForm : Form
         (_rows[i], _rows[j]) = (_rows[j], _rows[i]);
         PersistOrder();
         ReindexList();
+        if (row.Visible) _list.ScrollControlIntoView(row);
+        var mates = _rows.Where(r => WouldShow(r) && GroupKeyOf(r) == GroupKeyOf(row)).ToList();
+        Say(SpokenWords.Moved(row.DisplayName, mates.IndexOf(row) + 1, mates.Count, GroupTitle(GroupKeyOf(row))));
         Log.Write($"moved {row.App.Id} {(up ? "up" : "down")}");
     }
 
@@ -1253,8 +725,8 @@ public sealed class MainForm : Form
         int i = _rows.IndexOf(row);
         if (i < 0) return -1;
         var key = GroupKeyOf(row);   // same section (Pinned, or one category) only
-        if (up) { for (int k = i - 1; k >= 0; k--) if (_rows[k].Visible && GroupKeyOf(_rows[k]) == key) return k; }
-        else { for (int k = i + 1; k < _rows.Count; k++) if (_rows[k].Visible && GroupKeyOf(_rows[k]) == key) return k; }
+        if (up) { for (int k = i - 1; k >= 0; k--) if (WouldShow(_rows[k]) && GroupKeyOf(_rows[k]) == key) return k; }
+        else { for (int k = i + 1; k < _rows.Count; k++) if (WouldShow(_rows[k]) && GroupKeyOf(_rows[k]) == key) return k; }
         return -1;
     }
 
@@ -1299,6 +771,10 @@ public sealed class MainForm : Form
         row.RefreshHeld();
         RefreshDownloadAllButton();
         ReindexList();
+        var newer = HeldBackOf(row);
+        Message(IsHeld(id)
+            ? $"{row.App.Name} is held at {VersionCompare.Display(newer?.At ?? row.Installed ?? "its version")}. Update All leaves it alone."
+            : $"{row.App.Name} isn’t held any more.{(newer is { } n ? $" {VersionCompare.Display(n.Latest)} is ready to install." : "")}");
         Log.Write($"{(IsHeld(id) ? "held" : "released hold on")} {id}");
     }
 
@@ -1306,7 +782,7 @@ public sealed class MainForm : Form
 
     private bool Locked => _settings.ShowLock;
 
-    /// <summary>From the UI (Ctrl+L, the banner, the More menu): turning the lock ON is one step; turning it OFF asks
+    /// <summary>From the window (Ctrl+L, the top bar, the banner, the Show lock page): turning the lock ON is one step; turning it OFF asks
     /// (the same confirmation as the Settings checkbox), so a stray keystroke or click mid-show can't re-enable
     /// installs and automatic updates.</summary>
     private void RequestShowLock(bool on)
@@ -1318,6 +794,7 @@ public sealed class MainForm : Form
         if (!on && !_offQuestion.Ask(() => Locked, () => DialogKit.ConfirmTurnOffShowLock(this)))
         {
             if (Locked) Log.Write("show lock: kept on (not turned off, or turned on again while the question was open)");
+            _pages?.SyncLock();
             return;
         }
         SetShowLock(on);
@@ -1337,6 +814,7 @@ public sealed class MainForm : Form
         if (fromClaudeFile) _sharedLock.Adopted();
         else _ = PublishSharedLockAsync(on);
         ApplyLock();
+        Say(SpokenWords.ShowLock(on));
         Log.Write($"show lock {(on ? "on" : "off")}{(fromClaudeFile ? " (set in Stagehand or an app)" : "")}{(by != null ? $" ({by})" : "")}");
         if (on) StopEverything();
     }
@@ -1465,6 +943,8 @@ public sealed class MainForm : Form
     {
         var write = _appLockWrites.SetAsync(id, on);
         RefreshLockedApps();
+        ReindexList();
+        Say(SpokenWords.ShowLock(on, AppName(id)));
         Log.Write($"show lock for {id} {(on ? "on" : "off")}");
         try
         {
@@ -1535,26 +1015,28 @@ public sealed class MainForm : Form
     private void ApplyLock()
     {
         var warning = LockWarning;
-        _lockBanner.Visible = Locked || warning != null;
-        _lockBannerText.Text = warning != null
-            ? warning + (InstallsLocked ? " Installs, updates and uninstalls are paused here." : "")
-            : "Show lock is on — installs, updates and uninstalls are paused. Launching still works.";
-        _unlockBtn.Visible = Locked;
-        _retryLockBtn.Visible = LockBanner.OfferRetry;
-        _replaceDamagedBtn.Visible = ClaudeFileDamaged;
+        if (warning != null) _lockBanner.Set(warning, InstallsLocked ? "Installs, updates and uninstalls are paused here." : "");
+        else _lockBanner.Set("Show lock is on", "Installs, updates and uninstalls are paused. Launching still works.");
+        if (!Locked && _unlockBtn.Focused) _lockBtn.Focus();   // before Turn Off goes, or the keyboard lands wherever is next
+        _lockBanner.ShowButton(_unlockBtn, Locked);
+        _lockBanner.ShowButton(_retryLockBtn, LockBanner.OfferRetry);
+        _lockBanner.ShowButton(_replaceDamagedBtn, ClaudeFileDamaged);
+        ShowBanner(_lockBanner, Locked || warning != null, _lockBtn);
         // For the hidden copy behind the web trigger: a write that failed, as opposed to a choice made in Stagehand.
         if (_settings.SharedShowLockWaiting != _sharedLock.Pending)
         {
             _settings.SharedShowLockWaiting = _sharedLock.Pending;
             _settings.Save();
         }
-        var dark = Theme.IsDark(_settings.Appearance);
-        _lockBanner.BackColor = Theme.BannerBack(LockTint, dark);
-        _lockBannerText.ForeColor = LockTint;
-        LayoutLockBanner();
-        _lockBanner.Invalidate();
         foreach (var r in _rows) { r.SetLocked(InstallsLocked); r.SetAppLocked(AppLocked(r.App.Id), _lockedApps.Note); }
+        _lockBtn.Text = Locked ? "Show lock on" : "Show lock";
+        _lockBtn.Icon = Locked ? HouseIcon.Lock : HouseIcon.LockOpen;
+        _lockBtn.Tint = Locked ? Theme.Warn : null;
+        _headerTip.SetToolTip(_lockBtn, Locked ? "Installs, updates and uninstalls are paused. Press to turn off (Ctrl+L)"
+                                              : "Pause installs, updates and uninstalls for a show (Ctrl+L)");
         RefreshDownloadAllButton();
+        _pages?.SyncLock();
+        SyncListEnds();
     }
 
     /// <summary>The model-level guard behind every install / update / removal path (the UI hides them too): show lock, or
@@ -1562,6 +1044,7 @@ public sealed class MainForm : Form
     /// at once. A file found damaged or mended since the last read brings the rows, buttons and banner up to date.</summary>
     private bool BlockedByLock(string what)
     {
+        if (_handingOver) { Log.Write($"{what}: not started, the new launcher is taking over"); return true; }
         switch (InstallLockReason())
         {
             case InstallLock.Reason.ShowLock: Log.Write($"{what}: blocked by show lock"); return true;
@@ -1606,10 +1089,11 @@ public sealed class MainForm : Form
 
     /// <summary>The render groups in order: Pinned first (if any), then each non-empty category. Rows are in
     /// <c>_rows</c> order, restricted to "would show" rows.</summary>
-    private List<(string key, string title, List<AppRowControl> rows)> DisplayGroups()
+    /// <param name="filtered">Only what the filter lets through (the list); false = every section as it is without one.</param>
+    private List<(string key, string title, List<AppRowControl> rows)> DisplayGroups(bool filtered = true)
     {
         var groups = new List<(string, string, List<AppRowControl>)>();
-        var shown = _rows.Where(WouldShow).Where(MatchesFilter).ToList();
+        var shown = _rows.Where(WouldShow).Where(r => !filtered || MatchesFilter(r)).ToList();
         var pinned = shown.Where(r => IsPinned(r.App.Id)).ToList();
         if (pinned.Count > 0) groups.Add((PinnedKey, "Pinned", pinned));
         var main = shown.Where(r => !IsPinned(r.App.Id)).ToList();
@@ -1637,77 +1121,6 @@ public sealed class MainForm : Form
         finally { _list.ResumeLayout(true); }
     }
 
-    /// <summary>Lays out the FlowLayoutPanel: for each group, its header then (unless collapsed) its rows;
-    /// collapsed/hidden rows and unused headers are hidden and parked at the end. <c>_rows</c> stays the
-    /// master order, and each row's displayed visibility is (would-show AND section not collapsed).</summary>
-    private void ReindexList()
-    {
-        _list.SuspendLayout();
-        var groups = DisplayGroups();
-        bool filtering = FilterActive;
-        int firstCat = groups.FindIndex(x => x.key != PinnedKey);
-        int lastCat = groups.Count - 1;
-        var used = new HashSet<string>();
-        var placed = new HashSet<AppRowControl>();
-        int idx = 0, width = ListInnerWidth;
-
-        // A filter that matches nothing says so, rather than leaving an empty list.
-        bool noMatches = filtering && groups.Count == 0 && _rows.Any(WouldShow) && _noMatches.Parent == _list;
-        if (noMatches)
-        {
-            var q = _search.Text.Trim();
-            _noMatchesText.Text = q.Length == 0 ? "No apps match this filter." : $"No apps match \u201c{q}\u201d.";
-            _noMatches.Width = width;
-            LayoutNoMatches();
-        }
-        _noMatches.Visible = noMatches;
-        if (noMatches) _list.Controls.SetChildIndex(_noMatches, idx++);
-
-        for (int gi = 0; gi < groups.Count; gi++)
-        {
-            var (key, title, rows) = groups[gi];
-            // While filtering, collapsed sections show open so a match can never hide behind a fold.
-            bool collapsed = IsCollapsed(key) && !filtering;
-            bool pinnedGroup = key == PinnedKey;
-            var header = HeaderFor(key);
-            header.Configure(key, title, rows.Count, collapsed, pinnedGroup, Theme.IsDark(_settings.Appearance), filtering);
-            header.SetMoveEnabled(!filtering && !pinnedGroup && gi > firstCat, !filtering && !pinnedGroup && gi < lastCat);
-            header.Width = width;
-            header.Visible = true;
-            // Tab follows what's on screen: the placement order, also as TabIndex (not the order controls were created in).
-            header.TabIndex = idx;
-            _list.Controls.SetChildIndex(header, idx++);
-            used.Add(key);
-
-            if (collapsed) continue;
-            foreach (var r in rows)
-            {
-                r.Visible = true;
-                r.TabIndex = idx;
-                _list.Controls.SetChildIndex(r, idx++);
-                placed.Add(r);
-            }
-        }
-
-        // Rows not shown (hidden, collapsed, not eligible, filtered out) take no space; park them + unused headers.
-        foreach (var r in _rows.Where(r => !placed.Contains(r)))
-        {
-            r.Visible = false;
-            _list.Controls.SetChildIndex(r, idx++);
-        }
-        foreach (var h in _headers.Values.Where(h => !used.Contains(h.Key)))
-        {
-            h.Visible = false;
-            _list.Controls.SetChildIndex(h, idx++);
-        }
-        if (!noMatches && _noMatches.Parent == _list) _list.Controls.SetChildIndex(_noMatches, idx++);
-        int total = _rows.Count(WouldShow);
-        _filterCount.Text = filtering ? $"{placed.Count} of {total} app{(total == 1 ? "" : "s")}"
-                                      : $"{total} app{(total == 1 ? "" : "s")}";
-        UpdateAllHiddenNotice();
-        _list.ResumeLayout();
-    }
-
     private string GroupKeyOf(AppRowControl row) => IsPinned(row.App.Id) ? PinnedKey : CategoryOf(row.App);
 
     /// <summary>The header control for a group key, created on demand and wired to collapse/move handlers.</summary>
@@ -1717,6 +1130,14 @@ public sealed class MainForm : Form
         h = new SectionHeaderControl();
         h.CollapseToggleRequested += ToggleCollapsed;
         h.MoveSectionRequested += MoveSection;
+        h.Enter += (_, _) => MakeCurrent(h);
+        h.Pressed += MakeCurrent;
+        h.KeyPressedOnHeading += HeadingKey;
+        h.AllRequested += FoldAll;
+        h.DragStarted += SectionDragStarted;
+        h.DragMoved += SectionDragMoved;
+        h.DragEnded += SectionDragEnded;
+        h.DragLost += CancelDrag;
         _headers[key] = h;
         _list.Controls.Add(h);
         return h;
@@ -1728,6 +1149,7 @@ public sealed class MainForm : Form
         if (!SectionFold.Toggle(_settings.CollapsedCategories, key, FilterActive)) return;
         _settings.Save();
         ReindexList();
+        Say(SpokenWords.Section(GroupTitle(key), !IsCollapsed(key)));
         Log.Write($"{(IsCollapsed(key) ? "collapsed" : "expanded")} section {key}");
     }
 
@@ -1741,6 +1163,9 @@ public sealed class MainForm : Form
         _settings.CategoryOrder = order;
         _settings.Save();
         ReindexList();
+        if (_headers.TryGetValue(key, out var moved)) _list.ScrollControlIntoView(moved);
+        int at = DisplayGroups().Where(g => g.key != PinnedKey).ToList().FindIndex(g => g.key == key);
+        Say($"{GroupTitle(key)}, section {at + 1} of {visible.Count}");
         Log.Write("reordered category sections");
     }
 
@@ -1755,67 +1180,8 @@ public sealed class MainForm : Form
         row.SetPinned(IsPinned(id));
         ReindexList();
         RefreshDownloadAllButton();
+        Say(SpokenWords.Pinned(row.DisplayName, IsPinned(id)));
         Log.Write($"{(IsPinned(id) ? "pinned" : "unpinned")} {id}");
-    }
-
-    private void HideRow(AppRowControl row)
-    {
-        if (!_settings.HiddenApps.Contains(row.App.Id)) _settings.HiddenApps.Add(row.App.Id);
-        _settings.Save();
-        ReindexList();   // recomputes displayed visibility from eligibility + hidden + collapse
-        Log.Write($"hid {row.App.Id}");
-    }
-
-    // ── Custom grip drag-to-reorder (web-style): a floating card follows the cursor, the rows rearrange
-    // live underneath, and the order persists on mouse-up. Mirrors the macOS build's feel. ──────────────
-
-    /// <summary>Drag started on a row's grip: mark it as the dashed placeholder and spawn the floating card.</summary>
-    private void OnReorderStart(AppRowControl row)
-    {
-        if (FilterActive) return;   // no reordering a filtered subset (the row's own capture ends on mouse-up)
-        _dragRow = row;
-        row.SetDragPlaceholder(true);
-        _dragCard?.Dispose();
-        _dragCard = new DragCardForm(row.CurrentIcon, row.DisplayName, Theme.IsDark(_settings.Appearance), row.DeviceDpi);
-        _dragCard.MoveTo(Cursor.Position);
-        _dragCard.Show();
-    }
-
-    /// <summary>Cursor moved mid-drag: reposition the floating card and, when the cursor crosses into a new
-    /// slot within the same pin group, reorder the rows live (no thrash — only when the index changes).</summary>
-    private void OnReorderMove(Point screenPt)
-    {
-        if (_dragRow == null) return;
-        _dragCard?.MoveTo(screenPt);
-
-        var pt = _list.PointToClient(screenPt);
-        var target = _rows.FirstOrDefault(r => r.Visible && r != _dragRow && r.Bounds.Contains(pt));
-        if (target == null || GroupKeyOf(target) != GroupKeyOf(_dragRow)) return;   // reorder within a section only
-
-        bool after = _settings.ViewMode == "grid"
-            ? pt.X > target.Left + target.Width / 2
-            : pt.Y > target.Top + target.Height / 2;
-        int di = _rows.IndexOf(_dragRow);
-        int ti = _rows.IndexOf(target);
-        int insert = after ? ti + 1 : ti;
-        if (di < insert) insert--;          // removing the dragged row first shifts later indices down
-        if (insert == di) return;           // already in place → no reflow (avoids flicker/thrash)
-        _rows.RemoveAt(di);
-        _rows.Insert(insert, _dragRow);
-        ReindexList();
-    }
-
-    /// <summary>Drag released: clear the placeholder, remove the floating card, and persist the new order.</summary>
-    private void OnReorderEnd()
-    {
-        if (_dragRow == null) return;
-        _dragRow.SetDragPlaceholder(false);
-        _dragRow = null;
-        _dragCard?.Close();
-        _dragCard?.Dispose();
-        _dragCard = null;
-        PersistOrder();
-        Log.Write("reordered by drag");
     }
 
     /// <summary>Per-app shortcut toggle from the row menu (desktop: true=Desktop, false=Start Menu).</summary>
@@ -1844,8 +1210,9 @@ public sealed class MainForm : Form
     // --- Actions ---
 
     /// <summary>Busy: the download server's busy answer (a row error with its friendly line). Skipped: a scheduled check
-    /// stopped asking after a busy answer, so this row wasn't asked (it stays as it was).</summary>
-    private enum FetchKind { Releases, NoAccess, Unauthorized, NoRelease, Error, Busy, Skipped }
+    /// stopped asking after a busy answer, so this row wasn't asked (it stays as it was). Offline: this computer has no
+    /// internet connection.</summary>
+    private enum FetchKind { Releases, NoAccess, Unauthorized, NoRelease, Error, Busy, Skipped, Offline }
 
     /// <summary>Apps whose check didn't complete in the last run (a network error, or rejected credentials) — they keep
     /// what they were announced at (see AfterCheck), even when a scheduled check left their row as it was.</summary>
@@ -1859,12 +1226,37 @@ public sealed class MainForm : Form
     {
         if (_refreshing) return false;
         _refreshing = true;
+        _checkingShown = !quiet;
+        SyncChecking();
+        if (!quiet) Say("Checking for updates");
+        int waiting = UpdatesAvailable();
         bool ok;
         try { ok = await RefreshCoreAsync(quiet); }
-        finally { _refreshing = false; }
+        finally
+        {
+            _refreshing = _checkingShown = false;
+            if (!IsDisposed) SyncChecking();
+        }
         _lastCheck = DateTimeOffset.UtcNow;   // an attempt counts: bad credentials mustn't mean a retry every minute
+        if (IsDisposed) return ok;
+        if (_offline) { if (!quiet) Say(OfflineBanner.CouldNotCheck + (_lastWorked is { } at ? $". Last checked {LastChecked.Ago(at, DateTimeOffset.UtcNow)}" : ""), now: true); }
+        else if (ok)
+        {
+            int now = UpdatesAvailable();
+            if (!quiet || now > waiting) Say(AfterCheckWords(now));
+        }
         if (ok) AfterCheck(announce);
         return ok;
+    }
+
+    /// <summary>What a check says when it ends. With Claude's settings file damaged every app counts as locked, so the file is
+    /// the reason, not the apps' own locks.</summary>
+    private string AfterCheckWords(int updates)
+    {
+        var back = HeldBack();
+        int locked = back.Count(h => !h.Held);
+        if (updates == 0 && locked > 0 && !Locked && InstallLock.Message(InstallLockReason(), NothingToUpdate.ShowLock) is { } damaged) return damaged;
+        return NothingToUpdate.AfterCheck(updates, _rows.Any(r => AnyEditionInstalled(r.App)), back.Count(h => h.Held), locked);
     }
 
     /// <param name="quiet">A scheduled background check: rows keep what they show until a result lands (no
@@ -1883,18 +1275,12 @@ public sealed class MainForm : Form
         catch (Exception ex)
         {
             Log.Write($"refresh: credential resolution failed: {ex.Message}");
-            ResetRowsNoToken(); ShowNotice(NoCredsMsg); RefreshDownloadAllButton();
+            ResetRowsNoToken(); ShowNotice(AccessNotice.Missing); RefreshDownloadAllButton();
             return false;
         }
         // No credentials (e.g. just removed in Settings): reset every row to its installed/unknown state
         // and clear stale latest/releases, so no row keeps a live — but silently no-op — Install button.
-        if (active == null) { ResetRowsNoToken(); ShowNotice(NoCredsMsg); RefreshDownloadAllButton(); return false; }
-        ShowNotice(null);
-
-        _refresh.Enabled = false;
-        _showCheckingStatus = !quiet;   // a scheduled background check leaves the status line as it was
-        UpdateStatusLine(UpdatesAvailable());
-        LayoutHeaderButtons();
+        if (active == null) { ResetRowsNoToken(); ShowNotice(AccessNotice.Missing); RefreshDownloadAllButton(); return false; }
         bool unauthorized = false;
         // Download server with no passphrase: a 401 isn't a wrong passphrase, the download server wants one for now.
         bool anonymous = DownloadAccess.IsPassphraseNeeded(DownloadAccess.IsServer(_settings.AuthMode), active.SendsCredential);
@@ -1905,6 +1291,8 @@ public sealed class MainForm : Form
             // Mark every row "checking" up front, then fetch all apps CONCURRENTLY (HttpClient handles
             // parallel requests; the OS caps connections per host, so this self-throttles). The old
             // sequential loop did ~one network round-trip × 20 in series — seconds of lag on boot.
+            // What each row says now: with no internet connection it all goes back.
+            var before = _rows.ToDictionary(r => r, r => (r.Installed, r.Latest, r.LatestAssetId, r.Status, r.ErrorNote, r.ErrorBusy));
             if (!quiet)
                 foreach (var row in _rows)
                 {
@@ -1936,12 +1324,41 @@ public sealed class MainForm : Form
                 catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.NoRelease)
                     { return new FetchResult(row, FetchKind.NoRelease, null, null); }
                 catch (Exception ex)
-                    { return new FetchResult(row, FetchKind.Error, null, ex.Message); }
+                    { return new FetchResult(row, OfflineBanner.IsOffline(ex) ? FetchKind.Offline : FetchKind.Error, null, ex.Message); }
                 finally { gate.Release(); }
             }));
             int skipped = results.Count(r => r.Kind == FetchKind.Skipped);
             if (skipped > 0)
                 Log.Write($"refresh: the download server is busy — the rest of this scheduled check is skipped ({skipped} app(s) not asked); the next scheduled check tries again");
+
+            if (IsDisposed) return false;
+            // No internet connection: one banner says so, and every row stays as it was. Only when every app came back so;
+            // if some answered, the rest have their own reason, shown on their rows.
+            if (OfflineBanner.Shows(results.Length - skipped, results.Count(r => r.Kind == FetchKind.Offline)))
+            {
+                Log.Write("refresh: no internet connection; every row is left as it was");
+                _uncheckedIds.Clear();
+                foreach (var (row, was) in before)
+                {
+                    _uncheckedIds.Add(row.App.Id);
+                    if (quiet) continue;
+                    // Nothing has ever been checked: every app can be seen, as after any check that failed. Later on, an app the
+                    // access doesn't reach stays out of the list.
+                    if (_lastWorked == null) _eligible.Add(row.App.Id);
+                    if (was.Status == RowStatus.Error) row.SetError(was.Installed, was.Latest, was.LatestAssetId, was.ErrorNote, was.ErrorBusy);
+                    else row.SetState(was.Installed, was.Latest, was.LatestAssetId, was.Status);
+                    // Installed or removed while it was asking: what is there now counts.
+                    var there = InstallManager.Shared.InstalledVersion(InstallKey(row.App));
+                    if (there != was.Installed) { row.SetState(there, was.Latest, was.LatestAssetId, was.Status); RecomputeRow(row); }
+                }
+                SetOffline(true);
+                ReindexList();
+                return false;
+            }
+            SetOffline(false);
+            _noAccess = false;
+            ShowNotice(AccessNotice.None);
+            if (results.Any(r => r.Kind is FetchKind.Releases or FetchKind.NoRelease)) _lastWorked = DateTimeOffset.UtcNow;
 
             // Apply outcomes on the UI thread (we're back on it after the await).
             _uncheckedIds.Clear();
@@ -1971,12 +1388,17 @@ public sealed class MainForm : Form
                             row.SetState(installed, latest.TagName, asset?.Id, ComputeStatus(installed, latest.TagName, asset != null));
                         }
                         break;
-                    case FetchKind.Unauthorized: unauthorized = true; accessible = false; _reachable.Remove(row.App.Id); _uncheckedIds.Add(row.App.Id); break;
+                    case FetchKind.Unauthorized:
+                        unauthorized = true; accessible = false; _reachable.Remove(row.App.Id); _uncheckedIds.Add(row.App.Id);
+                        // Out of "Checking…": what is installed still opens, and nothing is offered that couldn't be fetched.
+                        row.SetReleases(new List<ReleaseInfo>());
+                        row.SetState(installed, null, null, installed != null ? RowStatus.Installed : RowStatus.Unknown); break;
                     case FetchKind.NoRelease:
                         _reachable.Add(row.App.Id);
                         accessible = Versions.DevChannel; row.SetReleases(new List<ReleaseInfo>());
                         row.SetState(installed, null, null, RowStatus.NoRelease); break;
                     case FetchKind.Error:
+                    case FetchKind.Offline:
                     case FetchKind.Busy:
                         // A scheduled (quiet) check that couldn't reach the feed leaves the row as it was: an offline
                         // show machine shouldn't turn every row into an error with a Retry button every few hours. The
@@ -2005,26 +1427,31 @@ public sealed class MainForm : Form
 
             // One clear notice for the whole-credential states instead of rows full of errors.
             if (unauthorized && anonymous)
-                { ShowNotice(DownloadAccess.PassphraseNeeded); Log.Write("refresh: the download server wants the passphrase (none saved)"); }
-            else if (unauthorized) { ShowNotice(BadCredsMsg); Log.Write($"refresh: credentials rejected ({_settings.AuthMode} mode)"); }
+                { ShowNotice(AccessNotice.PassphraseNeeded); Log.Write("refresh: the download server wants the passphrase (none saved)"); }
+            else if (unauthorized) { ShowNotice(AccessNotice.Refused); Log.Write($"refresh: credentials rejected ({_settings.AuthMode} mode)"); }
             else
             {
-                switch (EmptyListNotice.Decide(false, anonymous, AnyReachableHidden(), _rows.Any(WouldShow)))
-                {
-                    case EmptyListNotice.Kind.AllHidden: ShowNotice(AllHiddenMsg); break;
-                    case EmptyListNotice.Kind.NoAccess: ShowNotice(anonymous ? NoAccessFullReleasesMsg : NoAccessMsg); break;
-                    default: ShowNotice(null); break;
-                }
+                // Every app hidden, or none that can be reached: the page itself says so (SyncListEnds).
+                _noAccess = EmptyListNotice.Decide(false, anonymous, AnyReachableHidden(), _rows.Any(WouldShow)) == EmptyListNotice.Kind.NoAccess;
+                _anonymous = anonymous;
+                SyncListEnds();
             }
         }
         finally
         {
-            _refresh.Enabled = true;
-            _showCheckingStatus = false;   // the status line shows the counts again (below)
-            RefreshDownloadAllButton();
+            if (!IsDisposed) RefreshDownloadAllButton();
         }
         return !unauthorized;
     }
+
+    /// <summary>This computer has no internet connection, as far as the last check or download could tell.</summary>
+    private bool _offline;
+    /// <summary>The last check that worked: at least one app answered. (_lastCheck counts every attempt, for the timer.)</summary>
+    private DateTimeOffset? _lastWorked;
+    /// <summary>The last check reached no app at all, with nothing hidden to explain it.</summary>
+    private bool _noAccess, _anonymous;
+    /// <summary>The check that runs now was asked for (or is the one at start), so the window says "Checking…".</summary>
+    private bool _checkingShown;
 
     /// <summary>Shows the "Download All ▾" dropdown only when there's real work to do — some app (as
     /// shown) isn't installed or has an update — so it disappears once everything is downloaded and up to
@@ -2040,23 +1467,16 @@ public sealed class MainForm : Form
         _downloadAll.Text = stopping ? "Stopping…" : _batchRunning ? "Stop" : updates > 0 ? $"Update All ({updates})" : "Download All";
         _downloadAll.Chevron = !_batchRunning;   // a menu opens only when it isn't the Stop button
         _downloadAll.Role = _batchRunning ? HouseRole.Secondary : HouseRole.Primary;   // Stop is quiet, as on the mac
-        UpdateStatusLine(updates);
-        _downloadAll.Enabled = !stopping;
+        _downloadAll.Icon = _batchRunning ? HouseIcon.PlayerStop : HouseIcon.None;
         _headerTip.SetToolTip(_downloadAll, _batchRunning
-            ? "Stop after the app that's installing now — the download in progress is cancelled"
+            ? "Stop. The download in progress is cancelled and nothing more starts"
             : "Install or update every app in one go");
+        if (!show && _downloadAll.Focused) _lockBtn.Focus();
+        _showDownloadAll = show;
         _downloadAll.Visible = show;
-        LayoutHeaderButtons();   // the label width changed
-    }
-
-    /// <summary>The header's status line (the Android status row's wording): how many apps are installed and how many
-    /// updates wait — the same count as Update All (N) — or "Checking releases…" while a check the user can see runs.</summary>
-    private void UpdateStatusLine(int updates)
-    {
-        int installed = _rows.Count(r => r.Installed != null);
-        _statusLine.Text = _refreshing && _showCheckingStatus
-            ? "Checking releases…"
-            : $"{installed} installed · {updates} update{(updates == 1 ? "" : "s")} available";
+        LayoutTop();   // the label width changed
+        SyncSidebar();
+        SyncListEnds();
     }
 
     /// <summary>True if any app has a slot to fetch — a not-installed or updatable default slot (and Full
@@ -2065,8 +1485,10 @@ public sealed class MainForm : Form
 
     /// <summary>Builds and drops the Download All menu below the button: Update all (N) when any update is
     /// pending, Download all apps, and — when any app ships a Full edition — Download all incl. Full.</summary>
-    private void ShowDownloadAllMenu()
+    /// <param name="from">The button it opens under: the top bar's, or the one on Not installed.</param>
+    private void ShowDownloadAllMenu(HouseButton? from = null)
     {
+        from ??= _downloadAll;
         var menu = new ContextMenuStrip();
         DialogKit.DisposeWhenClosed(menu, this);
         int n = UpdatesAvailable();
@@ -2088,7 +1510,7 @@ public sealed class MainForm : Form
             menu.Items.Add(full);
         }
         HouseMenu.Apply(menu, DeviceDpi);
-        menu.Show(_downloadAll, new Point(0, _downloadAll.Height + S(4)));
+        menu.Show(from, new Point(from.Width, from.Height + S(4)), ToolStripDropDownDirection.BelowLeft);
     }
 
     private bool HasFullVariants => _rows.Any(r => (r.App.Variants?.Count ?? 0) > 1);
@@ -2122,7 +1544,7 @@ public sealed class MainForm : Form
         var work = DownloadWork(includeFull);
         Log.Write($"download all{(includeFull ? " (incl. Full)" : "")}: {work.Count} slot(s)");
         // An app switched to Full (or an update found) while it runs is picked up before it ends.
-        await RunSlotsAsync(work, "Download All", refill: () => DownloadWork(includeFull));
+        await RunSlotsAsync(work, "Download All", refill: () => DownloadWork(includeFull), verb: "Installing");
     }
 
     /// <summary>The Download All work list: every slot to fetch, default editions first.</summary>
@@ -2196,32 +1618,11 @@ public sealed class MainForm : Form
         await RunSlotsAsync(flat, "Update All", refill: UpdateWork);
     }
 
-    /// <summary>Shows the notice banner with <paramref name="text"/>, or hides it when null.</summary>
-    private void ShowNotice(string? text)
-    {
-        if (text != null) _tokenBannerText.Text = text;
-        _tokenBanner.Visible = text != null;
-        _allHiddenNoticeUp = text == AllHiddenMsg;
-    }
-
-    /// <summary>The notice up now is the "all apps are hidden" one (so it can be taken down again, and nothing else is).</summary>
-    private bool _allHiddenNoticeUp;
-
     /// <summary>Apps the download access reached at the last check (an answer came back, even "no release for this PC yet").
     /// An installation alone is no proof that access works, so only these count when everything shown is hidden.</summary>
     private readonly HashSet<string> _reachable = new();
 
     private bool AnyReachableHidden() => _rows.Any(r => _reachable.Contains(r.App.Id) && IsHidden(r.App.Id));
-
-    /// <summary>Keeps the "all apps are hidden" notice in step with the list at once (Hide from list, Show hidden apps, a
-    /// setup import): up when every app the access reached is hidden, down when one shows again. A real access notice
-    /// already on screen is never replaced, and is never taken down here.</summary>
-    private void UpdateAllHiddenNotice()
-    {
-        bool allHidden = EmptyListNotice.Decide(false, false, AnyReachableHidden(), _rows.Any(WouldShow)) == EmptyListNotice.Kind.AllHidden;
-        if (allHidden && !_tokenBanner.Visible) ShowNotice(AllHiddenMsg);
-        else if (!allHidden && _allHiddenNoticeUp) ShowNotice(null);
-    }
 
     // --- Close behaviour (quit vs. keep running in the system tray) ---
 
@@ -2258,7 +1659,12 @@ public sealed class MainForm : Form
         menu.Items.Add(launch);
         menu.Items.Add("Check for updates", null, async (_, _) => await TrayCheckAsync());
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Quit", null, (_, _) => { _reallyQuit = true; Close(); });
+        menu.Items.Add("Quit", null, (_, _) =>
+        {
+            if (!_hiddenToTray && !MayLeavePage()) return;   // the web trigger's changes aren't saved: Stay Here
+            _reallyQuit = true;
+            Close();
+        });
     }
 
     /// <summary>The tray's "Check for updates" always answers: the result (see AfterCheck), or why there is none — a
@@ -2276,7 +1682,7 @@ public sealed class MainForm : Form
                 return;
             }
             if (!await RefreshAllAsync(announce: true))
-                ShowBalloon("Couldn't check for updates", _tokenBanner.Visible ? _tokenBannerText.Text : "Try again in a moment.");
+                ShowBalloon("Couldn't check for updates", _offline ? OfflineBanner.NothingStarted : _notice != AccessNotice.None ? _tokenBanner.Words : "Try again in a moment.");
         }
         catch (Exception ex)
         {
@@ -2337,6 +1743,8 @@ public sealed class MainForm : Form
 
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
+        // An address, port or token of the web trigger that isn't saved: asked about first. Not when Windows itself is closing.
+        if (!_reallyQuit && e.CloseReason == CloseReason.UserClosing && !MayLeavePage()) { e.Cancel = true; return; }
         // House convention: X quits by default. If the user opted into "keep running", minimise to the
         // tray instead — unless we're genuinely quitting (tray "Quit" item, or a real OS shutdown).
         if (!_reallyQuit && e.CloseReason == CloseReason.UserClosing && _settings.CloseBehavior == "keepRunning")
@@ -2348,6 +1756,7 @@ public sealed class MainForm : Form
             return;
         }
         _scheduler.Stop();
+        Application.RemoveMessageFilter(_presses);
         _settings.RetryPendingOff();   // an Off that couldn't be saved is tried once more before the hidden copy takes over
         if (_settings.HandOverSafe)
             TriggerRegistration.ClearWindow(Environment.ProcessId, TriggerRegistration.StateDir());
@@ -2471,6 +1880,7 @@ public sealed class MainForm : Form
         {
             // A skip, not a failure: a batch reads _lastFailure after a null, so an older failure mustn't linger.
             _lastFailure.Remove(key);
+            _offlineSlots.Remove(key);
             Log.Write($"install {key}: already in progress — skipped");
             return null;
         }
@@ -2484,12 +1894,13 @@ public sealed class MainForm : Form
     {
         var variantId = variantOverride ?? SelectedVariant(row.App);
         _lastFailure.Remove(row.App.InstallKey(variantId));
+        _offlineSlots.Remove(row.App.InstallKey(variantId));
         if (BlockedByLock($"install {row.App.Id}")) return null;
         GitHubClient? client;
         try { client = AuthClient.Active(_settings, _catalog.DownloadServer); }
         catch (Exception ex)   // it can throw (reading a saved credential can fail): a failed slot, never a stuck batch
         {
-            FailSlot(row, ex, interactive, variantId, tag);
+            FailSlot(row, ex, interactive, variantId, tag, unattended);
             return null;
         }
         if (client == null) return null;
@@ -2498,6 +1909,9 @@ public sealed class MainForm : Form
 
         row.SetBusy(true);
         row.SetPhase("Downloading…", cancellable: true);
+        var had = InstallManager.Shared.InstalledVersion(row.App.InstallKey(variantId));
+        var spoken = row.App.Name + row.App.VariantSuffix(variantId);
+        if (interactive) Say(SpokenWords.Started(spoken, had != null));
         var cts = CancellationTokenSource.CreateLinkedTokenSource(batchToken);
         var downloadKey = row.App.InstallKey(variantId);
         if (!_rowCts.TryGetValue(row, out var downloads)) _rowCts[row] = downloads = new();
@@ -2531,7 +1945,7 @@ public sealed class MainForm : Form
             if (shortfall != null) throw new Exception(shortfall);
 
             var cache = Path.Combine(InstallManager.Shared.CacheDir, PathSafe.CacheFile(row.App.Id, rel.TagName, assetName));
-            var progress = new Progress<double>(p => row.SetProgress(p));
+            var progress = new Progress<double>(p => { row.SetProgress(p); ShowBatchShare(downloadKey, p); });
             await client.DownloadAssetAsync(row.App.Owner, row.App.Repo, asset.Id, cache, progress, cts.Token,
                                             DownloadLimits.MaxFor(asset.Name, asset.Size), asset.Name);
             return new Downloaded(row, client, rel, asset, cache, assetName, variantId, tag, unattended);
@@ -2544,12 +1958,26 @@ public sealed class MainForm : Form
             row.SetBusy(false);
             RefreshDownloadAllButton();
             Log.Write($"install {row.App.Id}: download cancelled");
+            if (interactive) Say(SpokenWords.Cancelled(spoken, had));
+            return null;
+        }
+        catch (Exception ex) when (OfflineBanner.IsOffline(ex))
+        {
+            // No internet connection: nothing started, so the row goes back to what it said.
+            client.Dispose();
+            row.SetPhase(null);
+            row.SetBusy(false);
+            _offlineSlots.Add(downloadKey);
+            SetOffline(true);
+            RefreshDownloadAllButton();
+            Log.Write($"install {row.App.Id}: no internet connection; nothing started");
+            if (interactive) Message(OfflineBanner.NothingStarted, now: true);
             return null;
         }
         catch (Exception ex)
         {
             client.Dispose();
-            FailSlot(row, ex, interactive, variantId, tag);
+            FailSlot(row, ex, interactive, variantId, tag, unattended);
             row.SetBusy(false);
             RefreshDownloadAllButton();
             return null;
@@ -2695,11 +2123,13 @@ public sealed class MainForm : Form
                     return null;
                 case InstallSteps.Outcome.LeftForLater:
                     // An automatic update never interrupts an open app: leave it for the next check.
+                    _leftOpen++;
                     row.SetPhase(null);
                     _ = Task.Run(() => InstallManager.TryDelete(cache));
                     Log.Write($"{what}: left for later — it's open (automatic update)");
                     return null;
                 case InstallSteps.Outcome.Postponed:
+                    _leftOpen++;
                     row.SetPhase(null);
                     _ = Task.Run(() => InstallManager.TryDelete(cache));
                     Log.Write($"{what}: postponed — {name} is open");
@@ -2747,6 +2177,9 @@ public sealed class MainForm : Form
             Log.Write($"installed {row.App.Id} {rel.TagName}{(_settings.InstallToApplications ? " (+shortcuts)" : "")}");
             History.Add(slotKey, row.App.Name + row.App.VariantSuffix(variantId),
                         ActivityHistory.ActionFor(fromVersion, rel.TagName), fromVersion, rel.TagName);
+            ReindexList();   // it may leave Updates or Not installed now
+            _pages?.SyncAll();
+            if (interactive) Say(SpokenWords.Installed(row.App.Name + row.App.VariantSuffix(variantId), rel.TagName));
             return null;
         }
         catch (OperationCanceledException) when (verifyCts.IsCancellationRequested)
@@ -2755,11 +2188,12 @@ public sealed class MainForm : Form
             row.SetPhase(null);
             _ = Task.Run(() => InstallManager.TryDelete(cache));
             Log.Write($"install {row.App.Id} {rel.TagName}: cancelled before installing — {(fromVersion != null ? $"{fromVersion} stays installed" : "nothing was installed")}");
+            if (interactive) Say(SpokenWords.Cancelled(row.App.Name + row.App.VariantSuffix(variantId), fromVersion));
             return null;
         }
         catch (Exception ex)
         {
-            FailSlot(row, ex, interactive, variantId, rel.TagName);
+            FailSlot(row, ex, interactive, variantId, rel.TagName, d.Unattended);
             return ex;
         }
         finally
@@ -2771,7 +2205,7 @@ public sealed class MainForm : Form
         }
     }
 
-    private void FailSlot(AppRowControl row, Exception ex, bool interactive, string? variantId = null, string? tag = null)
+    private void FailSlot(AppRowControl row, Exception ex, bool interactive, string? variantId = null, string? tag = null, bool unattended = false)
     {
         _lastFailure[row.App.InstallKey(variantId)] = ex;
         History.Add(row.App.InstallKey(variantId), row.App.Name + row.App.VariantSuffix(variantId), "failed", null, tag, ex.Message);
@@ -2779,7 +2213,14 @@ public sealed class MainForm : Form
         row.SetError(row.Installed, row.Latest, row.LatestAssetId, ex.Message, IsBusyAnswer(ex));
         Log.Write($"install {row.App.Id} FAILED: {ex.Message}");
         if (interactive) HouseMessage.Show(this, ex.Message, "Install failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        else if (!unattended) Say(SpokenWords.Failed(row.App.Name + row.App.VariantSuffix(variantId), ex.Message), now: true);
     }
+
+    /// <summary>Slots whose last download found no internet connection (cleared as one starts again), so a batch can tell, also
+    /// for the one it fetched ahead.</summary>
+    private readonly HashSet<string> _offlineSlots = new();
+    /// <summary>Open apps left as they are, counted, so a batch can say how many.</summary>
+    private int _leftOpen;
 
     /// <summary>Errors worth ONE automatic retry in a batch: network/transport and I/O hiccups. Verification
     /// failures (strict-verify BLOCKED, checksum/size mismatch, minisign) are deliberately NOT retried; nor are
@@ -2795,23 +2236,32 @@ public sealed class MainForm : Form
     /// <summary>Runs install slots with ONE download of lookahead: while slot N verifies + extracts (CPU/disk),
     /// slot N+1 is already downloading (network) — serially the network sat idle through every hash + extract.
     /// Downloads stay serial (venue Wi-Fi is the bottleneck) and at most two cache files exist at once. A failed
-    /// slot gets one retry if the error was transient, and the batch CONTINUES; failures are summarised in one
-    /// dialog at the end (a per-slot modal used to halt the whole batch until someone clicked OK).
+    /// slot gets one retry if the error was transient, and the batch CONTINUES; one message at the end says how many were
+    /// done, which failed and how many open apps were left, with Show for the first that failed (its row has the reason).
     /// <paramref name="refill"/> (Download All / Update All) is asked again whenever the list runs out: a slot it now
     /// lists that this batch hasn't had yet — an app switched to its Full edition, an update a check found meanwhile —
     /// is added to the end, so the batch never finishes with work the button would still offer. Each slot runs at most
     /// once per batch (a failure isn't re-added).</summary>
     private async Task<List<(string Name, string Version)>> RunSlotsAsync(List<(AppRowControl row, string? vid, string? tag)> work,
                                                                          string title, bool unattended = false,
-                                                                         Func<List<(AppRowControl row, string? vid, string? tag)>>? refill = null)
+                                                                         Func<List<(AppRowControl row, string? vid, string? tag)>>? refill = null,
+                                                                         string verb = "Updating")
     {
         var done = new List<(string Name, string Version)>();
         if (_batchRunning) { Log.Write($"{title}: another batch is running — not started"); return done; }
         _batchRunning = true;
         _batchCts = new CancellationTokenSource();
         var token = _batchCts.Token;
+        _batchVerb = verb;
+        _batchAt = 1;
+        _batchTotal = Math.Max(1, work.Count);
+        _batchName = _batchKey = "";
         RefreshDownloadAllButton();   // the header button becomes "Stop"
-        var failures = new List<(string name, string msg)>();
+        if (!unattended && work.Count > 0)
+            Say(BatchSummary.Starting(work.Select(w => w.row.App.Name + w.row.App.VariantSuffix(w.vid)).ToList(), verb));
+        int leftBefore = _leftOpen;
+        bool offline = false;
+        var failures = new List<(AppRowControl row, string name, string msg)>();
         // The list is fixed when the batch starts, but the person can keep working: each slot is re-checked just before
         // its turn (and before its look-ahead download starts) so the batch never undoes or repeats what they did.
         var installedAtStart = work.Select(w => InstallManager.Shared.InstalledVersion(w.row.App.InstallKey(w.vid))).ToList();
@@ -2841,6 +2291,8 @@ public sealed class MainForm : Form
             return BatchEligibility.Words(skip, target);
         }
         Task<Downloaded?>? next = null;
+        var nextKey = "";
+        bool stopped = false;
         try
         {
             for (int i = 0; i < work.Count || TopUp(); i++)
@@ -2852,11 +2304,7 @@ public sealed class MainForm : Form
                 {
                     if (next != null)
                     {
-                        if (_rowCts.TryGetValue(row, out var downloads) && downloads.TryGetValue(key, out var lookAhead))
-                        {
-                            try { lookAhead.Cancel(); }   // this skipped slot only; another edition may still be downloading
-                            finally { row.RefreshCancellation(); }
-                        }
+                        StopDownload(row, key);   // this skipped slot only; another edition may still be downloading
                         var skipped = await next;
                         if (skipped != null) DiscardDownloaded(skipped);
                     }
@@ -2864,16 +2312,27 @@ public sealed class MainForm : Form
                     Log.Write($"{title}: {row.App.Id} {reason} — skipped");
                     continue;
                 }
+                ShowBatchAt(i + 1, work.Count, row.App.Name + row.App.VariantSuffix(vid), key);
                 var before = InstallManager.Shared.InstalledVersion(key);
                 var current = next ?? DownloadSlotAsync(row, tag, vid, interactive: false, unattended, token);
                 var d = await current;                                   // download N done (or failed + recorded)
                 next = null;
+                // No internet connection: asked once more after a pause (one name lookup can fail by itself), then nothing more can start.
+                if (d == null && _offlineSlots.Contains(key))
+                {
+                    await Task.Delay(2000);
+                    if (!token.IsCancellationRequested && !Locked && SkipReason(i) == null)
+                        d = await DownloadSlotAsync(row, tag, vid, interactive: false, unattended, token);
+                    if (d != null) SetOffline(false);
+                    else if (_offlineSlots.Contains(key)) { offline = true; break; }
+                }
                 // The download server said it's busy: start nothing more (see below).
                 bool busyNow = d == null && _lastFailure.TryGetValue(key, out var bf) && IsBusyAnswer(bf);
                 if (!busyNow && i + 1 >= work.Count) TopUp();   // the list ran out: anything new becomes N+1
                 if (!busyNow && i + 1 < work.Count && !token.IsCancellationRequested && SkipReason(i + 1) == null)   // start download N+1 now…
                 {
                     var (nrow, nvid, ntag) = work[i + 1];
+                    nextKey = nrow.App.InstallKey(nvid);
                     next = DownloadSlotAsync(nrow, ntag, nvid, interactive: false, unattended, token);
                 }
                 Exception? err = null;
@@ -2904,15 +2363,21 @@ public sealed class MainForm : Form
                             Log.Write($"{title}: {row.App.Id} {lateRetry} — retry skipped");
                             err = null;
                         }
+                        else if (rd == null && _offlineSlots.Contains(key)) offline = true;   // it still failed, and nothing more can start
                         else err = rd != null ? await InstallDownloadedAsync(rd, interactive: false)
                                               : (_lastFailure.TryGetValue(key, out var re) ? re : null);
                     }
                 }
                 if (err != null)
-                    failures.Add((vid == null ? row.DisplayName : $"{row.DisplayName} ({row.App.VariantLabel(vid)})", err.Message));
+                    failures.Add((row, row.App.Name + row.App.VariantSuffix(vid), err.Message));
                 var after = InstallManager.Shared.InstalledVersion(key);
                 if (after != null && (before == null || !VersionCompare.Equal(after, before)))
                     done.Add((row.App.Name + row.App.VariantSuffix(vid), after));
+                if (offline)
+                {
+                    if (next != null) StopDownload(work[i + 1].row, nextKey);   // nor the one already started
+                    break;
+                }
                 // The download server is busy: start nothing more (asking again now only adds to its load). The look-ahead
                 // download, if one started, is stopped; every item left is reported as not started.
                 if (IsBusyAnswer(err))
@@ -2927,7 +2392,7 @@ public sealed class MainForm : Form
                     var rest = work.Skip(i + 1).Where(w => !BatchEligibility.KeptWhereItIs(w.tag == null, InstallManager.Shared.InstalledVersion(w.row.App.InstallKey(w.vid)),
                                                                                        IsHeld(w.row.App.Id), AppLocked(w.row.App.Id))).ToList();
                     foreach (var (rrow, rvid, _) in rest)
-                        failures.Add((rvid == null ? rrow.DisplayName : $"{rrow.DisplayName} ({rrow.App.VariantLabel(rvid)})", ServerBusy.NotStarted));
+                        failures.Add((rrow, rrow.App.Name + rrow.App.VariantSuffix(rvid), ServerBusy.NotStarted));
                     // Each row left out says so ("Server busy"), unless it is at work or already shows its own busy answer.
                     foreach (var rrow in rest.Select(w => w.row).Distinct())
                         if (!rrow.IsBusy && !rrow.ErrorBusy)
@@ -2943,24 +2408,38 @@ public sealed class MainForm : Form
             // records its own failures, but never let one escape here and leave the batch stuck "running".
             if (next != null)
             {
-                try { var d = await next; if (d != null) DiscardDownloaded(d); }
+                try
+                {
+                    var d = await next;
+                    if (d != null) DiscardDownloaded(d);
+                    // It failed before its own turn came: that counts, and is said, like any other.
+                    else if (_lastFailure.TryGetValue(nextKey, out var early)
+                             && work.FirstOrDefault(w => w.row.App.InstallKey(w.vid) == nextKey) is { row: { } erow } e)
+                        failures.Add((erow, erow.App.Name + erow.App.VariantSuffix(e.vid), early.Message));
+                }
                 catch (Exception ex) { Log.Write($"{title}: look-ahead download ended with {ex.Message}"); }
             }
-            bool stopped = token.IsCancellationRequested;
+            stopped = token.IsCancellationRequested;
             _batchCts?.Dispose();
             _batchCts = null;
             _batchRunning = false;
             RefreshDownloadAllButton();
             Log.Write($"{title} {(stopped ? "stopped" : "complete")} ({done.Count} installed, {failures.Count} failed)");
         }
-        if (failures.Count > 0 && !unattended)
-            HouseMessage.Show(this,
-                $"{failures.Count} app{(failures.Count == 1 ? "" : "s")} could not be installed:\n\n" +
-                string.Join("\n", failures.Select(f => $"• {f.name} — {f.msg}")),
-                title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        else if (failures.Count > 0)   // nobody to tell: the log says what wasn't installed, and why
+        if (failures.Count > 0)   // the reasons are on the rows and in Activity; the log has them together
             Log.Write($"{title}: {failures.Count} not installed: {string.Join("; ", failures.Select(f => $"{f.name} — {f.msg}"))}");
+        // An automatic one that did nothing, or only left open apps for later, says nothing.
+        if (!IsDisposed && (!unattended || done.Count + failures.Count > 0))
+            SayBatchEnd(done.Count, failures.Select(f => (f.row, f.name)).ToList(), _leftOpen - leftBefore, stopped, offline, verb, unattended);
         return done;
+    }
+
+    /// <summary>Cancels one edition's download, if it is running.</summary>
+    private void StopDownload(AppRowControl row, string key)
+    {
+        if (!_rowCts.TryGetValue(row, out var downloads) || !downloads.TryGetValue(key, out var one)) return;
+        try { one.Cancel(); }
+        finally { row.RefreshCancellation(); }
     }
 
     /// <summary>Default editions first, then Full editions — so consecutive slots are (almost always) different
@@ -3016,6 +2495,9 @@ public sealed class MainForm : Form
                 : (row.Latest == null ? RowStatus.Unknown : RowStatus.MissingAsset);
             row.SetState(null, row.Latest, row.LatestAssetId, status);
             row.SetResolvedName(null);
+            ReindexList();
+            _pages?.SyncAll();
+            Say($"{name} uninstalled");
             Log.Write($"uninstalled {row.App.Id}");
             // Only once the app itself is gone, and only if no other edition was installed meanwhile.
             if (removeData && !OtherEditionInstalled(row.App, key))
@@ -3090,21 +2572,18 @@ public sealed class MainForm : Form
         return failed;
     }
 
-    private void Launch(AppRowControl row)
-    {
-        // The button is off while the slot is verified / installed / removed; a double-click must not get past that.
-        if (_slotsInstalling.Contains(InstallKey(row.App))) return;
-        try
-        {
-            InstallManager.Shared.Launch(InstallKey(row.App));
-        }
-        catch (Exception ex)
-        {
-            HouseMessage.Show(this, ex.Message, "Launch failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
-    }
+    private void Launch(AppRowControl row) => OpenSlot(row, SelectedVariant(row.App));
 
     private bool _launcherUpdating;
+    /// <summary>The new launcher is starting and this one is about to step aside: nothing installs, and the settings pages take
+    /// no change, which the new one would never see.</summary>
+    private bool _handingOver;
+
+    private void SetHandingOver(bool on)
+    {
+        _handingOver = on;
+        if (_pages != null) _pages.Enabled = !on;
+    }
 
     /// <summary>Updates the launcher in place: download + verify the new build, swap it in for this exe (same folder and
     /// file name, so shortcuts keep working) and restart into it. Apps that are open keep running. Refused under show lock
@@ -3153,27 +2632,29 @@ public sealed class MainForm : Form
             {
                 var dest = await Task.Run(() => LauncherUpdate.SaveToDownloads(staged));
                 Log.Write($"self-update: {ex.Message} — saved {dest}");
-                _updateBannerText.Text = $"{ex.Message} {staged.Tag} is saved to Downloads ({Path.GetFileName(dest)}) — quit JB Theatre Tools and replace it.";
+                SayUpdate($"{ex.Message} {staged.Tag} is saved to Downloads ({Path.GetFileName(dest)}) — quit JB Theatre Tools and replace it.");
                 return;
             }
             // Installed. Restart now unless something started meanwhile (an install, show lock, a dialog that's open)
             // — then the new version opens next time.
-            if (InstallLockReason() != InstallLock.Reason.None || LauncherBusy() || OwnedForms.Length > 0 || Application.OpenForms.Count > 1)
+            if (InstallLockReason() != InstallLock.Reason.None || LauncherBusy() || OwnedForms.Length > 0 || Application.OpenForms.Count > 1
+                || _pages is { } open && (open.Busy || open.Unsaved))
             {
-                _updateBannerText.Text = $"JB Theatre Tools {staged.Tag} is installed — it opens next time you start JB Theatre Tools.";
-                button.Visible = false;
+                SayUpdate($"JB Theatre Tools {staged.Tag} is installed", "It opens next time you start JB Theatre Tools.");
+                _updateBanner.ShowButton(button, false);
                 return;
             }
             var exe = Environment.ProcessPath!;
             Log.Write($"self-update: starting {staged.Tag}");
             button.Text = "Starting…";
             SelfReplace.StartResult started;
+            SetHandingOver(true);
             try { started = await LauncherUpdate.StartNewAsync(exe, old, TimeSpan.FromSeconds(45)); }
             catch (Exception ex)
             {
                 Log.Write($"self-update: couldn't start the new version: {ex.Message}");
-                _updateBannerText.Text = $"JB Theatre Tools {staged.Tag} is installed — close this window and start JB Theatre Tools again.";
-                button.Visible = false;
+                SayUpdate($"JB Theatre Tools {staged.Tag} is installed", "Close this window and start JB Theatre Tools again.");
+                _updateBanner.ShowButton(button, false);
                 return;
             }
             if (started == SelfReplace.StartResult.Quit)
@@ -3193,8 +2674,7 @@ public sealed class MainForm : Form
         catch (LauncherUpdate.TargetChangedException changed)
         {
             Log.Write($"self-update: {changed.Tag} is the newest now, not {expectedTag}; nothing changed");
-            _updateBannerText.Text = $"JB Theatre Tools {changed.Tag} is now the newest build, not {expectedTag}. Nothing was changed — press Update to take {changed.Tag}.";
-            _updateBanner.Visible = true;
+            SayUpdate($"JB Theatre Tools {changed.Tag} is now the newest build, not {expectedTag}", $"Nothing was changed. Press Update to take {changed.Tag}.");
         }
         catch (Exception ex)
         {
@@ -3204,6 +2684,7 @@ public sealed class MainForm : Form
         finally
         {
             _launcherUpdating = false;
+            if (!IsDisposed) SetHandingOver(false);
             if (!IsDisposed) { button.Text = prev; button.Enabled = true; }
         }
     }
@@ -3221,78 +2702,15 @@ public sealed class MainForm : Form
             var info = await Versions.LauncherTargetAsync(client, s, CurrentVersion());
             if (info != null)
             {
-                _updateBannerText.Text = Versions.IsNewer(info.TagName, CurrentVersion())
-                    ? $"JB Theatre Tools {info.TagName} is available (you have v{CurrentVersion()})."
-                    : $"Back to the release: JB Theatre Tools {info.TagName} (you have the development build v{CurrentVersion()}).";
-                _updateBanner.Visible = true;
+                if (Versions.IsNewer(info.TagName, CurrentVersion()))
+                    _updateBanner.Set($"JB Theatre Tools {info.TagName} is available", $"You’re running v{CurrentVersion()}.");
+                else
+                    _updateBanner.Set($"Back to the release: JB Theatre Tools {info.TagName}", $"You have the development build v{CurrentVersion()}.");
+                ShowBanner(_updateBanner, true);
             }
-            else
-            {
-                _updateBanner.Visible = false;
-            }
+            else ShowBanner(_updateBanner, false);
         }
         catch (Exception ex) { Log.Write($"self-update check failed: {ex.Message}"); }
-    }
-
-    private void OpenSettings()
-    {
-        if (_launcherUpdating) return;   // the update restarts the launcher: no dialog open meanwhile
-        bool prevInstallLoc = _settings.InstallToApplications;
-        bool prevLock = _settings.ShowLock;
-        bool launcherRestored = false;
-        using var dlg = new SettingsDialog(_settings, _catalog.Self, CurrentVersion(), _catalog.DownloadServer, new SettingsExtras(
-            Storage: () => Task.Run(() => (InstallManager.Shared.InstalledSize(), InstallManager.Shared.CacheSize())),
-            CanClearCache: () => !Locked && !_batchRunning && !_rows.Any(r => r.IsBusy),
-            ClearCache: () => Task.Run(() => InstallManager.Shared.ClearCache()),
-            CopyDiagnostics: CopyDiagnostics,
-            BackUpAll: BackUpAll,
-            RestoreAll: owner => launcherRestored = RestoreAll(owner),
-            OpenStagehand: _catalog.Apps.Any(a => a.Id == StagehandId) ? OpenStagehand : null,
-            StagehandInstalled: () => InstallManager.Shared.InstalledVersion(StagehandId) != null,
-            ApplyWebTrigger: () => { var r = ApplyWebTrigger(); SyncTriggerRegistration(); return r; },
-            WebTriggerStatus: () => LauncherTrigger.Describe(_settings.WebTriggerEnabled, _settings.WebTriggerBind, Trigger.Server,
-                TriggerOwner.Waiting, _settings.WebTriggerPort, BackgroundAnswering()),
-            WebTriggerAnswering: () => LauncherTrigger.Answering(_settings.WebTriggerEnabled, Trigger.Server.Running,
-                BackgroundAnswering(), InstallManager.Shared.InstalledVersion(StagehandId) != null,
-                StagehandStatus.NotRunning(TriggerRegistration.StateDir(), DateTimeOffset.Now)),
-            WebTriggerApps: TriggerAppChoices,
-            WebTriggerHasToken: () => _triggerToken.Length > 0,
-            WebTriggerTokenChanged: ReloadTriggerToken,
-            PublishShowLock: on => _ = PublishSharedLockAsync(on),
-            ClaudeSettingsDamaged: () => InstallLock.Check(false) is InstallLock.Reason.Damaged or InstallLock.Reason.Busy));
-        dlg.ApplyTheme(Theme.IsDark(_settings.Appearance));
-        // Settings has no Cancel: every control edits the live settings object as it changes (as the mac sheet does), so
-        // closing it with its X is the same as Done. (Only Done used to apply and save them: after the X the window
-        // kept its old appearance, order and hidden apps while the edits sat unsaved in memory until some later save.)
-        dlg.ShowDialog(this);
-        Versions.DevChannel = _settings.DevChannel;
-        // The command line reads show lock and holds from disk, and the hidden copy the web trigger: a refusal is said.
-        if (_settings.Save() is { Committed: false } notSaved)
-            HouseMessage.Show(this, $"Couldn't save the settings ({notSaved.Reason}). They apply now, but show lock, held " +
-                "apps and the web trigger may be back as they were after a restart.", "Settings Not Saved",
-                MessageBoxButtons.OK, MessageBoxIcon.Error);
-        ApplyTheme();
-        ApplyRowOrder();   // covers "Reset App Order" and "Show Hidden Apps" (and is a cheap no-op otherwise)
-        if (_settings.InstallToApplications != prevInstallLoc)
-            ReconcileInstallLocation(_settings.InstallToApplications);
-        _ = RefreshAllAsync();
-        if (launcherRestored) ReloadRestoredSettings();
-        if (_settings.ShowLock != prevLock)
-        {
-            // Settings wrote it as the box changed (through _sharedLock); once more (in the background, the newest
-            // switch winning), and the result is what the banner says.
-            _ = PublishSharedLockAsync(_settings.ShowLock);
-            Log.Write($"show lock {(_settings.ShowLock ? "on" : "off")} (settings)");
-            if (_settings.ShowLock) StopEverything();
-        }
-        ApplyLock();
-        UpdateTrayVisibility();
-        if (dlg.RequestedLauncherUpdate)
-        {
-            _updateBannerText.Text = "Updating JB Theatre Tools…";
-            _updateBanner.Visible = true;   // the progress shows on its button
-            _ = UpdateLauncherAsync(dlg.RequestedLauncherTag);
-        }
     }
 
     /// <summary>When the install-location setting changes, offer to add/remove shortcuts for ALL
@@ -3409,6 +2827,7 @@ public sealed class MainForm : Form
     {
         try
         {
+            SyncFoot();   // "Checked 4 minutes ago" moves on
             if (_settings.UpdateMode != "everyLaunch" || _refreshing || _batchRunning || _rows.Any(r => r.IsBusy)) return;
             // Show lock: nothing happens by itself during a show. No credentials: nothing to check.
             if (Locked || !AuthClient.CanDownload(_settings, _catalog.DownloadServer)) return;
@@ -3502,6 +2921,7 @@ public sealed class MainForm : Form
             row.RefreshHeld();
             RefreshDownloadAllButton();
             ReindexList();
+            Message($"{row.App.Name} is held at {VersionCompare.Display(tag)}. Update All leaves it alone.");
             Log.Write($"rolled back {row.App.Id} to {tag} (held)");
         }
     }
@@ -3579,8 +2999,9 @@ public sealed class MainForm : Form
             row.SetState(InstallManager.Shared.InstalledVersion(InstallKey(row.App)), row.Latest, row.LatestAssetId, row.Status);
             RecomputeRow(row);
         }
+        ApplyRowOrder();
         ApplyViewMode();
-        ShowNotice(AuthClient.CanDownload(_settings, _catalog.DownloadServer) ? null : NoCredsMsg);
+        ShowNotice(AuthClient.CanDownload(_settings, _catalog.DownloadServer) ? AccessNotice.None : AccessNotice.Missing);
         ReloadTriggerToken();   // a restore may have brought the web trigger's token
     }
 
@@ -3738,7 +3159,7 @@ public sealed class MainForm : Form
         public void Log(string line) => JBTheatreTools.Log.Write(line);
     }
 
-    /// <summary>Opens Stagehand (Settings and the More menu offer it only once it's installed — it's in the list like any
+    /// <summary>Opens Stagehand (the Claude page offers it only once it's installed — it's in the list like any
     /// app).</summary>
     private void OpenStagehand(IWin32Window owner)
     {
@@ -3746,55 +3167,7 @@ public sealed class MainForm : Form
             Launch(row);
     }
 
-    // ── More menu: show lock, activity, setup files, diagnostics ──────────────────────────────
-
-    private void ShowMoreMenu()
-    {
-        var menu = new ContextMenuStrip();
-        DialogKit.DisposeWhenClosed(menu, this);
-        var lockItem = new ToolStripMenuItem("Show lock")
-        {
-            Checked = Locked, ShortcutKeyDisplayString = "Ctrl+L",
-            ToolTipText = "Pause installs, updates and uninstalls — launching still works",
-        };
-        lockItem.Click += (_, _) => RequestShowLock(!Locked);
-        menu.Items.Add(lockItem);
-        menu.Items.Add(new ToolStripSeparator());
-        if (_catalog.Apps.Any(a => a.Id == StagehandId))
-            menu.Items.Add(new ToolStripMenuItem("Open Stagehand", null, (_, _) => OpenStagehand(this))
-                { Enabled = InstallManager.Shared.InstalledVersion(StagehandId) != null });
-        var history = new ToolStripMenuItem("Activity…") { ShortcutKeyDisplayString = "Ctrl+H" };
-        history.Click += async (_, _) => await ShowHistoryAsync();
-        menu.Items.Add(history);
-        var export = new ToolStripMenuItem("Export setup…") { ToolTipText = "Save which apps are installed, to set up another machine the same way" };
-        export.Click += (_, _) => ExportSetup();
-        menu.Items.Add(export);
-        var import = new ToolStripMenuItem("Import setup…") { Enabled = !InstallsLocked && !_batchRunning };
-        import.Click += async (_, _) => await ImportSetupAsync();
-        menu.Items.Add(import);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Copy diagnostics", null, (_, _) => CopyDiagnostics(this, false));
-        menu.Items.Add("Copy detailed log", null, (_, _) => CopyDiagnostics(this, true));
-        menu.Items.Add("Open Log", null, (_, _) => OpenLogAction.Run(this));
-        HouseMenu.Apply(menu, DeviceDpi);
-        menu.Show(_moreBtn, new Point(0, _moreBtn.Height + S(4)));
-    }
-
-    /// <summary>Loading waits for queued history writes (up to 5 s), so it runs off the UI thread; the window opens
-    /// once it's read.</summary>
-    private async Task ShowHistoryAsync()
-    {
-        if (_historyOpening) return;   // Ctrl+H pressed again while it loads
-        _historyOpening = true;
-        try
-        {
-            var events = await Task.Run(History.Load);
-            using var dlg = new HistoryDialog(events, Theme.IsDark(_settings.Appearance));
-            dlg.ShowDialog(this);
-        }
-        catch (Exception ex) { Log.Write($"activity: {ex.Message}"); }
-        finally { _historyOpening = false; }
-    }
+    // ── Setup files ───────────────────────────────────────────────────────────────────────────
 
     private void ExportSetup()
     {
@@ -3832,11 +3205,10 @@ public sealed class MainForm : Form
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
         try
         {
-            File.WriteAllText(dlg.FileName, profile.Serialize());
+            // Written beside it and then put in its place: a full disk or a pulled USB stick never ruins an export already there.
+            WholeFile.WriteAllText(dlg.FileName, profile.Serialize());
             Log.Write($"exported setup: {entries.Count} slot(s)");
-            HouseMessage.Show(this, $"Saved {entries.Count} installed app{(entries.Count == 1 ? "" : "s")} to {Path.GetFileName(dlg.FileName)}.\n\n" +
-                                  "On another machine: More ▾ → Import setup… installs the same apps.",
-                            "Export setup", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            Message("Setup saved. Take the file to the other computer.");
         }
         catch (Exception ex)
         {
@@ -3933,7 +3305,7 @@ public sealed class MainForm : Form
             var row = _rows.First(r => r.App.Id == i.AppId);
             return (row, vid: i.VariantId ?? (row.App.HasVariants ? row.App.Variants?.FirstOrDefault()?.Id : null), tag: i.Tag);
         }).ToList();
-        await RunSlotsAsync(OrderedSlots(work), "Import setup");
+        await RunSlotsAsync(OrderedSlots(work), "Import setup", verb: "Installing");
         ApplyRowOrder();   // newly installed rows become eligible (visible) even without a refresh
     }
 
@@ -3949,8 +3321,8 @@ public sealed class MainForm : Form
             && (_settings.LoadedFromFile || InstallManager.Shared.Manifest().Count > 0);
         if (LauncherWhatsNew.ShouldShow(last, cur, usedBefore))
         {
-            _whatsNewText.Text = $"Updated to JB Theatre Tools {VersionCompare.Display(cur)}.";
-            _whatsNewBanner.Visible = true;
+            _whatsNewBanner.Set($"JB Theatre Tools was updated to {VersionCompare.Display(cur)}");
+            ShowBanner(_whatsNewBanner, true);
         }
         else if (!VersionCompare.Equal(last ?? "", cur))
         {
@@ -3963,7 +3335,7 @@ public sealed class MainForm : Form
     {
         _settings.LastSeenLauncherVersion = CurrentVersion();
         _settings.Save();
-        _whatsNewBanner.Visible = false;
+        ShowBanner(_whatsNewBanner, false);
     }
 
     /// <summary>The notes of every launcher release since the one last seen (the launcher's repo is public, so this
@@ -3998,42 +3370,6 @@ public sealed class MainForm : Form
         DismissLauncherWhatsNew();
     }
 
-    // ── Keyboard shortcuts ──────────────────────────────────────────────────────────────────────
-
-    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
-    {
-        switch (keyData)
-        {
-            case Keys.F5:
-            case Keys.Control | Keys.R:
-                if (_refresh.Enabled) _ = RefreshAllAsync();
-                return true;
-            case Keys.Control | Keys.F:
-                _search.Focus();
-                _search.SelectAll();
-                return true;
-            case Keys.Control | Keys.Oemcomma:
-                OpenSettings();
-                return true;
-            case Keys.Control | Keys.U:
-                if (!InstallsLocked && !_batchRunning && UpdatesAvailable() > 0) _ = UpdateAllAsync();
-                return true;
-            case Keys.Control | Keys.L:
-                RequestShowLock(!Locked);
-                return true;
-            case Keys.Control | Keys.D1:
-                if (_settings.ViewMode == "grid") ToggleViewMode();
-                return true;
-            case Keys.Control | Keys.D2:
-                if (_settings.ViewMode != "grid") ToggleViewMode();
-                return true;
-            case Keys.Control | Keys.H:
-                _ = ShowHistoryAsync();
-                return true;
-        }
-        return base.ProcessCmdKey(ref msg, keyData);
-    }
-
     // ── Diagnostics ─────────────────────────────────────────────────────────────────────────────
 
     private string BuildDiagnostics(bool detailed)
@@ -4065,7 +3401,7 @@ public sealed class MainForm : Form
         _ => "unknown",
     };
 
-    /// <param name="owner">The window the confirmation sits on: the Settings dialog when it was asked for there (the
+    /// <param name="owner">The window the confirmation sits on: a dialog when it was asked for there (the
     /// main window is disabled under it), else this one.</param>
     private void CopyDiagnostics(IWin32Window owner, bool detailed = false)
     {
@@ -4104,37 +3440,5 @@ public sealed class MainForm : Form
         // no longer reads as a perpetual "Update available", and a republished OLDER release is never
         // offered as an "update" that would silently downgrade.
         return Versions.IsNewer(latest, installed) ? RowStatus.UpdateAvailable : RowStatus.UpToDate;
-    }
-
-    private void ApplyTheme()
-    {
-        bool dark = Theme.IsDark(_settings.Appearance);
-        Theme.SetCurrent(dark);   // publish the theme first: the token accessors below read it
-        BackColor = Theme.Bg(dark);
-        ForeColor = Theme.Fg(dark);
-        _title.ForeColor = Theme.Fg(dark);
-        _subtitle.ForeColor = Theme.Sub(dark);
-        _statusLine.ForeColor = Theme.Muted(dark);
-        _credit.ForeColor = Theme.Muted(dark);
-        // Banners follow the kit's `.banner`: a 10% wash of the semantic colour, text in that colour.
-        // The launcher-update notice is the accent; the credentials notice is WARN (orange, never yellow).
-        _updateBanner.BackColor = Theme.BannerBack(Theme.Accent, dark);
-        _updateBannerText.ForeColor = Theme.Accent;
-        _tokenBanner.BackColor = Theme.BannerBack(Theme.Warn, dark);
-        _tokenBannerText.ForeColor = Theme.Warn;
-        _lockBanner.BackColor = Theme.BannerBack(LockTint, dark);
-        _lockBannerText.ForeColor = LockTint;
-        _whatsNewBanner.BackColor = Theme.BannerBack(Theme.Accent, dark);
-        _whatsNewText.ForeColor = Theme.Accent;
-        _filterBar.BackColor = Theme.Bg(dark);
-        _searchBox.ApplyTheme(dark);
-        _filterCount.ForeColor = Theme.Muted(dark);
-        _noMatches.BackColor = Theme.BannerBack(Theme.Muted(dark), dark);
-        _noMatchesText.ForeColor = Theme.Fg(dark);
-        foreach (var row in _rows) row.ApplyTheme(dark);
-        foreach (var header in _headers.Values) header.ApplyTheme(dark);
-        HouseDraw.NativeTheme(_list, dark);   // the list's scrollbar: dark in dark mode (it was the light system one)
-        if (IsHandleCreated) Theme.ApplyTitleBar(this, dark);
-        Invalidate(true);   // the house controls read the tokens as they paint
     }
 }

@@ -109,10 +109,10 @@ internal static class HouseMessage
             // The semantic glyph (the MessageBox icon's meaning, in the house colours).
             (string glyph, Color tint)? mark = icon switch
             {
-                MessageBoxIcon.Error => ("!", Theme.Danger),
-                MessageBoxIcon.Warning => ("!", Theme.Warn),
-                MessageBoxIcon.Question => ("?", Theme.Info),
-                MessageBoxIcon.Information => ("i", Theme.Info),
+                MessageBoxIcon.Error => ("!", Theme.DangerText),
+                MessageBoxIcon.Warning => ("!", Theme.WarnText),
+                MessageBoxIcon.Question => ("?", Theme.InfoText),
+                MessageBoxIcon.Information => ("i", Theme.InfoText),
                 _ => null,
             };
             int pad = S(20), glyph = S(28), gap = S(14);
@@ -283,7 +283,7 @@ internal static class DialogKit
 {
     /// <remarks>Leaves the form's layout SUSPENDED: each dialog adds its controls and then calls
     /// <c>ResumeLayout(false)</c>, so the DPI AutoScale pass runs once, on the first layout, over the finished form
-    /// (sizes, minimum size and paddings included) — the same order as SettingsDialog.</remarks>
+    /// (sizes, minimum size and paddings included).</remarks>
     public static void Style(Form f, bool dark, Size logicalClientSize, bool sizable)
     {
         f.SuspendLayout();
@@ -304,10 +304,26 @@ internal static class DialogKit
         f.HandleCreated += (_, _) => Theme.ApplyTitleBar(f, dark);
         f.Shown += (_, _) => Theme.ApplyTitleBar(f, dark);   // again once visible: Windows 11 (26100) can miss the first
         f.FormClosed += (_, _) => font.Dispose();
+        f.Load += (_, _) => HoldInside(f);
     }
 
-    /// <summary>The one confirmation behind every way of turning show lock OFF (the banner, the More menu, Ctrl+L, the
-    /// Settings checkbox). Keep On is the default (Enter) and what Esc or the close box answer: turning the lock off
+    /// <summary>Never bigger than the launcher's window less 16 at each side: the middle scrolls then, and the buttons stay in
+    /// reach. Over a hidden window it keeps its own size.</summary>
+    private static void HoldInside(Form f)
+    {
+        var window = f.Owner;
+        while (window?.Owner is { } above) window = above;
+        if (window is not { Visible: true } || window.WindowState == FormWindowState.Minimized) return;
+        int gap = 2 * Theme.Px(16, f.DeviceDpi);
+        var most = new Size(window.Width - gap, window.Height - gap);
+        if (f.Width <= most.Width && f.Height <= most.Height) return;
+        f.MinimumSize = new Size(Math.Min(f.MinimumSize.Width, most.Width), Math.Min(f.MinimumSize.Height, most.Height));
+        f.Size = new Size(Math.Min(f.Width, most.Width), Math.Min(f.Height, most.Height));
+        f.Location = new Point(window.Left + (window.Width - f.Width) / 2, window.Top + (window.Height - f.Height) / 2);
+    }
+
+    /// <summary>The one confirmation behind every way of turning show lock OFF (the banner, the top bar, Ctrl+L, the
+    /// Show lock page). Keep On is the default (Enter) and what Esc or the close box answer: turning the lock off
     /// mid-show takes a deliberate click. True = turn it off.</summary>
     public static bool ConfirmTurnOffShowLock(IWin32Window owner) =>
         // Esc and the close box answer Keep On too (the house message box's cancel result), i.e. not "Turn Off".
@@ -412,7 +428,7 @@ internal sealed class ReleaseNotesDialog : Form
     public ReleaseNotesDialog(string title, IEnumerable<ReleaseInfo> releases, string? installed, bool dark, string? fallback = null)
     {
         Text = title;
-        DialogKit.Style(this, dark, new Size(600, 540), sizable: true);
+        DialogKit.Style(this, dark, new Size(520, 540), sizable: true);
         var reader = DialogKit.Reader(dark);
         var buttons = DialogKit.ButtonRow();
         var close = DialogKit.Button("Close", DialogResult.Cancel);
@@ -452,7 +468,7 @@ internal sealed class ReleaseNotesDialog : Form
                     if (r.Prerelease) bits.Add(VersionCompare.IsDev(r.TagName) ? "development build" : "pre-release");
                     if (bits.Count > 0) DialogKit.Append(reader, "   " + string.Join(" · ", bits), meta, Theme.Sub(dark));
                     if (installed != null && VersionCompare.Equal(r.TagName, installed))
-                        DialogKit.Append(reader, "   ✓ installed", meta, Theme.Ok);
+                        DialogKit.Append(reader, "   ✓ installed", meta, Theme.OkText);
                     else if (installed != null && VersionCompare.IsNewer(r.TagName, installed))
                         DialogKit.Append(reader, "   New since your version", meta, Theme.Accent);
                     DialogKit.Append(reader, "\n" + ReleaseNotesText.Plain(r.Body), body, Theme.Fg(dark));
@@ -475,7 +491,7 @@ internal sealed class WebTriggerGuideDialog : Form
     public WebTriggerGuideDialog(int port, bool dark)
     {
         Text = "Dashboard web trigger";
-        DialogKit.Style(this, dark, new Size(600, 540), sizable: true);
+        DialogKit.Style(this, dark, new Size(520, 540), sizable: true);
         var reader = DialogKit.Reader(dark);
         var buttons = DialogKit.ButtonRow();
         var close = DialogKit.Button("Close", DialogResult.Cancel);
@@ -508,53 +524,6 @@ internal sealed class WebTriggerGuideDialog : Form
     }
 }
 
-/// <summary>The activity history, newest first: "Today 14:02   Updated DMX Tools v1.1.0 → v1.2.0".</summary>
-internal sealed class HistoryDialog : Form
-{
-    private readonly List<Font> _fonts = new();
-
-    public HistoryDialog(List<ActivityEvent> events, bool dark)
-    {
-        Text = "Activity";
-        DialogKit.Style(this, dark, new Size(620, 480), sizable: true);
-        var reader = DialogKit.Reader(dark);
-        var buttons = DialogKit.ButtonRow();
-        var close = DialogKit.Button("Close", DialogResult.Cancel);
-        buttons.Controls.Add(close);
-        CancelButton = close;
-        // Focus starts on Close, not the reader (a read-only box with focus shows a blinking caret). On Load: the
-        // button has to be on the form before it can be made active.
-        Load += (_, _) => ActiveControl = close;
-        Controls.Add(DialogKit.Padded(reader, dark));
-        Controls.Add(buttons);
-        ResumeLayout(false);
-        Load += (_, _) =>
-        {
-            Font F(float pt, bool semi = false) { var f = Theme.Ui(pt, semi, DeviceDpi); _fonts.Add(f); return f; }
-            Font when = F(Theme.PtSmall), what = F(Theme.PtBody);
-            if (events.Count == 0)
-            {
-                DialogKit.Append(reader, "Nothing yet — installs, updates and uninstalls will be listed here.", what, Theme.Sub(dark));
-                return;
-            }
-            reader.SelectionTabs = new[] { Theme.Px(150, DeviceDpi) };
-            var now = DateTime.Now;
-            bool first = true;
-            for (int i = events.Count - 1; i >= 0; i--)
-            {
-                var e = events[i];
-                if (!first) DialogKit.Append(reader, "\n", what, Theme.Fg(dark));
-                first = false;
-                DialogKit.Append(reader, ActivityHistory.When(e.At.ToLocalTime().DateTime, now) + "\t", when, Theme.Sub(dark));
-                DialogKit.Append(reader, ActivityHistory.Describe(e), what, e.Action == "failed" ? Theme.Danger : Theme.Fg(dark));
-            }
-            reader.SelectionStart = 0;
-            reader.ScrollToCaret();
-        };
-        FormClosed += (_, _) => { foreach (var f in _fonts) f.Dispose(); };
-    }
-}
-
 /// <summary>What the app-details window shows (gathered by MainForm; the size is filled in asynchronously).</summary>
 internal sealed record AppDetails(
     string Name, string Blurb, string? Category, string? Installed, string? InstalledAt, string? Location,
@@ -570,7 +539,7 @@ internal sealed class AppDetailsDialog : Form
                             (bool On, Action<bool> Set)? showLock = null)
     {
         Text = d.Name;
-        DialogKit.Style(this, dark, new Size(540, 460), sizable: false);
+        DialogKit.Style(this, dark, new Size(520, 460), sizable: false);
         // The table hugs its rows (docked to the top, auto-sized) inside a scrolling panel, which shows a scrollbar only
         // when the rows are taller than the window — a scrolling TableLayoutPanel of its own showed one regardless.
         var table = new TableLayoutPanel
@@ -624,7 +593,7 @@ internal sealed class AppDetailsDialog : Form
             // This app's own Show lock — the same switch as in the app's window and in Stagehand.
             var box = new HouseCheckBox { Text = "Show lock", Checked = sl.On, AutoSize = true, Margin = new Padding(0, 10, 0, 2) };
             box.CheckedChanged += (_, _) => sl.Set(box.Checked);
-            var words = new Label { Text = ShowLockWords.Sentence, AutoSize = true, MaximumSize = new Size(470, 0), UseMnemonic = false,
+            var words = new Label { Text = ShowLockWords.Sentence, AutoSize = true, MaximumSize = new Size(440, 0), UseMnemonic = false,
                                     ForeColor = Theme.Sub(dark), Margin = new Padding(0, 0, 0, 4) };
             table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             table.Controls.Add(box);
@@ -656,6 +625,7 @@ internal sealed class AppDetailsDialog : Form
         }
         Controls.Add(DialogKit.Padded(scroller, dark));
         Controls.Add(buttons);
+        ActiveControl = close;   // from the top: starting on Show lock would open it scrolled down to that
         ResumeLayout(false);
 
         if (sizeOnDisk != null)
@@ -683,7 +653,7 @@ internal sealed class ImportPreviewDialog : Form
     {
         var primary = SetupPlanner.PrimaryAction(plan, hasLayout);
         Text = "Import setup";
-        DialogKit.Style(this, dark, new Size(540, 440), sizable: true);
+        DialogKit.Style(this, dark, new Size(520, 440), sizable: true);
         var text = new TextBox
         {
             Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill,

@@ -50,10 +50,10 @@ enum BackupWords {
 
     static func color(_ s: SuiteBackupLine.State) -> Color {
         switch s {
-        case .ok, .empty: return .jbOk
-        case .attention, .retry: return .jbWarn
+        case .ok, .empty: return .jbOkText
+        case .attention, .retry: return .jbWarnText
         case .unsupported, .skipped: return .jbText3
-        case .failed: return .jbDanger
+        case .failed: return .jbDangerText
         }
     }
 
@@ -375,7 +375,7 @@ struct BackupAllView: View {
             }
         }
         .padding(22)
-        .frame(width: 560, height: 540, alignment: .topLeading)
+        .frame(width: 520, height: 428, alignment: .topLeading)
         .background(Color.jbGround)
         .tint(.jbAccent)
         .task { await model.check() }
@@ -388,7 +388,7 @@ struct BackupAllView: View {
         ListPanel {
             ForEach($model.rows) { $row in
                 Toggle(isOn: $row.chosen) {
-                    titledRow(row.target.name, row.detail, detailColor: row.checkFailed && row.chosen ? .jbDanger : .jbText2)
+                    titledRow(row.target.name, row.detail, detailColor: row.checkFailed && row.chosen ? .jbDangerText : .jbText2)
                 }
                 .disabled(!row.canTick)
             }
@@ -398,7 +398,7 @@ struct BackupAllView: View {
         }
         if let notice = model.checkNotice {
             HStack(alignment: .firstTextBaseline) {
-                Text(notice).font(JBFont.small).foregroundStyle(Color.jbDanger).fixedSize(horizontal: false, vertical: true)
+                Text(notice).font(JBFont.small).foregroundStyle(Color.jbDangerText).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button("Retry") { Task { await model.check() } }.buttonStyle(.jbSecondary)
             }
@@ -412,12 +412,12 @@ struct BackupAllView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         SecureField("Confirm passphrase", text: $model.confirm).textFieldStyle(.roundedBorder)
                         if model.mismatch {
-                            Text("The passphrases don't match.").font(JBFont.small).foregroundStyle(Color.jbDanger)
+                            Text("The passphrases don't match.").font(JBFont.small).foregroundStyle(Color.jbDangerText)
                         }
                     }
                 }
                 let note = model.passphraseNote
-                Text(note.text).font(JBFont.small).foregroundStyle(note.warn ? Color.jbWarn : Color.jbText2)
+                Text(note.text).font(JBFont.small).foregroundStyle(note.warn ? Color.jbWarnText : Color.jbText2)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -536,10 +536,12 @@ struct RestoreAllEffects {
                 try LauncherSettings.verifyPassphrase(data, passphrase: pass, restoreSecrets: secrets)
             },
             restoreLauncher: { data, pass, secrets in
+                let key = "theatre.installToApplications", was = UserDefaults.standard.bool(forKey: key)
                 do {
                     let o = try LauncherSettings.restore(data, prefs: UserDefaults.standard, secrets: KeychainLauncherSecrets(),
                                                          passphrase: pass, restoreSecrets: secrets)
                     state.reloadPreferences()
+                    if UserDefaults.standard.bool(forKey: key) != was { state.restoredInstallLocation = true }
                     return SuiteBackupLine(id: SuiteBackup.launcherId, name: SuiteBackup.launcherName,
                                            state: o.attention.isEmpty ? .ok : .attention,
                                            detail: SettingsCLIClassify.lines(o.attention) + o.warnings)
@@ -849,7 +851,7 @@ struct RestoreAllView: View {
             }
         }
         .padding(22)
-        .frame(width: 560, height: 560, alignment: .topLeading)
+        .frame(width: 520, height: 428, alignment: .topLeading)
         .background(Color.jbGround)
         .tint(.jbAccent)
     }
@@ -859,7 +861,7 @@ struct RestoreAllView: View {
             ForEach($model.rows) { $row in
                 VStack(alignment: .leading, spacing: 4) {
                     Toggle(isOn: $row.include) {
-                        titledRow(row.catalogApp?.name ?? row.app.name, status(row), detailColor: row.open ? .jbWarn : .jbText2)
+                        titledRow(row.catalogApp?.name ?? row.app.name, status(row), detailColor: row.open ? .jbWarnText : .jbText2)
                     }
                     if row.include, row.target == nil, row.catalogApp != nil {
                         Picker("", selection: $row.installFirst) {
@@ -886,7 +888,7 @@ struct RestoreAllView: View {
         if screen.passphraseField { passphraseField }
         Text("Each app's current settings are copied first; Undo is in that app's Settings \u{2192} Settings backup.")
             .font(JBFont.small).foregroundStyle(Color.jbText2).fixedSize(horizontal: false, vertical: true)
-        if let note = screen.note { Text(note).font(JBFont.small).foregroundStyle(Color.jbInfo) }
+        if let note = screen.note { Text(note).font(JBFont.small).foregroundStyle(Color.jbInfoText) }
         Spacer(minLength: 0)
         HStack {
             if screen.checkAgain { Button("Check Again") { checkAgain() }.buttonStyle(.jbSecondary) }
@@ -902,7 +904,7 @@ struct RestoreAllView: View {
         VStack(alignment: .leading, spacing: 3) {
             SecureField("Backup passphrase", text: $model.passphrase).textFieldStyle(.roundedBorder)
             if let e = model.passError {
-                Text(e).font(JBFont.small).foregroundStyle(Color.jbDanger).fixedSize(horizontal: false, vertical: true)
+                Text(e).font(JBFont.small).foregroundStyle(Color.jbDangerText).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -913,7 +915,7 @@ struct RestoreAllView: View {
         }
         let screen = screen
         if screen.passphraseField { passphraseField }
-        if let note = screen.note { Text(note).font(JBFont.small).foregroundStyle(Color.jbInfo) }
+        if let note = screen.note { Text(note).font(JBFont.small).foregroundStyle(Color.jbInfoText) }
         HStack {
             if screen.checkAgain { Button("Check Again") { checkAgain() }.buttonStyle(.jbSecondary) }
             Spacer()

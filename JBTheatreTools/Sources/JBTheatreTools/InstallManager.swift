@@ -156,9 +156,12 @@ final class InstallManager: @unchecked Sendable {
     private var connectorsURL: URL { supportDir.appendingPathComponent("connectors.json") }
 
     convenience init() {
-        // JBTT_SUPPORT_DIR: a test stand-in for the whole support folder (installed.json, apps, connectors.json).
-        let testSupport = ProcessInfo.processInfo.environment["JBTT_SUPPORT_DIR"].flatMap { $0.isEmpty ? nil : $0 }
-        self.init(supportDir: testSupport.map { URL(fileURLWithPath: $0, isDirectory: true) })
+        // JBTT_SUPPORT_DIR: a test stand-in for the whole support folder (installed.json, apps, connectors.json). Under XCTest
+        // there is always one: never the real folder.
+        let named = ProcessInfo.processInfo.environment["JBTT_SUPPORT_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+        let underTest = NSClassFromString("XCTestCase") == nil ? nil : FileManager.default.temporaryDirectory
+            .appendingPathComponent("jbtt-test-support-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+        self.init(supportDir: named ?? underTest)
     }
 
     /// `supportDir` nil = the real one; a folder = a stand-in that also holds the download cache (tests).
@@ -579,8 +582,9 @@ final class InstallManager: @unchecked Sendable {
     /// Launches the app's default-variant slot (CLI / single-variant apps).
     func launch(app: CatalogApp) throws { try launch(installKey: app.id) }
 
-    /// Launches a specific install slot (the row's selected variant).
-    func launch(installKey: String) throws {
+    /// Launches a specific install slot (the row's selected variant). `failed` hears, on another thread, when macOS then
+    /// couldn't open the app after all.
+    func launch(installKey: String, failed: ((String) -> Void)? = nil) throws {
         guard let path = installedPath(installKey) else { throw InstallError.notInstalled }
         let archs = MachO.archs(ofApp: path)
         // Set to run as Intel: a universal app is opened as Intel (`open --arch x86_64`); an Intel-only build runs
@@ -592,6 +596,13 @@ final class InstallManager: @unchecked Sendable {
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         proc.arguments = asIntel ? ["--arch", "x86_64", path.path] : [path.path]
         AppLog.shared.debug("launch", "\(installKey): starting /usr/bin/open \(proc.arguments!.joined(separator: " ")) (architectures \(archs.sorted().joined(separator: ", ")))\(translated ? ", will run translated" : "")")
+        if let failed {
+            proc.terminationHandler = { p in
+                guard p.terminationStatus != 0 else { return }
+                AppLog.shared.warn("launch", "\(installKey): macOS couldn't open it (open ended with \(p.terminationStatus))")
+                failed("macOS couldn't open it. Try again, or uninstall it and install it again.")
+            }
+        }
         do { try proc.run() } catch {
             AppLog.shared.error("launch", "\(installKey): could not start /usr/bin/open for \(path.path)", error)
             throw error

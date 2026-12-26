@@ -48,8 +48,7 @@ public class EmptyListNoticeTests
     {
         Assert.Equal(EmptyListNotice.Kind.AllHidden, EmptyListNotice.Decide(false, false, true, false));
         Assert.Equal(EmptyListNotice.Kind.AllHidden, EmptyListNotice.Decide(false, true, true, false));
-        Assert.Contains("Settings", EmptyListNotice.AllHiddenText);
-        Assert.Contains("Show Hidden Apps", EmptyListNotice.AllHiddenText);
+        Assert.Contains("the Hidden page", EmptyListNotice.AllHiddenText, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -82,5 +81,30 @@ public class BusyRowMenuTests
         int busyAt = menu.IndexOf("if (IsBusy)");
         var shortMenu = menu.From(busyAt);
         Assert.True(busyAt >= 0 && shortMenu.IndexOf("busyDetails") > 0 && shortMenu.IndexOf("ShowMenu(menu, fromButton);") > shortMenu.IndexOf("busyDetails"));
+    }
+}
+
+/// <summary>Dropping a dragged section heading into a gap.</summary>
+public class SectionDropTests
+{
+    private static readonly string[] Full = { "A", "Gone", "B", "C" };
+    private static readonly string[] Shown = { "A", "B", "C" };
+
+    [Fact]
+    public void ItTakesTheGapItIsDroppedInAndAnAbsentSectionKeepsItsPlace()
+    {
+        Assert.Equal(new[] { "C", "Gone", "A", "B" }, SectionOrder.MoveTo(Full, Shown, "C", 0));
+        Assert.Equal(new[] { "B", "Gone", "C", "A" }, SectionOrder.MoveTo(Full, Shown, "A", 3));
+        Assert.Equal(new[] { "B", "Gone", "A", "C" }, SectionOrder.MoveTo(Full, Shown, "A", 2));
+    }
+
+    [Fact]
+    public void DroppedWhereItWasOrNowhereItStays()
+    {
+        Assert.Null(SectionOrder.MoveTo(Full, Shown, "B", 1));
+        Assert.Null(SectionOrder.MoveTo(Full, Shown, "B", 2));
+        Assert.Null(SectionOrder.MoveTo(Full, Shown, "Gone", 0));
+        Assert.Null(SectionOrder.MoveTo(Full, Shown, "A", 4));
+        Assert.Null(SectionOrder.MoveTo(Full, Shown, "A", -1));
     }
 }

@@ -6,12 +6,8 @@ import AppKit
 // keyboard commands. House Style v2 throughout: kit tokens, hairlines, no card shadows.
 
 extension Notification.Name {
-    /// Posted by the keyboard commands / menu-bar extra; ContentView owns the matching UI state.
+    /// Posted by the menu-bar extra.
     static let jbttRefresh = Notification.Name("jbtt.refresh")
-    static let jbttFind = Notification.Name("jbtt.find")
-    static let jbttSettings = Notification.Name("jbtt.settings")
-    static let jbttUpdateAll = Notification.Name("jbtt.updateAll")
-    static let jbttActivity = Notification.Name("jbtt.activity")
 }
 
 /// Routes `AppState.activeSheet` to its view.
@@ -29,8 +25,8 @@ struct LauncherSheetView: View {
             } else {
                 SheetFrame(title: "App") { Text("This app is no longer in the list.").font(JBFont.body) }
             }
-        case .activity(let events):
-            ActivityView(events: events)
+        case .otherComputer(let id):
+            OtherComputerView(startOn: id)
         case .importPreview(let model):
             ImportPreviewView(model: model)
         }
@@ -41,7 +37,7 @@ struct LauncherSheetView: View {
 struct SheetFrame<Content: View>: View {
     @EnvironmentObject var state: AppState
     let title: String
-    var width: CGFloat = 560
+    var width: CGFloat = 520
     var height: CGFloat? = nil
     @ViewBuilder let content: Content
 
@@ -69,7 +65,7 @@ struct ReleaseNotesView: View {
     let model: NotesModel
 
     var body: some View {
-        SheetFrame(title: model.title, height: 560) {
+        SheetFrame(title: model.title, width: 520, height: 430) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     if model.loading {
@@ -124,8 +120,8 @@ struct ReleaseNotesView: View {
 
     private func flag(_ rel: ReleaseInfo) -> (text: String, color: Color)? {
         guard let installed = model.installed else { return nil }
-        if VersionDisplay.equal(rel.tagName, installed) { return ("Installed", .jbOk) }
-        if AppState.versionIsNewer(rel.tagName, than: installed) { return ("New since your version", .jbAccent) }
+        if VersionDisplay.equal(rel.tagName, installed) { return ("Installed", .jbOkText) }
+        if AppState.versionIsNewer(rel.tagName, than: installed) { return ("New since your version", .jbAccentText) }
         return nil
     }
 }
@@ -235,43 +231,6 @@ struct AppDetailsView: View {
     }
 }
 
-/// The activity history, newest first: "Today 14:02   Updated DMX Tools v1.1.0 → v1.2.0".
-struct ActivityView: View {
-    let events: [ActivityEvent]
-
-    var body: some View {
-        SheetFrame(title: "Activity", width: 600, height: 480) {
-            if events.isEmpty {
-                Text("Nothing yet — installs, updates and uninstalls will be listed here.")
-                    .font(JBFont.body).foregroundStyle(Color.jbText2)
-                Spacer()
-            } else {
-                ScrollView {
-                    let now = Date()
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(events.reversed().enumerated()), id: \.offset) { _, e in
-                            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                                Text(ActivityHistory.when(e.at, now: now))
-                                    .font(JBFont.small).foregroundStyle(Color.jbText3)
-                                    .frame(width: 136, alignment: .leading)
-                                Text(ActivityHistory.describe(e))
-                                    .font(JBFont.body)
-                                    .foregroundStyle(e.action == "failed" ? Color.jbDanger : Color.jbText)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                }
-                .background(RoundedRectangle(cornerRadius: JBRadius.panel, style: .continuous).fill(Color.jbSurface))
-                .overlay(RoundedRectangle(cornerRadius: JBRadius.panel, style: .continuous).strokeBorder(Color.jbLine))
-            }
-        }
-    }
-}
-
 /// The preview before a setup file is applied: what installs, what's skipped, and whether to take the file's layout.
 struct ImportPreviewView: View {
     @EnvironmentObject var state: AppState
@@ -316,7 +275,7 @@ struct ImportPreviewView: View {
             }
         }
         .padding(22)
-        .frame(width: 540, height: 460, alignment: .topLeading)
+        .frame(width: 520, height: 428, alignment: .topLeading)
         .background(Color.jbGround)
         .tint(.jbAccent)
     }
@@ -349,38 +308,51 @@ struct QuickLaunchMenu: View {
     }
 }
 
-/// Keyboard shortcuts: ⌘R check, ⌘F find, ⌘, settings, ⌘U update all, ⌘L show lock, ⌘Y activity, ⌘1 / ⌘2 view.
+/// The menus and their keys. Nothing behind a dialog, an open menu or Find answers (`WindowModel.free`).
 struct LauncherCommands: Commands {
     let state: AppState
+    let win: WindowModel
     @ObservedObject var chrome: ChromeState
 
-    private func post(_ name: Notification.Name) { NotificationCenter.default.post(name: name, object: nil) }
-
     var body: some Commands {
+        // One window: a second would share its page, its Find and its keyboard with the first.
+        CommandGroup(replacing: .newItem) {}
         CommandGroup(replacing: .appSettings) {
-            Button("Settings…") { post(.jbttSettings) }
+            Button("Settings…") { win.command(.general) }
                 .keyboardShortcut(",", modifiers: .command)
         }
         // Edit → Find: replaces the text system's Find submenu, whose own ⌘F would otherwise claim the shortcut first.
         CommandGroup(replacing: .textEditing) {
-            Button("Find Apps") { post(.jbttFind) }
+            Button("Find Anything…") { win.openFind() }
+                .keyboardShortcut("k", modifiers: .command)
+            Button("Filter Apps") { win.filter() }
                 .keyboardShortcut("f", modifiers: .command)
         }
+        CommandGroup(replacing: .undoRedo) {
+            Button("Undo") { win.undo() }
+                .keyboardShortcut("z", modifiers: .command)
+            Button("Redo") { win.redo() }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+        }
+        CommandGroup(replacing: .sidebar) {
+            Button("Show or Hide Sidebar") { if win.free { win.toggleSidebar() } }
+                .keyboardShortcut("s", modifiers: [.command, .control])
+        }
         CommandMenu("Apps") {
-            Button("Refresh") { post(.jbttRefresh) }
+            Button("Refresh") { win.refresh() }
                 .keyboardShortcut("r", modifiers: .command)
-            Button("Update All") { post(.jbttUpdateAll) }
+            // Always there: with nothing to do it says why.
+            Button("Update All") { win.updateAll() }
                 .keyboardShortcut("u", modifiers: .command)
-                .disabled(!chrome.canUpdateAll)
             Divider()
-            Button(chrome.showLock ? "Turn Off Show Lock" : "Turn On Show Lock") { state.requestShowLock(!chrome.showLock) }
+            Button(chrome.showLock ? "Turn Off Show Lock" : "Turn On Show Lock") { win.showLock() }
                 .keyboardShortcut("l", modifiers: .command)
-            Button("Activity…") { post(.jbttActivity) }
+            Button("Activity") { win.command(.activity) }
                 .keyboardShortcut("y", modifiers: .command)
             Divider()
-            Button("View as List") { UserDefaults.standard.set(AppViewMode.list.rawValue, forKey: "theatre.viewMode") }
+            Button("View as List") { win.view(as: .list) }
                 .keyboardShortcut("1", modifiers: .command)
-            Button("View as Grid") { UserDefaults.standard.set(AppViewMode.grid.rawValue, forKey: "theatre.viewMode") }
+            Button("View as Grid") { win.view(as: .grid) }
                 .keyboardShortcut("2", modifiers: .command)
         }
     }

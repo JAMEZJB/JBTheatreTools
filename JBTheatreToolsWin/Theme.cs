@@ -39,46 +39,86 @@ public static class Theme
 
     public static void SetCurrent(bool dark) => CurrentDark = dark;
 
+    /// <summary>A Windows contrast theme is on. Every token below is then one of the colours the person chose for it:
+    /// Window behind, WindowText for words and lines, Highlight for what is chosen. Read as things are painted, so a
+    /// repaint is all a change needs.</summary>
+    public static bool Contrast => ContrastOverride ?? SystemInformation.HighContrast;
+    /// <summary>For drawing pictures of the window with a contrast theme's colours without changing the computer's.</summary>
+    internal static bool? ContrastOverride { get; set; }
+
+    [DllImport("user32.dll")]
+    private static extern bool SystemParametersInfo(uint action, uint param, ref int value, uint flags);
+
+    /// <summary>"Animation effects" is off in Windows: nothing in the launcher moves by itself.</summary>
+    public static bool LessMotion
+    {
+        get
+        {
+            int on = 1;
+            try { return SystemParametersInfo(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, ref on, 0) && on == 0; }
+            catch { return false; }
+        }
+    }
+
+    private static Color Pick(bool dark, int darkRgb, int lightRgb, Color contrast) => Contrast ? contrast : C(dark ? darkRgb : lightRgb);
+
     private static Color C(int rgb) => Color.FromArgb(rgb >> 16 & 0xFF, rgb >> 8 & 0xFF, rgb & 0xFF);
 
     // ── neutrals (graphite) ───────────────────────────────────────────────────────────────────────
     /// <summary>Window background.</summary>
-    public static Color Ground(bool dark) => dark ? C(0x141619) : C(0xF3F4F6);
+    public static Color Ground(bool dark) => Pick(dark, 0x141619, 0xF3F4F6, SystemColors.Window);
     /// <summary>Panel / card / row surface.</summary>
-    public static Color Surface(bool dark) => dark ? C(0x1B1E23) : C(0xFFFFFF);
+    public static Color Surface(bool dark) => Pick(dark, 0x1B1E23, 0xFFFFFF, SystemColors.Window);
     /// <summary>A step up from the surface — hovered rows, grid tiles.</summary>
-    public static Color Raised(bool dark) => dark ? C(0x22262C) : C(0xF8F9FB);
+    public static Color Raised(bool dark) => Pick(dark, 0x22262C, 0xF8F9FB, SystemColors.Window);
     /// <summary>A step down — wells and troughs.</summary>
-    public static Color Sunken(bool dark) => dark ? C(0x101215) : C(0xECEEF1);
+    public static Color Sunken(bool dark) => Pick(dark, 0x101215, 0xECEEF1, SystemColors.Window);
     /// <summary>Hairline separation (v2 separates with hairlines, not card shadows).</summary>
-    public static Color Line(bool dark) => dark ? C(0x2C3138) : C(0xDCDFE4);
+    public static Color Line(bool dark) => Pick(dark, 0x2C3138, 0xDCDFE4, SystemColors.WindowText);
     /// <summary>A stronger hairline — control borders.</summary>
-    public static Color LineStrong(bool dark) => dark ? C(0x3A4048) : C(0xC6CAD2);
+    public static Color LineStrong(bool dark) => Pick(dark, 0x3A4048, 0xC6CAD2, SystemColors.ControlText);
 
     // ── text ──────────────────────────────────────────────────────────────────────────────────────
-    public static Color Fg(bool dark) => dark ? C(0xE8EAEE) : C(0x16181C);
-    public static Color Sub(bool dark) => dark ? C(0x9AA1AB) : C(0x5F6670);
+    public static Color Fg(bool dark) => Pick(dark, 0xE8EAEE, 0x16181C, SystemColors.WindowText);
+    public static Color Sub(bool dark) => Pick(dark, 0x9AA1AB, 0x5F6670, SystemColors.WindowText);
     /// <summary>Tertiary text — meta lines, panel headings, the credit line.</summary>
-    public static Color Muted(bool dark) => dark ? C(0x868D97) : C(0x676E78);   // kit v2.2.1 --text-3 (4.5:1 on both grounds)
+    public static Color Muted(bool dark) => Pick(dark, 0x868D97, 0x676E78, SystemColors.WindowText);   // kit v2.2.1 --text-3 (4.5:1 on both grounds)
 
     // ── identity + semantics ─────────────────────────────────────────────────────────────────────
     /// <summary>Suite accent: purple #AF52DE light / #C77BF0 dark. Reserved for identity, the primary
     /// action, active state and focus (house rule 21).</summary>
-    public static Color Accent => CurrentDark ? C(0xC77BF0) : C(0xAF52DE);
+    public static Color Accent => Pick(CurrentDark, 0xC77BF0, 0xAF52DE, SystemColors.Highlight);
     /// <summary>Foreground on a filled accent surface.</summary>
-    public static Color OnAccent => CurrentDark ? C(0x0B0F1E) : C(0xFFFFFF);
+    public static Color OnAccent => Pick(CurrentDark, 0x0B0F1E, 0xFFFFFF, SystemColors.HighlightText);
     /// <summary>House "selector" slate #6E8299 — dropdowns, chevrons, overflow menus, grips (rule 21),
     /// so the accent is never spent on a selector. Identical in both themes.</summary>
-    public static Color Selector => C(0x6E8299);
+    public static Color Selector => Contrast ? SystemColors.WindowText : C(0x6E8299);
 
     // Semantic set (rule 25) — orange warn, never yellow.
-    public static Color Ok => CurrentDark ? C(0x3FB950) : C(0x1F9D4C);
-    public static Color Warn => CurrentDark ? C(0xF0883E) : C(0xC2610B);
-    public static Color Danger => CurrentDark ? C(0xF85149) : C(0xD3312B);
+    public static Color Ok => Pick(CurrentDark, 0x3FB950, 0x1F9D4C, SystemColors.WindowText);
+    public static Color Warn => Pick(CurrentDark, 0xF0883E, 0xC2610B, SystemColors.WindowText);
+    public static Color Danger => Pick(CurrentDark, 0xF85149, 0xD3312B, SystemColors.WindowText);
     /// <summary>The FILL of a destructive button (kit v2.2.1 --danger-fill): white text on it passes 4.5:1 in both
     /// themes. <see cref="Danger"/> stays the red for text on the page.</summary>
-    public static Color DangerFill => CurrentDark ? C(0xDA3633) : C(0xD3312B);
-    public static Color Info => CurrentDark ? C(0x58A6FF) : C(0x1F6FD6);
+    public static Color DangerFill => Pick(CurrentDark, 0xDA3633, 0xD3312B, SystemColors.Highlight);
+    public static Color Info => Pick(CurrentDark, 0x58A6FF, 0x1F6FD6, SystemColors.WindowText);
+
+    // Words in a status colour. The colours above pass as dots, borders and fills, but as words on a tint of themselves
+    // they are too pale to read easily, so words have their own set (4.5:1 or better on every ground here).
+    public static Color OkText => Pick(CurrentDark, 0x3FB950, 0x147236, SystemColors.WindowText);
+    public static Color WarnText => Pick(CurrentDark, 0xF0883E, 0xA04E07, SystemColors.WindowText);
+    public static Color DangerText => Pick(CurrentDark, 0xFF6B63, 0xBE2620, SystemColors.WindowText);
+    public static Color AccentText => Pick(CurrentDark, 0xC77BF0, 0x8A35B8, SystemColors.WindowText);
+    /// <summary>Slate: held apps and "New in".</summary>
+    public static Color HeldText => Pick(CurrentDark, 0x93A5B9, 0x526376, SystemColors.WindowText);
+    public static Color InfoText => Pick(CurrentDark, 0x58A6FF, 0x1B62BE, SystemColors.WindowText);
+
+    /// <summary>The words for a row's state, by its tone.</summary>
+    public static Color Tone(RowTone tone) => tone switch
+    {
+        RowTone.Ok => OkText, RowTone.Accent => AccentText, RowTone.Held => HeldText, RowTone.Warn => WarnText,
+        RowTone.Danger => DangerText, _ => Sub(CurrentDark),
+    };
 
     // ── derived ───────────────────────────────────────────────────────────────────────────────────
     /// <summary>Window background (alias kept for call-site readability).</summary>
@@ -87,10 +127,15 @@ public static class Theme
     public static Color Card(bool dark) => Surface(dark);
     /// <summary>Fill behind a hovered / lifted row: a sunken step in light, a raised step in dark.</summary>
     public static Color CardHover(bool dark) => dark ? Raised(true) : Sunken(false);
+    /// <summary>Behind the chosen entry of a list (the sidebar's page in front, a picked result), and the words on it.</summary>
+    public static Color Lit(Color back) => Contrast ? SystemColors.Highlight : Blend(Accent, back, 0.16);
+    public static Color OnLit(bool dark) => Contrast ? SystemColors.HighlightText : Fg(dark);
+    public static Color Off(Color c, Color back) => Contrast ? SystemColors.GrayText : Blend(c, back, 0.45);
 
     /// <summary>Composites <paramref name="fg"/> over <paramref name="bg"/> at <paramref name="amount"/>.
-    /// WinForms panels don't alpha-composite reliably against a parent, so tints are pre-blended.</summary>
-    public static Color Blend(Color fg, Color bg, double amount) => Color.FromArgb(
+    /// WinForms panels don't alpha-composite reliably against a parent, so tints are pre-blended. A contrast
+    /// theme has no tints: it is one colour or the other.</summary>
+    public static Color Blend(Color fg, Color bg, double amount) => Contrast ? (amount >= 0.5 ? fg : bg) : Color.FromArgb(
         (int)Math.Round(fg.R * amount + bg.R * (1 - amount)),
         (int)Math.Round(fg.G * amount + bg.G * (1 - amount)),
         (int)Math.Round(fg.B * amount + bg.B * (1 - amount)));

@@ -2,7 +2,7 @@ using System.Globalization;
 
 namespace JBTheatreTools;
 
-/// <summary>What Enter and closing do in Settings' typed fields (SettingsDialog.cs asks here; the tests run these
+/// <summary>What Enter and closing do in Settings' typed fields (SettingsPages.cs asks here; the tests run these
 /// decisions without a window). The two secret fields and the web trigger's token save when Enter is pressed with
 /// something typed, and are Done otherwise. The web trigger's Listen on and Port fields always save their section on
 /// Enter, so Enter can never close Settings with an address or port edit unsaved; closing with one unsaved, or with a
@@ -56,13 +56,4 @@ public static class SettingsFields
             _ => false,
         };
     }
-}
-
-/// <summary>Settings' window size against its screen's working area (device pixels).</summary>
-public static class SettingsWindow
-{
-    /// <summary>The client size along one side: what the content <paramref name="want"/>s, but never more than the
-    /// working area's <paramref name="area"/> less the window's own <paramref name="chrome"/> (borders, title bar) and a
-    /// <paramref name="gap"/>, and never less than <paramref name="min"/> (below that the panel area scrolls).</summary>
-    public static int Fit(int want, int area, int chrome, int gap, int min) => Math.Min(want, Math.Max(min, area - chrome - gap));
 }

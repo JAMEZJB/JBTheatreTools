@@ -495,9 +495,22 @@ enum LauncherSettings {
     static func verifyPassphrase(_ data: Data, passphrase: String?, restoreSecrets: Bool) throws {
         let (doc, info) = try inspect(data)
         guard restoreSecrets, info.protected, let sec = doc["secrets"] as? [String: Any] else { return }
-        guard let passphrase, !passphrase.isEmpty else { throw SuiteBackup.Failure.passphraseNeeded }
-        do { _ = try SettingsSeal.unseal(sec, passphrase: passphrase, aad: SuiteBackup.aad(SuiteBackup.launcherId)) }
-        catch SettingsSeal.SealError.wrongPassphrase { throw SuiteBackup.Failure.wrongPassphrase }
+        _ = try open(sec, passphrase: passphrase)
+    }
+
+    /// The sealed passwords. What can be judged without the passphrase comes first: nobody is asked for one that couldn't help.
+    private static func open(_ sec: [String: Any], passphrase: String?) throws -> [String: String] {
+        do {
+            try SettingsSeal.check(sec)
+            guard let passphrase, !passphrase.isEmpty else { throw SuiteBackup.Failure.passphraseNeeded }
+            let plain = try SettingsSeal.unseal(sec, passphrase: passphrase, aad: SuiteBackup.aad(SuiteBackup.launcherId))
+            guard let values = SuiteBackup.jsonObject(plain) else { throw SettingsSeal.SealError.damaged }
+            return values.compactMapValues { $0 as? String }
+        } catch SettingsSeal.SealError.wrongPassphrase {
+            throw SuiteBackup.Failure.wrongPassphrase
+        } catch let e as SettingsSeal.SealError {
+            throw SuiteBackup.Failure.other(e.localizedDescription)
+        }
     }
 
     struct Outcome {
@@ -514,15 +527,7 @@ enum LauncherSettings {
         var values: [String: String] = [:]
         if restoreSecrets, let sec = doc["secrets"] as? [String: Any] {
             if sec["protected"] as? Bool == true {
-                guard let passphrase, !passphrase.isEmpty else { throw SuiteBackup.Failure.passphraseNeeded }
-                do {
-                    let plain = try SettingsSeal.unseal(sec, passphrase: passphrase, aad: SuiteBackup.aad(SuiteBackup.launcherId))
-                    values = (SuiteBackup.jsonObject(plain) as? [String: String]) ?? [:]
-                } catch SettingsSeal.SealError.wrongPassphrase {
-                    throw SuiteBackup.Failure.wrongPassphrase
-                } catch let e as SettingsSeal.SealError {
-                    throw SuiteBackup.Failure.other(e.localizedDescription)
-                }
+                values = try open(sec, passphrase: passphrase)
             } else {
                 values = (sec["values"] as? [String: String]) ?? [:]
             }

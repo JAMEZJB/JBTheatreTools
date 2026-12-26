@@ -57,7 +57,7 @@ public class VersionChoiceTests
     public void TheWindowAsksBeforeAnyAppCloses()
     {
         var win = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
-        var main = CSharpSource.Read(Path.Combine(win, "MainForm.cs"));
+        var main = CSharpSource.Window(win);
         var core = main.Block(main.IndexOf("private async Task<Exception?> InstallDownloadedCoreAsync(Downloaded d, bool interactive)"));
         int ask = core.IndexOf("VersionChoice.UnsignedQuestion(");
         int closes = core.IndexOf("InstallSteps.AfterVerifyAsync(");

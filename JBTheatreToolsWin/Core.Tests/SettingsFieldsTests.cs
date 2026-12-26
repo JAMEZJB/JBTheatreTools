@@ -7,7 +7,7 @@ namespace JBTheatreTools.Tests;
 /// <summary>Enter and closing in Settings' typed fields. The dialog is a WinForms window these tests can't open (they run
 /// headless on any OS), so they run the shipping code it hands its decisions to — <see cref="SettingsFields"/> for Enter
 /// and closing, <see cref="WebTriggerPanel"/> for the section's Save — on an in-memory store (saved settings, a counted
-/// Apply; no listener, no secrets), and read SettingsDialog.cs to check it still hands them over.</summary>
+/// Apply; no listener, no secrets), and read SettingsPages.cs to check it still hands them over.</summary>
 public class SettingsFieldsTests
 {
     /// <summary>The web trigger section as SettingsDialog wires it: the fields start from what is saved; Save is
@@ -235,22 +235,12 @@ public class SettingsFieldsTests
         Assert.True(s.Unsaved);
     }
 
-    /// <summary>The width SizeToContent asks for (896 logical px, 1344 at 150 %) is held to the working area as the height
-    /// is: a 1280-wide screen at 150 % gets a narrower window, a wide screen the full width, never less than the floor.</summary>
-    [Theory]
-    [InlineData(1344, 1280, 16, 24, 720, 1240)]
-    [InlineData(1344, 3840, 16, 24, 720, 1344)]
-    [InlineData(896, 896, 16, 16, 480, 864)]
-    [InlineData(1344, 600, 16, 24, 720, 720)]
-    public void TheWindowFitsTheWorkingArea(int want, int area, int chrome, int gap, int min, int expected) =>
-        Assert.Equal(expected, SettingsWindow.Fit(want, area, chrome, gap, min));
-
-    // ── SettingsDialog.cs still hands these decisions over ──────────────────────────────────────────────────────────
+    // ── SettingsPages.cs still hands these decisions over ──────────────────────────────────────────────────────────
 
     private static string ThisFile([CallerFilePath] string path = "") => path;
 
     private static readonly Lazy<CSharpSource> Dialog = new(() =>
-        CSharpSource.Read(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!, "SettingsDialog.cs")));
+        CSharpSource.Pages(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!));
 
     private static CSharpSource Body(string signature)
     {
@@ -271,21 +261,29 @@ public class SettingsFieldsTests
     [Fact]
     public void EnterFollowsTheFieldThroughSettingsFields()
     {
-        Assert.True(Body("private void BindSubmit(").Contains(
-            "void Sync() => AcceptButton = box.Focused ? EnterButton(SettingsFields.ForEnter(field, box.Text)) : _done;"));
-        var map = Dialog.Value.From(Dialog.Value.IndexOf("private HouseButton EnterButton(")).ToString();
+        var bind = Body("private void BindSubmit(");
+        Assert.True(bind.Contains("if (e.KeyData != Keys.Enter) return;"));
+        Assert.True(bind.Contains("EnterButton(SettingsFields.ForEnter(field, box.Text))?.PerformClick();"));
+        var map = Dialog.Value.From(Dialog.Value.IndexOf("private HouseButton? EnterButton(")).ToString();
         foreach (var arm in new[] { "SettingsFields.Enter.SaveToken => _save,", "SettingsFields.Enter.SaveServerPass => _serverSave,",
-                                    "SettingsFields.Enter.SaveTrigger => _trigSave,", "_ => _done," })
+                                    "SettingsFields.Enter.SaveTrigger => _trigSave,", "_ => null," })
             Assert.Contains(CSharpSource.Parse(arm).Code, map[..map.IndexOf("};", StringComparison.Ordinal)]);
     }
 
     [Fact]
-    public void ClosingAsksThroughSettingsFieldsAndStaysOpenWhenItSaysSo()
+    public void LeavingAsksThroughSettingsFieldsAndStaysWhenItSaysSo()
     {
-        var closing = Body("protected override void OnFormClosing(");
-        Assert.True(closing.Contains("if (SettingsFields.MayClose(TriggerUnsaved(), AskTriggerClose, () => { SaveTrigger(); return !TriggerUnsaved(); })) return;"));
-        Assert.True(closing.Contains("e.Cancel = true;"));
-        Assert.True(closing.Contains("RequestedLauncherUpdate = false;"));
+        var closing = Body("public bool MayLeave()");
+        Assert.True(closing.Contains("if (SettingsFields.MayClose(TriggerUnsaved(), AskTriggerClose, () => { SaveTrigger(); return !TriggerUnsaved(); }))"));
+        Assert.True(closing.Contains("return false;"));
+        // The window asks on leaving the page, on closing (hiding to the tray too) and on Quit, and stays when told to. A
+        // launcher update doesn't restart over an edit.
+        var form = CSharpSource.Window(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!);
+        Assert.True(form.Contains("private bool MayLeavePage() => _page != LauncherPage.Dashboard || _pages?.MayLeave() != false;"));
+        Assert.True(form.Contains("if (page != LauncherPage.Dashboard && !MayLeavePage()) { LayoutBar(); SyncSidebar(); return false; }"));
+        Assert.True(form.Contains("if (!_reallyQuit && e.CloseReason == CloseReason.UserClosing && !MayLeavePage()) { e.Cancel = true; return; }"));
+        Assert.True(form.Contains("if (!_hiddenToTray && !MayLeavePage()) return;"));
+        Assert.True(form.Contains("|| _pages is { } open && (open.Busy || open.Unsaved))"));
         // Nothing typed reaches the log or the question: no field read there, and no interpolated text at all.
         var from = Dialog.Value.From(Dialog.Value.IndexOf("private SettingsFields.CloseAnswer AskTriggerClose(")).ToString();
         var ask = from[..from.IndexOf("};", StringComparison.Ordinal)];   // expression-bodied: the call and its switch
@@ -296,7 +294,7 @@ public class SettingsFieldsTests
         }
     }
 
-    /// <summary>Esc doesn't close Settings (it has no Cancel button and no Esc handling), so it can't drop an edit.</summary>
+    /// <summary>Esc doesn't leave a settings page (the pages have no Cancel button and no Esc handling), so it can't drop an edit.</summary>
     [Fact]
     public void EscIsNotAWayToCloseSettings()
     {
@@ -306,22 +304,25 @@ public class SettingsFieldsTests
     }
 
     [Fact]
-    public void BothSidesOfTheWindowAreHeldToTheWorkingArea()
+    public void ThePagesFitAnyWindowAndScroll()
     {
-        Assert.True(Body("private void SizeToContent(").Contains("width = SettingsWindow.Fit(width, wa.Width, Width - ClientSize.Width, S(16), S(480));"));
-        Assert.True(Body("private void FitHeight(").Contains("int h = SettingsWindow.Fit(want, wa.Height, chrome, S(16), S(360));"));
+        // Panels are as wide as the page allows, 640 at most, and what doesn't fit below is scrolled to.
+        Assert.True(Body("private void LayoutPage(").Contains("Math.Max(S(200), Math.Min(S(640), width - 2 * pad))"));
+        Assert.True(Dialog.Value.Contains("private readonly Panel _scroll = new() { AutoScroll = true };"));
     }
 
-    /// <summary>Show lock is published only through the main window (it always passes the callback); the dialog has no
-    /// write of its own any more.</summary>
+    /// <summary>Show lock is asked for only through the main window, the same way as Ctrl+L (so turning it off asks); the pages
+    /// have no write of their own.</summary>
     [Fact]
     public void ShowLockIsPublishedOnlyThroughTheMainWindow()
     {
-        Assert.True(Dialog.Value.Contains("_extras?.PublishShowLock?.Invoke(_showLock.Checked);"));
+        Assert.True(Dialog.Value.Contains("_host.RequestShowLock(_showLock.Checked);"));
+        Assert.False(Dialog.Value.Contains("_settings.ShowLock ="));
+        Assert.True(CSharpSource.Window(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!).Contains("RequestShowLock = RequestShowLock,"));
         Assert.False(Dialog.Value.Contains("ClaudeSettingsFile"));
     }
 
-    // ── SettingsDialog.cs hands its saves to Core/SettingsSaving.cs ─────────────────────────────────────────────────
+    // ── SettingsPages.cs hands its saves to Core/SettingsSaving.cs ─────────────────────────────────────────────────
 
     [Fact]
     public void TheTriggersSaveAndRemoveRunThroughWebTriggerPanel()

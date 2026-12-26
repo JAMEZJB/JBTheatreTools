@@ -422,4 +422,19 @@ public sealed class SuiteBackupTests : IDisposable
         Assert.Equal("psntools", only.Id);
         Assert.Equal("light", Assert.Single(only.Slots).Edition);
     }
+
+    /// <summary>An app that couldn't tell whether it is open restores nothing and says so. That is its own plain line in the
+    /// results, not "can't restore yet" and not "it is open". The time limit leaves room for the extra look (about 2 s).</summary>
+    [Fact]
+    public void AnAppThatCouldNotCheckWhetherItIsOpenSaysSoItself()
+    {
+        const string words = "Couldn't check whether Demo Tools is open, so nothing was restored.";
+        var run = new CliRun(1, new System.Text.Json.Nodes.JsonObject { ["ok"] = false, ["code"] = "running_check_failed", ["error"] = words }, false, null);
+        var outcome = SettingsCli.Import(run);
+        Assert.Equal((ImportState.Failed, words), (outcome.State, outcome.Message));
+        var line = SuiteBackup.Line("demo", "Demo Tools", outcome);
+        Assert.Equal(LineState.Failed, line.State);
+        Assert.Equal(new[] { words }, line.Detail);
+        Assert.True(SuiteBackup.RunTimeout >= TimeSpan.FromSeconds(60));
+    }
 }

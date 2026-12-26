@@ -7,86 +7,12 @@ namespace JBTheatreTools;
 /// <summary>An installed edition other than the chosen one: its id, its name, and the tag an update would install (or null).</summary>
 public sealed record OtherEdition(string? Vid, string Label, string? UpdateTag);
 
-public enum RowStatus { Unknown, Checking, NoRelease, MissingAsset, NotInstalled, Installed, UpToDate, UpdateAvailable, Error }
-
-/// <summary>A status badge drawn as a rounded "pill": a tinted rounded background with the label on top,
-/// hugging the text and centred within the control's bounds. Parity with the macOS capsule badge.</summary>
-public sealed class PillLabel : Label
-{
-    private Color _pill = Color.Transparent;
-    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public Color PillBack { get => _pill; set { _pill = value; Invalidate(); } }
-
-    public PillLabel()
-    {
-        BackColor = Color.Transparent;
-        SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.OptimizedDoubleBuffer
-                 | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
-    }
-
-    public override Size GetPreferredSize(Size proposed)
-    {
-        var s = TextRenderer.MeasureText(Text, Font);
-        return new Size(s.Width + Theme.Px(18, DeviceDpi), s.Height + Theme.Px(6, DeviceDpi));
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        if (string.IsNullOrEmpty(Text)) return;
-        var sz = TextRenderer.MeasureText(Text, Font);
-        int pw = sz.Width + Theme.Px(16, DeviceDpi), ph = sz.Height + Theme.Px(4, DeviceDpi);
-        int px = Math.Max(0, (Width - pw) / 2), py = Math.Max(0, (Height - ph) / 2);
-        var rect = new Rectangle(px, py, pw, ph);
-        if (_pill.A > 0)
-        {
-            using var b = new SolidBrush(_pill);
-            using var path = PillPath(rect, ph / 2);
-            g.FillPath(b, path);
-        }
-        TextRenderer.DrawText(g, Text, Font, rect, ForeColor,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-    }
-
-    private static GraphicsPath PillPath(Rectangle r, int radius)
-    {
-        int d = Math.Max(2, radius * 2);
-        var p = new GraphicsPath();
-        p.AddArc(r.X, r.Y, d, d, 90, 180);
-        p.AddArc(r.Right - d, r.Y, d, d, 270, 180);
-        p.CloseFigure();
-        return p;
-    }
-}
-
-/// <summary>The "pinned" marker: a drawn pushpin in the house slate. House Style v2 retires emoji from
-/// labels, so this is a vector glyph rather than 📌 — the WinForms counterpart of the macOS `pin.fill`
-/// SF Symbol. Slate is identical in both themes, so it needs no theme plumbing.</summary>
-public sealed class PinGlyph : Label
-{
-    public PinGlyph()
-    {
-        AutoSize = false;
-        Size = new Size(Theme.Px(12, DeviceDpi), Theme.Px(12, DeviceDpi));   // the row re-sizes it on a DPI change
-        SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.OptimizedDoubleBuffer
-                 | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        float k = Width / 12f;   // design grid is 12×12 at 96 DPI; scale to the box the row sized for its DPI
-        using var brush = new SolidBrush(Theme.Selector);
-        using var pen = new Pen(Theme.Selector, 1.4f * k);
-        g.FillEllipse(brush, 1.5f * k, 1f * k, 7f * k, 7f * k);   // head
-        g.DrawLine(pen, 5f * k, 8f * k, 5f * k, 11f * k);         // needle
-    }
-}
-
-/// <summary>A single catalog row: name, blurb, version line, status badge, and action buttons.</summary>
-public sealed class AppRowControl : UserControl
+/// <summary>One app in the window: an icon tile, or a list row of one or two lines. The words, icon and marks are drawn
+/// by the row itself; only what can be pressed is a control. It is one button to a screen reader, named by
+/// <see cref="RowWords.Spoken"/>, with its own buttons inside it.
+/// A plain Panel, not a UserControl: a UserControl hands the keyboard straight to its first child, and here the app itself
+/// is what the arrows move between.</summary>
+public sealed class AppRowControl : Panel
 {
     public CatalogApp App { get; }
     public string? Latest { get; private set; }
@@ -122,53 +48,50 @@ public sealed class AppRowControl : UserControl
     public string DisplayName => App.Name + App.VariantSuffix(CurrentVariantId);
     /// <summary>The row's current icon image (installed app icon / bundled / monogram) — used by the
     /// floating drag card so it shows the same icon as the row.</summary>
-    public Image? CurrentIcon => _icon.Image;
+    public Image? CurrentIcon => _icon;
 
-    private readonly PictureBox _icon = new();
-    private readonly Label _name = new();
-    private readonly PinGlyph _pin = new();
-    private readonly Label _blurb = new();
-    private readonly Label _version = new();
-    private readonly Label _whatsNew = new();
+    private Image? _icon;
     // Light/Full picker: the house segmented control (macOS JBSegmented, compact), inline before the row's buttons.
     private readonly HouseSegmented _variant;
-    private readonly PillLabel _badge = new();
-    /// <summary>"Show lock on": Claude can't control live equipment or undo-proof actions in this app (every-app or its own lock).</summary>
-    private readonly PillLabel _lockPill = new() { Text = "Show lock on", Visible = false };
-    private bool _appLocked;
-    private string? _appLockNote;
-    private bool _compact;
-    private bool _suppressVariantEvent;
-    // House buttons, compact (the mac row's .controlSize(.small)): Install/Update/Retry and Launch are the accent-filled
-    // primary, Cancel the quiet secondary, and ⋯ a bare slate icon (rule 21).
-    private readonly HouseButton _install = new(HouseRole.Primary, compact: true);
+    /// <summary>The one button for the app's state: Install, Update, Retry, Cancel or Back to release (RowWords.Press). It
+    /// stands at Launch's left on a row, and on the status line of a tile.</summary>
+    private readonly HouseButton _press = new(HouseRole.Primary, compact: true) { AutoSize = false };
     // Secondary, as on the mac: only actions that change something (Install / Update / Retry) are filled.
-    private readonly HouseButton _launch = new(HouseRole.Secondary, compact: true);
-    private readonly HouseButton _more = new(HouseRole.Icon, compact: true) { Glyph = HouseGlyph.More };
-    private readonly HouseButton _cancel = new(HouseRole.Secondary, compact: true);
+    private readonly HouseButton _launch = new(HouseRole.Secondary, compact: true) { Text = "Launch", AutoSize = false };
+    /// <summary>A selected tile's Open.</summary>
+    private readonly HouseButton _open = new(HouseRole.Pill, compact: true) { Text = "Open", Tone = RowTone.Muted, AutoSize = false, Visible = false };
+    private readonly HouseButton _more = new(HouseRole.Icon, compact: true) { Glyph = HouseGlyph.More, Text = "⋯", AutoSize = false };
+    /// <summary>A list row's arrow: more about the app, under its line.</summary>
+    private readonly HouseButton _arrow = new(HouseRole.Icon, compact: true) { Glyph = HouseGlyph.ChevronRight, AutoSize = false };
     private readonly ToolTip _tip = HouseTip.Create();
     // The house bar (macOS RowProgressBar): 3 px, accent on a hairline track, laid over the row's bottom edge so it
     // never moves anything when it appears.
-    private readonly HouseProgressBar _progress = new();
-    /// <summary>A download is in flight and can be cancelled (the Cancel button / menu item show).</summary>
+    private readonly HouseProgressBar _progress = new() { Visible = false };
+    private readonly Panel _placeholder = new() { Visible = false, Dock = DockStyle.Fill };
+
+    private bool _appLocked, _pinned;
+    private string? _appLockNote;
+    private bool _compact;
+    private RowLook _look = new(RowShape.TwoLine, false, false);
+    private bool _suppressVariantEvent;
+    /// <summary>A download is in flight and can be cancelled.</summary>
     private bool _cancellable;
     /// <summary>Show lock is on: install / update / remove are hidden or disabled; Launch still works.</summary>
     private bool _locked;
     /// <summary>True while an install / update / removal of this row is running.</summary>
     public bool IsBusy { get; private set; }
+    /// <summary>"Opening…": "" for the edition shown, else the other edition's name; null when nothing is opening.</summary>
+    private string? _opening;
     // Custom grip drag (web-style reorder): a floating card follows the cursor, rows rearrange live, commit
     // on mouse-up. Started only from the grip zone (left edge), driven by mouse capture on this row.
     private Point _downScreen;
-    private bool _gripDown;
-    private bool _dragging;
-    private readonly Panel _placeholder = new() { Visible = false, Dock = DockStyle.Fill };
+    private bool _down, _gripDown, _dragging;
     private bool _hover;
     private bool _dark;
     // DPI: every pixel number below is a 96-DPI design value scaled through S() at the row's DeviceDpi;
     // fonts are built in device pixels for the same DPI. _dpi = the DPI the fonts were last built for.
     private int _dpi;
-    private readonly List<Font> _fonts = new();
-    private Font? _nameFont, _nameTileFont;
+    private Font _nameFont = null!, _tileNameFont = null!, _smallFont = null!, _metaFont = null!, _stateFont = null!;
     /// <summary>A grid tile is held down (the pressed step, until the button comes up or a drag starts).</summary>
     private bool _tilePressed;
     /// <summary>The "New in" line actually shown: the catalog's, overlaid by the relay's editable notes.</summary>
@@ -177,11 +100,29 @@ public sealed class AppRowControl : UserControl
     private int S(int v) => Theme.Px(v, DeviceDpi);
     private float Sf(float v) => Theme.Pxf(v, DeviceDpi);
 
+    // Where the drawn parts are, from the last layout.
+    private Rectangle _iconAt, _nameAt, _stateAt;
+    private Rectangle? _pinAt, _lockAt, _blurbAt, _newInAt;
+    private readonly List<(string Text, Rectangle At, Color Color)> _detail = new();
+    /// <summary>The words last worked out (UpdateVisual), so painting and layout say the same.</summary>
+    private RowFacts _facts = new();
+    private RowPress _pressIs;
+    private long _pressChanged = long.MinValue / 2;
+
     public event Func<AppRowControl, Task>? InstallRequested;
+    /// <summary>Retry with nothing newer known to install: check for updates again.</summary>
+    public event Action? CheckRequested;
     /// <summary>Grip drag lifecycle for reorder (MainForm drives the floating card + live reorder).</summary>
     public event Action<AppRowControl>? ReorderStart;
     public event Action<Point>? ReorderMove;   // carries the current screen point
     public event Action? ReorderEnd;
+    public event Action? DragLost;
+    /// <summary>A left click that didn't become a drag: the tile is chosen, or the row takes the keyboard.</summary>
+    public event Action<AppRowControl>? Pressed;
+    /// <summary>A key the row doesn't handle itself: the arrows, Home, End, and Alt with an arrow.</summary>
+    public event Action<AppRowControl, KeyEventArgs>? KeyPressedOnRow;
+    /// <summary>The row was opened or closed (its arrow, → or ←).</summary>
+    public event Action<AppRowControl>? OpenedChanged;
     public event Func<AppRowControl, string, Task>? InstallVersionRequested;
     /// <summary>A version hand-picked from the ⋯ list — the only install allowed without a signed checksum manifest
     /// (very old releases predate it). Back to release, roll back and setup files use the strict path above.</summary>
@@ -212,6 +153,8 @@ public sealed class AppRowControl : UserControl
     public Func<AppRowControl, bool>? CancellationAvailableQuery;
     /// <summary>Hold / release the app at its installed version, and whether it's held now.</summary>
     public event Action<AppRowControl>? HoldToggleRequested;
+    /// <summary>This app's own show lock, on or off.</summary>
+    public event Action<AppRowControl, bool>? AppLockRequested;
     public Func<AppRowControl, bool>? IsHeldQuery;
     public event Action<AppRowControl>? DetailsRequested;
     public event Action<AppRowControl>? ReleaseNotesRequested;
@@ -240,39 +183,16 @@ public sealed class AppRowControl : UserControl
     public AppRowControl(CatalogApp app)
     {
         App = app;
-        // The framework's AutoScale pass must not touch this control's children: Rescale() owns every
-        // size and position here, absolutely, from DeviceDpi (see Theme.Px).
-        AutoScaleMode = AutoScaleMode.None;
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
+                 | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        // The presses are judged by MainForm (TilePress), not by Windows' own double-click.
+        SetStyle(ControlStyles.StandardDoubleClick, false);
         Margin = new Padding(0);
-
-        _icon.SizeMode = PictureBoxSizeMode.Zoom;
-        _icon.BackColor = Color.Transparent;
-
-        // UseMnemonic=false on the catalog-text labels so a literal "&" renders (e.g. blurb
-        // "Back up & manage") instead of being eaten as an Alt-mnemonic prefix.
-        _name.Text = app.Name;
-        _name.AutoSize = true;
-        _name.UseMnemonic = false;
-
-        _pin.Visible = false;
-
-        _blurb.Text = app.Blurb;
-        _blurb.AutoSize = false;     // sized in LayoutControls: one line, ellipsised before the buttons
-        _blurb.AutoEllipsis = true;
-        _blurb.UseMnemonic = false;
-
-        _version.AutoSize = true;
-
-        // One-line "what's new" for the app's current release; only present when the catalog carries it.
-        _whatsNew.AutoSize = false;   // sized in LayoutControls: one line, ellipsised at the row's edge
-        _whatsNew.AutoEllipsis = true;
-        _whatsNew.UseMnemonic = false;
         _whatsNewText = app.WhatsNew; _whatsNewVersion = app.WhatsNewVersion;
-        ApplyWhatsNewText();
 
         // Variant toggle (Light/Full) — only for apps that ship more than one download.
         _variant = new HouseSegmented(app.HasVariants && app.Variants != null ? app.Variants.Select(v => v.Label) : Array.Empty<string>(),
-                                      compact: true) { AccessibleName = "Edition" };
+                                      compact: true) { AccessibleName = $"Edition of {app.Name}" };
         _variant.Visible = app.HasVariants;
         if (app.HasVariants && app.Variants != null)
         {
@@ -280,76 +200,49 @@ public sealed class AppRowControl : UserControl
             _variant.SelectedIndexChanged += (_, _) =>
             {
                 if (_suppressVariantEvent) return;
+                // Not while the edition shown is being installed or removed: its progress and Cancel belong to that one.
+                if (IsBusy) { SetSelectedVariant(SelectedVariantQuery?.Invoke(this)); return; }
                 int idx = _variant.SelectedIndex;
-                _name.Text = DisplayName;   // reflect the new variant suffix immediately
-                _more.AccessibleName = $"More actions for {DisplayName}";
+                Invalidate();   // reflect the new variant suffix immediately
                 if (idx >= 0 && app.Variants != null && idx < app.Variants.Count)
                     VariantChangeRequested?.Invoke(this, app.Variants[idx].Id);
             };
         }
 
-        _badge.AutoSize = true;
-        _lockPill.AutoSize = true;
-
-        _install.AutoSize = true;
-        _install.Click += async (_, _) => await InstallButtonAsync();
-
-        _launch.Text = "Launch";
-        _launch.AutoSize = true;
-        _launch.Click += (_, _) => LaunchRequested?.Invoke(this);
-
-        _more.Text = "⋯";
-        _more.AccessibleName = $"More actions for {app.Name}";
-        _tip.SetToolTip(_more, "Edition, reorder, other versions & uninstall");
+        _press.Click += async (_, _) => await PressAsync();
+        _launch.Click += (_, _) => { if (_opening == null) LaunchRequested?.Invoke(this); };
+        _open.Click += (_, _) => { if (_opening == null) LaunchRequested?.Invoke(this); };
         // Only while the button is on: accessibility tools (UI Automation Invoke) can still "click" a disabled button.
         _more.Click += (_, _) => { if (_more.Enabled) ShowMoreMenu(fromButton: true); };
-
-        _cancel.Text = "Cancel";
-        _cancel.AutoSize = true;
-        _cancel.Visible = false;
-        _cancel.Click += (_, _) => CancelRequested?.Invoke(this);
-        _tip.SetToolTip(_cancel, "Stop this download");
-
-        _progress.Visible = false;
-
-        DoubleBuffered = true;
-        ResizeRedraw = true;   // repaint the grip / hairline / drop line when the row resizes
+        _arrow.Click += (_, _) => SetOpened(!Opened);
 
         // Placeholder overlay shown while this row is the one being dragged: an opaque card-coloured panel
         // (hides the row content) with a dashed accent outline — the "slot" where the item will land.
         _placeholder.Paint += PaintPlaceholder;
-        Controls.Add(_placeholder);   // added last → top of the z-order, so it covers the row content
+        Controls.Add(_placeholder);   // brought to the front when it shows
 
-        Controls.AddRange(new Control[] { _icon, _name, _pin, _blurb, _version, _whatsNew, _variant, _badge, _lockPill, _install, _launch, _more, _cancel, _progress });
+        Controls.AddRange(new Control[] { _arrow, _variant, _press, _launch, _open, _more, _progress });
         Resize += (_, _) => LayoutControls();
-        // Drag-to-reorder: press-and-drag on the GRIP zone (left edge) starts a custom reorder (MainForm
-        // drives a floating card + live reorder). Right-click opens the action menu; double-click launches.
-        foreach (Control c in new Control[] { this, _icon, _name, _blurb, _version, _whatsNew })
-        {
-            c.MouseDown += Row_MouseDown;
-            c.MouseMove += Row_MouseMove;
-            c.MouseUp += Row_MouseUp;
-            c.DoubleClick += (_, _) => PrimaryAction();
-        }
         // Hover highlight (parity with the macOS row hover): recompute from the real cursor position on
         // every enter/leave of the row or any child, so moving across children doesn't flicker it off.
-        foreach (Control c in new Control[] { this, _icon, _name, _pin, _blurb, _version, _whatsNew, _variant, _badge, _lockPill, _install, _launch, _more, _cancel, _progress })
+        foreach (Control c in new Control[] { this, _arrow, _variant, _press, _launch, _open, _more, _progress })
         {
             c.MouseEnter += (_, _) => RecomputeHover();
             c.MouseLeave += (_, _) => RecomputeHover();
         }
+        SetCurrent(false);
+        SetTabOrder();
         Rescale();      // fonts + every size from the DPI, then the first layout
         UpdateVisual();
         UpdateIcon();
     }
 
-    /// <summary>Reflects the pinned state: shows the pin marker and repositions it after the name.</summary>
+    /// <summary>Reflects the pinned state: the pin mark, and the spoken name.</summary>
     public void SetPinned(bool pinned)
     {
-        _pin.Visible = pinned;
-        _pin.Location = _compact
-            ? new Point(Width - _pin.Width - S(6), S(6))
-            : new Point(_name.Right + S(4), S(12));
+        if (_pinned == pinned) return;
+        _pinned = pinned;
+        UpdateVisual();
     }
 
     // ── DPI ──────────────────────────────────────────────────────────────────────────────────────
@@ -360,47 +253,22 @@ public sealed class AppRowControl : UserControl
     /// overwrites with absolute values (so it's idempotent whatever the message order).</summary>
     public void Rescale()
     {
-        if (DeviceDpi != _dpi) ApplyFonts();
-        ApplyGeometry();
-    }
-
-    /// <summary>Builds the house fonts in device pixels for the current DPI (a pixel-unit font renders at
-    /// that size regardless of the system DPI GDI would size a point font at), replacing the previous set.</summary>
-    private void ApplyFonts()
-    {
-        _dpi = DeviceDpi;
-        var old = _fonts.ToList();
-        _fonts.Clear();
-        Font F(float pt, bool semibold = false) { var f = Theme.Ui(pt, semibold, _dpi); _fonts.Add(f); return f; }
-        _nameFont = F(Theme.PtBody, semibold: true);       // body 13px/600 (list row)
-        _nameTileFont = F(Theme.PtSmall, semibold: true);  // t-small 12px/600 (grid tile, as the mac tile)
-        _name.Font = _compact ? _nameTileFont : _nameFont;
-        _blurb.Font = F(Theme.PtSmall);                    // t-small 12px
-        _version.Font = F(Theme.PtLabel);                  // t-label step, sentence case (a meta line)
-        _whatsNew.Font = F(Theme.PtLabel);
-        _badge.Font = F(Theme.PtLabel, semibold: true);    // t-label 10.5px/600
-        _lockPill.Font = F(Theme.PtLabel, semibold: true);
-        foreach (var f in old) f.Dispose();                // the controls hold the new ones now
-    }
-
-    /// <summary>The fixed-size children + the tile size for the current view mode, from the DPI.</summary>
-    private void ApplyGeometry()
-    {
-        _pin.Size = new Size(S(12), S(12));
-        _more.Size = new Size(S(26), S(22));
+        if (DeviceDpi != _dpi)
+        {
+            var old = new[] { _nameFont, _tileNameFont, _smallFont, _metaFont, _stateFont };
+            _dpi = DeviceDpi;
+            _nameFont = Theme.Ui(Theme.PtBody, semibold: true, _dpi);        // body 13px/600 (list row)
+            _tileNameFont = Theme.Ui(Theme.PtSmall, semibold: true, _dpi);   // t-small 12px/600 (grid tile, as the mac tile)
+            _smallFont = Theme.Ui(Theme.PtSmall, HouseWeight.Regular, _dpi); // t-small 12px
+            _metaFont = Theme.Ui(Theme.PtLabel, HouseWeight.Regular, _dpi);  // t-label step, sentence case (a meta line)
+            _stateFont = Theme.Ui(Theme.PtLabel, semibold: true, _dpi);      // t-label 10.5px/600
+            foreach (var f in old) f?.Dispose();   // only ever drawn with, never handed to a control
+        }
         _variant.Rescale();
-        if (_compact)
-        {
-            Margin = new Padding(S(6));
-            Size = new Size(S(132), S(140));
-            _progress.Height = S(3);
-        }
-        else
-        {
-            Margin = new Padding(0);
-            _icon.Size = new Size(S(40), S(40));   // 40px at 100% — parity with the macOS row icon
-            _progress.Size = new Size(S(240), S(3));   // the mac row's 240 pt bar
-        }
+        foreach (var b in new[] { _press, _launch, _open, _more, _arrow }) b.Rescale();
+        _progress.Height = S(3);
+        Margin = new Padding(_compact ? S(6) : 0);
+        if (_compact) Size = new Size(S(132), S(140));
         LayoutControls();
     }
 
@@ -425,6 +293,158 @@ public sealed class AppRowControl : UserControl
         base.OnDpiChangedAfterParent(e);
         Rescale();
     }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (!disposing) return;
+        _tip.Dispose();
+        foreach (var f in new[] { _nameFont, _tileNameFont, _smallFont, _metaFont, _stateFont }) f?.Dispose();
+    }
+
+    // ── chosen, current, open ───────────────────────────────────────────────────────────────────────
+
+    /// <summary>The chosen tile (one at a time; the list has none). MainForm sets it.</summary>
+    public bool Chosen { get; private set; }
+
+    public void SetChosen(bool on)
+    {
+        on &= _compact;
+        if (Chosen == on) return;
+        Chosen = on;
+        BackColor = RowBack();
+        LayoutControls();
+        Invalidate();
+        if (on && IsHandleCreated) AccessibilityNotifyClients(AccessibleEvents.Selection, -1);
+    }
+
+    /// <summary>All the apps are one stop for Tab: the current one and its buttons. The arrows move between apps.</summary>
+    public void SetCurrent(bool on)
+    {
+        TabStop = on;
+        foreach (var c in new Control[] { _arrow, _variant, _press, _launch, _open, _more }) c.TabStop = on;
+    }
+
+    private void SetTabOrder()
+    {
+        // Tab follows the screen: a tile's status button, Open, the edition, then ⋯; a row's arrow, then left to right.
+        var order = _compact ? new Control[] { _press, _open, _variant, _more, _arrow, _launch }
+                             : new Control[] { _arrow, _variant, _press, _launch, _more, _open };
+        for (int i = 0; i < order.Length; i++) order[i].TabIndex = i;
+    }
+
+    /// <summary>A list row showing more about its app under its line. Not saved.</summary>
+    public bool Opened { get; private set; }
+
+    public void SetOpened(bool on)
+    {
+        if (_compact || Opened == on) return;
+        Opened = on;
+        _arrow.Glyph = on ? HouseGlyph.ChevronDown : HouseGlyph.ChevronRight;
+        UpdateVisual();
+        OpenedChanged?.Invoke(this);
+    }
+
+    /// <summary>What an opened row says, for a screen reader.</summary>
+    public string DetailWords => string.Join(". ", DetailLines().Select(d => d.Text.TrimEnd('.')));
+
+    /// <summary>One or two lines, small button or not: the list decides it once for every row.</summary>
+    public void SetLook(RowLook look)
+    {
+        if (_look == look) return;
+        _look = look;
+        if (!_compact) UpdateVisual();
+    }
+
+    /// <summary>"Opening…" starts or ends. <paramref name="edition"/>: "" for the edition shown, else the other's name.</summary>
+    public void SetOpening(string? edition)
+    {
+        if (_opening == edition) return;
+        bool focus = _open.Focused || _press.Focused && _compact;
+        _opening = edition;
+        UpdateVisual();
+        if (focus && !_open.Visible && !_press.Visible) Focus();
+    }
+
+    protected override bool IsInputKey(Keys keyData) =>
+        (keyData & Keys.KeyCode) is Keys.Up or Keys.Down or Keys.Left or Keys.Right or Keys.Home or Keys.End or Keys.Enter
+        || base.IsInputKey(keyData);
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.Handled) return;
+        if (e.KeyData == Keys.Enter) { e.Handled = e.SuppressKeyPress = true; PrimaryAction(); }   // held down, it stops at the window (HeldKey)
+        else if (e.KeyData is Keys.Apps or (Keys.Shift | Keys.F10)) { e.Handled = e.SuppressKeyPress = true; ShowMoreMenu(fromButton: true); }
+        else if (!_compact && (e.KeyData is Keys.Right or Keys.Left)) { e.Handled = true; SetOpened(e.KeyData == Keys.Right); }
+        else KeyPressedOnRow?.Invoke(this, e);
+    }
+
+    /// <summary>The ring is drawn by the list around a tile, and here on a row.</summary>
+    public bool ShowsRing => _found || Focused && ShowFocusCues;
+
+    /// <summary>Marked for a moment: Find, or "Show" in a message, brought the person here.</summary>
+    private bool _found;
+    public void SetFound(bool on) { if (_found == on) return; _found = on; Repaint(); }
+
+    /// <summary>Puts the keyboard on ⋯ without opening its menu.</summary>
+    public bool FocusMore() => _more.Focus();
+
+    /// <summary>The arrow that opens a list row: quick presses on it only open and close the row, so they are never taken for a
+    /// double-click on the app.</summary>
+    public bool IsArrow(Control c) => ReferenceEquals(c, _arrow);
+    protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Repaint(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Repaint(); }
+    protected override void OnChangeUICues(UICuesEventArgs e) { base.OnChangeUICues(e); Repaint(); }
+    private void Repaint()
+    {
+        Invalidate();
+        if (_compact) Parent?.Invalidate(Rectangle.Inflate(Bounds, S(5), S(5)));
+    }
+
+    // ── a screen reader ─────────────────────────────────────────────────────────────────────────────
+
+    protected override AccessibleObject CreateAccessibilityInstance() => new RowAccessible(this);
+
+    private sealed class RowAccessible(AppRowControl owner) : ControlAccessibleObject(owner)
+    {
+        public override string? Name { get => owner.SpokenName; set { } }
+        public override AccessibleRole Role => AccessibleRole.PushButton;
+        public override string? Description => null;
+        public override string? DefaultAction => owner.Installed != null ? "Open" : owner._pressIs == RowPress.Install ? "Install" : null;
+        public override void DoDefaultAction() => owner.PrimaryAction();
+        public override AccessibleStates State
+        {
+            get
+            {
+                var s = base.State;
+                if (owner._compact) s |= AccessibleStates.Selectable | (owner.Chosen ? AccessibleStates.Selected : 0);
+                else s |= owner.Opened ? AccessibleStates.Expanded : AccessibleStates.Collapsed;
+                return s;
+            }
+        }
+    }
+
+    public string SpokenName => RowWords.Spoken(_facts, _compact ? null : WhatsNewLine());
+
+    /// <summary>The app's words as things stand.</summary>
+    private RowFacts Facts()
+    {
+        var other = App.HasVariants ? OtherEditionsQuery?.Invoke(this).FirstOrDefault(o => o.UpdateTag != null) : null;
+        return new RowFacts
+        {
+            Name = App.Name, FullName = DisplayName, Installed = Installed, Latest = Latest, Status = Status,
+            Held = IsHeld && Installed != null, Locked = _locked, OwnLock = _appLocked, LockNote = _appLockNote,
+            OtherEdition = other?.Label, OtherLatest = other?.UpdateTag, OtherId = other?.Vid,
+            BackTo = BackToReleaseTag, Busy = IsBusy, CanCancel = CanCancel,
+            Percent = _progress.Indeterminate || _progress.Value <= 0 ? null : (int)Math.Round(_progress.Value * 100),
+            Phase = _phase, Error = ErrorNote, ServerBusy = ErrorBusy,
+            NoBuild = Status == RowStatus.MissingAsset ? MissingBuildText() : null,
+            Opening = _opening, Pinned = _pinned,
+        };
+    }
+
+    // ── painting ────────────────────────────────────────────────────────────────────────────────────
 
     /// <summary>Recomputes the hover state from the actual cursor position (robust across child controls)
     /// and repaints the soft highlight + grip.</summary>
@@ -455,71 +475,136 @@ public sealed class AppRowControl : UserControl
         var r = _placeholder.ClientRectangle;
         r.Inflate(-S(4), -S(3));
         r.Width -= 1; r.Height -= 1;
-        using var fill = new SolidBrush(Color.FromArgb(24, Theme.Accent));
+        using var fill = new SolidBrush(Theme.Blend(Theme.Accent, Theme.Card(_dark), 0.10));
         using var path = RoundedRect(r, S(Theme.RPanel));
         g.FillPath(fill, path);
         using var pen = new Pen(Theme.Accent, Sf(2f)) { DashStyle = DashStyle.Dash };
         g.DrawPath(pen, path);
     }
 
+    private const TextFormatFlags OneLine = HouseDraw.TextFlags | TextFormatFlags.EndEllipsis;
+    private const TextFormatFlags Wrapped = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.WordBreak
+        | TextFormatFlags.EndEllipsis | TextFormatFlags.TextBoxControl;
+
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-
-        if (_compact)
+        if (_compact) PaintTile(g); else PaintRow(g);
+        if (_icon != null)
         {
-            // Grid tile: a flat panel closed by a hairline — v2 separates with hairlines, never a card
-            // shadow. Hover firms the hairline instead of lifting the tile (parity with the macOS tile).
-            // The control's BackColor IS the tile fill, so the icon / name / badge children inherit it;
-            // only the four corners outside the rounded path are painted back to the window ground.
-            var tile = new Rectangle(0, 0, Width - 1, Height - 1);
-            using var tilePath = RoundedRect(tile, S(Theme.RPanel));
-            using (var corners = new Region(ClientRectangle))
-            {
-                corners.Exclude(tilePath);
-                using var ground = new SolidBrush(Theme.Bg(_dark));
-                g.FillRegion(ground, corners);
-            }
+            var was = g.InterpolationMode;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.DrawImage(_icon, _iconAt);
+            g.InterpolationMode = was;
+        }
+        if (_pinAt is { } pin) HouseDraw.Icon(g, HouseIcon.Pinned, pin, Theme.HeldText);
+        if (_lockAt is { } mark) HouseDraw.Icon(g, HouseIcon.Lock, mark, Theme.WarnText, 2.4f);
+    }
+
+    private void PaintTile(Graphics g)
+    {
+        // Grid tile: a flat panel closed by a hairline — v2 separates with hairlines, never a card
+        // shadow. Hover firms the hairline instead of lifting the tile (parity with the macOS tile).
+        // The control's BackColor IS the tile fill, so its buttons inherit it;
+        // only the four corners outside the rounded path are painted back to the window ground.
+        var tile = new Rectangle(0, 0, Width - 1, Height - 1);
+        using var tilePath = RoundedRect(tile, S(Theme.RPanel));
+        using (var corners = new Region(ClientRectangle))
+        {
+            corners.Exclude(tilePath);
+            using var ground = new SolidBrush(Parent is { } p && p.BackColor.A == 255 ? p.BackColor : Theme.Bg(_dark));
+            g.FillRegion(ground, corners);
+        }
+        if (Chosen)
+        {
+            // Inside the tile's own edge, so nothing changes size: 2 wide, 3 in a contrast theme.
+            float w = Sf(Theme.Contrast ? 3f : 2f);
+            using var ring = HouseDraw.Rounded(new RectangleF(w / 2, w / 2, Width - w - 1, Height - w - 1), Sf(Theme.RPanel) - w / 2);
+            using var pen = new Pen(Theme.Accent, w);
+            g.DrawPath(pen, ring);
+        }
+        else
             using (var border = new Pen(_hover ? Theme.LineStrong(_dark) : Theme.Line(_dark)))
                 g.DrawPath(border, tilePath);
-            return;
-        }
 
+        TextRenderer.DrawText(g, DisplayName, _tileNameFont, _nameAt, Theme.Fg(_dark), BackColor,
+                              Wrapped | TextFormatFlags.HorizontalCenter);
+        if (_stateAt.Width > 0)
+        {
+            var (text, tone) = RowWords.TileLine(_facts);
+            TextRenderer.DrawText(g, text, _stateFont, _stateAt, Theme.Tone(tone), BackColor,
+                                  OneLine | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+    }
+
+    private void PaintRow(Graphics g)
+    {
         // Grip handle (2×3 dots) at the left margin — the drag affordance (grab here to reorder).
-        float gx = Sf(6f), gy = Height / 2f - Sf(8f), d = Sf(3f);
-        using var dot = new SolidBrush(Color.FromArgb(_hover ? 210 : 150, Theme.Selector));
-        for (int r = 0; r < 3; r++)
-            for (int c = 0; c < 2; c++)
-                g.FillEllipse(dot, gx + c * Sf(5f), gy + r * Sf(6f), d, d);
+        float gx = Sf(4f), gy = _arrow.Top + _arrow.Height / 2f - Sf(7f), d = Sf(3f);
+        using (var dot = new SolidBrush(Theme.Blend(Theme.Selector, BackColor, _hover ? 0.85 : 0.6)))
+            for (int r = 0; r < 3; r++)
+                for (int c = 0; c < 2; c++)
+                    g.FillEllipse(dot, gx + c * Sf(5f), gy + r * Sf(6f), d, d);
+
+        TextRenderer.DrawText(g, DisplayName, _nameFont, _nameAt, Theme.Fg(_dark), BackColor, OneLine);
+        if (!Opened)
+        {
+            if (_blurbAt is { } blurb) TextRenderer.DrawText(g, App.Blurb, _smallFont, blurb, Theme.Sub(_dark), BackColor, OneLine);
+            if (_newInAt is { } newIn)
+            {
+                bool failed = Status == RowStatus.Error && ErrorNote != null;
+                TextRenderer.DrawText(g, failed ? ErrorNote : WhatsNewLine(), _metaFont, newIn, failed ? Theme.DangerText : Theme.HeldText,
+                                      BackColor, failed ? Wrapped : OneLine);
+            }
+        }
+        foreach (var (text, at, color) in _detail) TextRenderer.DrawText(g, text, _smallFont, at, color, BackColor, Wrapped);
+
+        var (state, tone) = RowWords.Pill(_facts, _look.Style == RowShape.OneLine);
+        if (state.Length > 0)
+        {
+            var ink = Theme.Tone(tone);
+            var back = BackColor;
+            if (_look.Style == RowShape.TwoLine && !Theme.Contrast)
+            {
+                back = Theme.Blend(ink, BackColor, 0.13);
+                using var brush = new SolidBrush(back);
+                using var path = HouseDraw.Rounded(_stateAt, _stateAt.Height / 2f);
+                g.FillPath(brush, path);
+            }
+            TextRenderer.DrawText(g, state, _stateFont, _stateAt, ink, back, OneLine | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
 
         // Hairline separator along the bottom (inset past the icon), hidden while hovered. A hairline
         // stays one device pixel at every DPI.
         if (!_hover)
         {
-            using var pen = new Pen(Theme.Line(_dark));
-            g.DrawLine(pen, S(60), Height - 1, Width - S(12), Height - 1);
+            using var pen = new Pen(Theme.Contrast ? SystemColors.GrayText : Theme.Line(_dark));
+            g.DrawLine(pen, S(_look.TextLeft), Height - 1, Width - S(12), Height - 1);
         }
+        if (ShowsRing) HouseDraw.FocusRing(g, Size, DeviceDpi, Theme.Accent);
     }
 
-    // ── Custom grip drag: press-and-drag the grip zone (whole tile in grid mode) to reorder. Mouse capture
-    // routes the move/up here even over other rows; MainForm draws the floating card and reorders live. ──
-    private void Row_MouseDown(object? sender, MouseEventArgs e)
+    // ── Presses. MainForm's filter sees every press on a row and its buttons first (TilePress): it answers a second
+    // quick one itself, so only first presses arrive here. A drag starts from the grip zone of a row, or anywhere on a
+    // tile; mouse capture routes the move/up here even over other rows, and MainForm draws the floating card. ──
+    protected override void OnMouseDown(MouseEventArgs e)
     {
+        base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left) return;
-        // List mode: only the left-edge grip zone starts a drag (the icon starts at x=14). Grid tiles are
-        // draggable anywhere. Don't capture yet — a plain click/double-click must be unaffected; capture is
-        // taken only once a real drag begins (below), so clicks that never cross the threshold are normal.
+        _down = true;
         if (_compact) SetTilePressed(true);
-        if (!_compact && PointToClient(Cursor.Position).X >= S(14)) return;
-        _gripDown = true;
+        // List mode: only the left-edge grip zone starts a drag. Grid tiles are draggable anywhere. Don't capture
+        // yet: capture is taken only once a real drag begins (below).
+        _gripDown = _compact || e.X < S(14);
         _dragging = false;
         _downScreen = Cursor.Position;
     }
 
-    private void Row_MouseMove(object? sender, MouseEventArgs e)
+    protected override void OnMouseMove(MouseEventArgs e)
     {
+        base.OnMouseMove(e);
         if (!_gripDown || (e.Button & MouseButtons.Left) == 0) return;
         if (!_dragging)
         {
@@ -534,40 +619,79 @@ public sealed class AppRowControl : UserControl
         ReorderMove?.Invoke(Cursor.Position);
     }
 
-    private void Row_MouseUp(object? sender, MouseEventArgs e)
+    protected override void OnMouseUp(MouseEventArgs e)
     {
+        base.OnMouseUp(e);
         SetTilePressed(false);
         if (e.Button == MouseButtons.Right) { ShowMoreMenu(); return; }
-        if (!_gripDown) return;
-        bool wasDragging = _dragging;
-        _gripDown = false;
-        _dragging = false;
-        if (wasDragging) { Capture = false; ReorderEnd?.Invoke(); }
+        if (e.Button != MouseButtons.Left || !_down) return;
+        bool dragged = _dragging;
+        _down = _gripDown = _dragging = false;
+        if (dragged) { Capture = false; ReorderEnd?.Invoke(); }
+        else if (ClientRectangle.Contains(e.Location)) Pressed?.Invoke(this);
     }
 
-    /// <summary>What Install / Update / Retry / Back to release does — the list row's button, and the grid tile's ⋯ menu item.</summary>
+    /// <summary>The mouse was taken away in the middle of a drag (another window came up): nobody will hear the button come up,
+    /// so the drag is given up, as Escape does. An ordinary end has already said it isn't dragging.</summary>
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (_dragging && !Capture) DragLost?.Invoke();
+    }
+
+    /// <summary>The drag was given up (Escape): the button coming up later means nothing.</summary>
+    public void ForgetDrag()
+    {
+        _down = _gripDown = _dragging = false;
+        Capture = false;
+        SetTilePressed(false);
+    }
+
+    /// <summary>What the one button does, by what it says.</summary>
+    private async Task PressAsync()
+    {
+        // A press just after the button changed was meant for what it said before: a second Enter on Update must not
+        // be the first on Cancel.
+        if (Environment.TickCount64 - _pressChanged < SystemInformation.DoubleClickTime) return;
+        switch (_pressIs)
+        {
+            case RowPress.Cancel:
+                if (CanCancel) CancelRequested?.Invoke(this);
+                break;
+            case RowPress.UpdateOther:
+                if (!IsBusy && !_locked && UpdateEditionRequested != null) await UpdateEditionRequested(this, _facts.OtherId);
+                break;
+            case RowPress.None: break;
+            default: await InstallButtonAsync(); break;
+        }
+    }
+
+    /// <summary>What Install / Update / Retry / Back to release does — the row's button and the ⋯ menu's item.</summary>
     private async Task InstallButtonAsync()
     {
         if (IsBusy || _locked) return;   // the same guards as the button's own state
+        if (_pressIs == RowPress.Retry && !RowWords.RetryInstalls(_facts)) { CheckRequested?.Invoke(); return; }
         // "Back to release" installs that exact stable tag (a downgrade from a dev build); else the latest.
         if (BackToReleaseTag is { } tag) { if (InstallVersionRequested != null) await InstallVersionRequested(this, tag); }
         else if (InstallRequested != null) await InstallRequested(this);
     }
 
-    /// <summary>The grid tile has no Install / Launch buttons of its own: its ⋯ menu leads with them, enabled exactly when
-    /// the list row's buttons would be.</summary>
+    /// <summary>A tile's ⋯ menu leads with what its buttons do, on exactly when they would be. On an app with its own show
+    /// lock Back to release is only here: it is asked for by name.</summary>
     private void AddPrimaryItems(ContextMenuStrip menu)
     {
         int before = menu.Items.Count;
-        if (Installed != null)
+        if (_compact && Installed != null)
         {
             var open = new ToolStripMenuItem($"Launch {DisplayName}") { Enabled = CanLaunch };
             open.Click += (_, _) => { if (CanLaunch) LaunchRequested?.Invoke(this); };
             menu.Items.Add(open);
         }
-        if (_installOffered)
+        bool shown = _pressIs is RowPress.Install or RowPress.Update or RowPress.Retry or RowPress.BackToRelease;
+        if (_compact && shown || BackToReleaseTag != null && !_locked)
         {
-            var install = new ToolStripMenuItem(_install.Text) { Enabled = _install.Enabled && !IsBusy && !_locked };
+            var install = new ToolStripMenuItem(BackToReleaseTag != null ? "Back to release" : RowWords.PressWord(_facts))
+                { Enabled = !IsBusy && !_locked && (BackToReleaseTag != null || LatestAssetId != null || Status == RowStatus.Error) };
             install.Click += async (_, _) => await InstallButtonAsync();
             menu.Items.Add(install);
         }
@@ -613,11 +737,10 @@ public sealed class AppRowControl : UserControl
         else menu.Show(Cursor.Position);
     }
 
-    /// <summary>Double-click / grid-tile click: install the selected variant when it differs from the
-    /// installed one; else launch when installed; else install (when the status allows it).</summary>
-    private void PrimaryAction()
+    /// <summary>A double-click, or Enter: launch when installed, else install (when the status allows it).</summary>
+    public void PrimaryAction()
     {
-        if (!Enabled) return;
+        if (!Enabled || _opening != null) return;
         if (Installed != null) { if (CanLaunch) LaunchRequested?.Invoke(this); return; }   // also mid-download
         if (IsBusy) return;
         if (_locked) return;   // show lock: nothing installs
@@ -636,8 +759,7 @@ public sealed class AppRowControl : UserControl
         _suppressVariantEvent = true;
         _variant.SelectedIndex = idx;
         _suppressVariantEvent = false;
-        _name.Text = DisplayName;   // reflect the new variant suffix
-        _more.AccessibleName = $"More actions for {DisplayName}";
+        Invalidate();   // reflect the new variant suffix
     }
 
     /// <param name="fromButton">Opened by the ⋯ button (a click, or Space / Enter on it): the menu drops from the
@@ -655,6 +777,12 @@ public sealed class AppRowControl : UserControl
         _openMenuBusy = IsBusy;
         _openMenuCancel = false;
         menu.Closed += (_, _) => { if (_openMenu == menu) _openMenu = null; };
+        // Why it failed, first: a tile has no room for it.
+        if (Status == RowStatus.Error && ErrorNote is { } why && !IsBusy)
+        {
+            menu.Items.Add(new ToolStripMenuItem(why.Length > 90 ? why[..88] + "…" : why) { Enabled = false, ToolTipText = why });
+            menu.Items.Add(new ToolStripSeparator());
+        }
         // The pointer left for the menu while the menu held it, so the row never heard it go: re-check the hover wash.
         menu.Closed += (_, _) => RecomputeHover();
         // While busy (a right-click, or the grid tile's ⋯ — the list row's ⋯ is off then) the only actions are opening the
@@ -681,7 +809,7 @@ public sealed class AppRowControl : UserControl
             ShowMenu(menu, fromButton);
             return;
         }
-        if (_compact) AddPrimaryItems(menu);
+        AddPrimaryItems(menu);
         AddOtherEditionItems(menu);
         bool pinned = IsPinnedQuery?.Invoke(this) ?? false;
         var pin = new ToolStripMenuItem(pinned ? "Unpin from top" : "Pin to top");
@@ -718,6 +846,15 @@ public sealed class AppRowControl : UserControl
             };
             hold.Click += (_, _) => HoldToggleRequested?.Invoke(this);
             menu.Items.Add(hold);
+            // The same switch as in Details and on the Show lock page. Off while Claude's settings file can't be read: it is kept there.
+            bool own = _appLocked;
+            var ownLock = new ToolStripMenuItem("Show lock for this app")
+            {
+                Checked = own && _appLockNote == null, Enabled = _appLockNote == null,
+                ToolTipText = _appLockNote ?? "Leave this app out of Update All and automatic updates for a show",
+            };
+            ownLock.Click += (_, _) => AppLockRequested?.Invoke(this, !own);
+            menu.Items.Add(ownLock);
         }
         if (App.HasVariants && App.Variants != null)
         {
@@ -812,7 +949,7 @@ public sealed class AppRowControl : UserControl
         UpdateVisual();
     }
 
-    /// <summary>This app's own Show lock (claude.json): the row shows "Show lock on", as under the every-app lock.
+    /// <summary>This app's own Show lock (claude.json): the row shows the lock mark, as under the every-app lock.
     /// <paramref name="note"/>: why it counts as locked when it isn't its own switch (claude.json is damaged).</summary>
     public void SetAppLocked(bool on, string? note = null)
     {
@@ -825,101 +962,150 @@ public sealed class AppRowControl : UserControl
     /// <summary>Re-reads the held state (after a hold toggle) and redraws.</summary>
     public void RefreshHeld() => UpdateVisual();
 
-    /// <summary>List-row layout. The text column keeps the 96-DPI design offsets (name 10 / blurb 31 / version 52 /
-    /// what's-new 68, row 82 / 100 — parity with the macOS row), scaled. Fonts scale with the same factor, so the
-    /// scaled pitch fits them (checked against GDI's Segoe UI metrics at 100–200%); as a guard against pixel-rounded
-    /// font heights outgrowing it (odd scales, a fallback UI font), a line never overlaps the one above and the row
-    /// never ends above its last line. At 100% those floors are inert. The Light/Full picker sits inline with the
-    /// buttons (not on a line of its own), so a row is the same height whether or not the app has editions.</summary>
-    private void LayoutControls()
-    {
-        if (_compact) { LayoutCompact(); return; }
-        int x = S(64), gap = S(1);   // text column: grip 14 + icon 40 + gap 10; gap = the no-overlap floor
-        _icon.Location = new Point(S(14), S(21));
-        _name.Location = new Point(x, S(10));
-        _pin.Location = new Point(_name.Right + S(4), S(12));
-        // The blurb is one line that stops short of the right-hand cluster (width set below), ellipsised with the
-        // full text in a tooltip, rather than running under the buttons at narrow widths.
-        var blurbSize = TextRenderer.MeasureText(_blurb.Text, _blurb.Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
-        _blurb.Height = blurbSize.Height;
-        _blurb.Location = new Point(x, Math.Max(S(31), _name.Bottom + gap));
-        _version.Location = new Point(x, Math.Max(S(52), _blurb.Bottom + gap));
-        int bottom = _version.Bottom;
-        if (HasWhatsNew)
-        {
-            // One line, ellipsised at the row's right padding (full text in a tooltip) instead of clipped mid-word.
-            var whatsNewSize = TextRenderer.MeasureText(_whatsNew.Text, _whatsNew.Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
-            _whatsNew.Size = new Size(Math.Max(S(40), Math.Min(whatsNewSize.Width + S(2), Width - S(14) - x)), whatsNewSize.Height);
-            _whatsNew.Location = new Point(x, Math.Max(S(68), bottom + gap));
-            bottom = _whatsNew.Bottom;
-        }
-        Height = Math.Max(S(HasWhatsNew ? 100 : 82), bottom + S(15));
+    // The note (claude.json is damaged) says why when that, not the launcher's show lock, is what locks every row.
+    private string? LockWords => !_locked && !_appLocked ? null
+        : _appLockNote ?? (_locked ? "Show lock is on for every app" : "Show lock is on for this app");
 
-        // Right cluster, right to left: ⋯ · Cancel · Launch · Install/Update · Light/Full · status pill, all on one
-        // centre line (RowPlacement). What shows comes from the row's state, never from a child's Visible: while the row
-        // is hidden (filtered out, its section folded) every child reads Visible = false, and a layout made then used to
-        // skip Launch / Install / Cancel and put the badge over them. AutoSize buttons are measured here too.
-        bool showCancel = CanCancel, showLaunch = Installed != null, showInstall = _installOffered;
-        bool showLock = _locked || _appLocked;
-        _cancel.Visible = showCancel;
-        _launch.Visible = showLaunch;
-        _install.Visible = showInstall;
-        _lockPill.Visible = showLock;
-        _more.Visible = true;
-        _variant.Visible = App.HasVariants;
-        Size Measured(Control c)
-        {
-            if (c is HouseButton { AutoSize: true } b) b.Size = b.GetPreferredSize(Size.Empty);
-            return c.Size;
-        }
-        _badge.Size = _badge.GetPreferredSize(Size.Empty);
-        if (showLock) _lockPill.Size = _lockPill.GetPreferredSize(Size.Empty);
-        var place = RowPlacement.List(Width, DeviceDpi, _launch.GetPreferredSize(Size.Empty).Height, Measured(_more),
-            showCancel ? Measured(_cancel) : null, showLaunch ? Measured(_launch) : null, showInstall ? Measured(_install) : null,
-            App.HasVariants ? _variant.Size : null, _badge.Size, showLock ? _lockPill.Size : null);
-        _more.Bounds = place.More;
-        if (place.Cancel is { } cancelAt) _cancel.Bounds = cancelAt;
-        if (place.Launch is { } launchAt) _launch.Bounds = launchAt;
-        if (place.Install is { } installAt) _install.Bounds = installAt;
-        if (place.Variant is { } variantAt) _variant.Bounds = variantAt;
-        _badge.Bounds = place.Badge;
-        if (place.LockPill is { } lockAt) _lockPill.Bounds = lockAt;
-        int rx = place.Left - S(showLock ? 6 : 8);
-        _blurb.Width = Math.Max(S(40), Math.Min(blurbSize.Width + S(2), rx - x));
-        // Along the bottom edge under the text column (the row's height varies with the what's-new line), clear of the
-        // last text line and the hairline.
-        _progress.Width = Math.Max(S(40), Math.Min(S(240), Width - x - S(14)));
-        _progress.Location = new Point(x, Height - S(8));
+    private string? HeldWords => !_facts.Held ? null
+        : Status == RowStatus.UpdateAvailable && Latest != null
+            ? $"Held at {VersionCompare.Display(Installed!)}. {VersionCompare.Display(Latest)} is available. To update it, choose Release hold in its menu."
+            : $"Held at {VersionCompare.Display(Installed!)}. Update All leaves it alone.";
+
+    /// <summary>What an opened row lists under its line.</summary>
+    private IEnumerable<(string Text, Color Color)> DetailLines()
+    {
+        if (Status == RowStatus.Error && ErrorNote is { } why) yield return (why, Theme.DangerText);
+        yield return (App.Blurb, Theme.Fg(_dark));
+        yield return (VersionLine(), Theme.Sub(_dark));
+        if (HeldWords is { } held) yield return (held, Theme.HeldText);
+        if (LockWords is { } locked) yield return (locked, Theme.WarnText);
+        if (HasWhatsNew) yield return (WhatsNewLine(), Theme.HeldText);
     }
 
-    /// <summary>Grid-tile layout: a large centred icon, the name below it, and a compact status line.
-    /// Per-app actions live in the ⋯ menu (Tab to it, Space / Enter) or a right-click; a double-click launches or installs.</summary>
+    private Size Measure(string? text, Font font) => TextRenderer.MeasureText(text ?? "", font, Size.Empty, HouseDraw.TextFlags);
+
+    private int LineHeight => Math.Max(S(_look.Height),
+        _nameFont.Height + (_look.Style == RowShape.TwoLine || _look.NewUnder ? _metaFont.Height + S(_look.LineGap) : 0) + S(2));
+
+    /// <summary>Shows or hides one of the row's buttons. The keyboard never falls to nothing: it goes to the row itself.</summary>
+    private void Show(Control c, bool on)
+    {
+        if (!on && c.Focused) Focus();
+        c.Visible = on;
+    }
+
+    /// <summary>List-row layout. What shows comes from the row's state, never from a child's Visible: while the row is
+    /// hidden (filtered out, its section folded) every child reads Visible = false, and a layout made then used to stack
+    /// the buttons on each other. The right side is RowPlaces: Launch is in the same place on every row, whatever else
+    /// shows. A row's height is its style's, and more only while it is open or explains a failure; a line never overlaps
+    /// the one above, whatever font Windows gives.</summary>
+    private void LayoutControls()
+    {
+        if (_dpi == 0) return;   // still being built
+        if (_compact) { LayoutCompact(); return; }
+        bool showLaunch = Installed != null, showPress = _pressIs != RowPress.None, showLock = _locked || _appLocked;
+        Show(_launch, showLaunch);
+        Show(_press, showPress);
+        Show(_open, false);
+        _more.Visible = _arrow.Visible = true;
+        _variant.Visible = App.HasVariants;
+
+        int button = S(24), left = S(_look.TextLeft), line = LineHeight;
+        var stateSize = Measure(RowWords.Pill(_facts, _look.Style == RowShape.OneLine).Text, _stateFont);
+        stateSize = _look.Style == RowShape.OneLine ? new Size(stateSize.Width + S(2), stateSize.Height)
+                                                    : new Size(stateSize.Width + S(16), stateSize.Height + S(4));
+        RowPlaces.Cluster PlaceIn(int height) => RowPlaces.List(Width, height, DeviceDpi, _look.Style, button, new Size(button, button), showLaunch,
+            showPress ? new Size(_press.GetPreferredSize(Size.Empty).Width, button) : null,
+            App.HasVariants ? _variant.Size : null, stateSize, showLock ? new Size(S(14), S(14)) : null, left);
+        var place = PlaceIn(line);
+        int right = place.Left - S(8);
+        // An open row says everything below, so its line has only the name, level with the icon and the buttons.
+        bool failed = Status == RowStatus.Error && ErrorNote != null && !Opened;
+        var look = failed ? _look with { NewUnder = true } : _look;
+        Size? newIn = null;
+        if (failed)
+        {
+            // The reason, whole, in up to two lines.
+            var wrapped = TextRenderer.MeasureText(ErrorNote, _metaFont, new Size(Math.Max(S(40), right - left), int.MaxValue), Wrapped & ~TextFormatFlags.EndEllipsis);
+            // Two lines as they are really drawn: a pixel less, and Windows leaves the second one out.
+            int two = TextRenderer.MeasureText("A\nA", _metaFont, new Size(int.MaxValue, int.MaxValue), Wrapped & ~TextFormatFlags.EndEllipsis).Height + 1;
+            newIn = new Size(Math.Max(S(40), right - left), Math.Min(wrapped.Height + 1, two));
+        }
+        else if (HasWhatsNew && !Opened) newIn = Measure(WhatsNewLine(), _metaFont);
+        int top = Math.Max(line, _nameFont.Height + (failed ? newIn!.Value.Height + S(_look.LineGap) : 0) + S(_look.Style == RowShape.TwoLine ? 12 : 4));
+        if (top > line) place = PlaceIn(top);   // a two-line reason makes the row taller: everything stays on its middle
+        _more.Bounds = place.More;
+        if (place.Launch is { } launchAt) _launch.Bounds = launchAt;
+        if (place.Press is { } pressAt) _press.Bounds = pressAt;
+        if (place.Variant is { } variantAt) _variant.Bounds = variantAt;
+        _stateAt = place.State;
+        _lockAt = place.Lock;
+        var name = Measure(DisplayName, _nameFont);
+        var lines = RowText.Place(left, right, top, DeviceDpi, look, name with { Height = _nameFont.Height },
+                                  _pinned ? new Size(S(12), S(12)) : null, _smallFont.Height, newIn);
+        (_nameAt, _pinAt, _blurbAt, _newInAt) = (lines.Name, lines.Pin, lines.Blurb, lines.NewIn);
+        _iconAt = new Rectangle(S(_look.IconLeft), (top - S(_look.Icon)) / 2, S(_look.Icon), S(_look.Icon));
+        _arrow.Bounds = new Rectangle(S(15), (top - button) / 2, S(20), button);
+
+        _detail.Clear();
+        int y = top;
+        if (Opened)
+        {
+            // Nothing is under the name now, so the lines start a little higher, still clear of the buttons.
+            if (_look.Style == RowShape.TwoLine) y = Math.Max(place.LaunchPlace.Bottom + S(4), top - S(8));
+            int width = Math.Max(S(80), Width - left - S(14));
+            foreach (var (text, color) in DetailLines())
+            {
+                int h = TextRenderer.MeasureText(text, _smallFont, new Size(width, int.MaxValue), Wrapped & ~TextFormatFlags.EndEllipsis).Height;
+                _detail.Add((text, new Rectangle(left, y, width, h), color));
+                y += h + S(3);
+            }
+            y += S(6);
+        }
+        if (Height != y) Height = y;
+        // Along the bottom edge under the text column, clear of the last text line and the hairline.
+        _progress.Bounds = new Rectangle(left, Height - S(4), Math.Max(S(40), Math.Min(S(240), Width - left - S(14))), S(3));
+        Invalidate();
+    }
+
+    /// <summary>Grid-tile layout: a large centred icon, the name below it in up to two lines, and the status line: a button
+    /// when there is something to do, else words. ⋯ is top left, the lock and pin marks top right. A chosen tile also has
+    /// Open: on the empty Light/Full line, or beside the status of an app that has both.</summary>
     private void LayoutCompact()
     {
-        int w = Width;
-        // Tighter than v1.27 so the Light/Full picker fits inside the same 132×140 tile (every tile uses the same
-        // positions, so icons and names line up across a grid row).
-        _icon.Size = new Size(S(48), S(48));
-        _icon.Location = new Point((w - _icon.Width) / 2, S(8));
-        _name.Location = new Point(S(6), S(58));
-        _name.Size = new Size(w - S(12), S(30));
-        _badge.Location = new Point(S(6), S(88));
-        _badge.Size = new Size(w - S(12), S(16));
-        _pin.Location = new Point(w - _pin.Width - S(6), S(6));
-        _progress.Location = new Point(S(12), Height - S(8));
-        _progress.Width = w - S(24);
-        _blurb.Visible = _version.Visible = _whatsNew.Visible = false;
-        _install.Visible = _launch.Visible = _cancel.Visible = false;   // tile: the ⋯ menu (or a right-click) has them
-        _lockPill.Visible = false;   // a tile has no room for it (its row shows it)
-        // ⋯ in the top-left corner (the pin marker has the top-right): the tile's keyboard route to Launch / Install,
-        // Details and, while a download can be stopped, Cancel.
-        _more.Visible = true;
-        _more.Size = _more.GetPreferredSize(Size.Empty);
-        _more.Location = new Point(S(4), S(4));
-        _more.Enabled = true;
-        // The Light/Full picker, as on the list row (it was hidden in grid view, leaving only the ⋯ menu), centred.
+        int w = Width, line = S(88), high = S(18);
+        // Every tile uses the same positions, so icons and names line up across a grid row.
+        _iconAt = new Rectangle((w - S(48)) / 2, S(8), S(48), S(48));
+        _nameAt = new Rectangle(S(6), S(58), w - S(12), Math.Max(S(28), 2 * _tileNameFont.Height));
+        _blurbAt = _newInAt = null;
+        _detail.Clear();
+        var mark = new Rectangle(w - S(18), S(6), S(12), S(12));
+        _pinAt = _pinned ? mark : null;
+        _lockAt = _locked || _appLocked ? _pinned ? mark with { X = mark.X - S(15) } : mark : null;
+
+        bool press = _pressIs != RowPress.None && _opening == null;
+        bool open = Chosen && Installed != null && !IsBusy && _opening == null, beside = open && App.HasVariants;
+        Show(_press, press);
+        Show(_open, open);
+        Show(_launch, false);
+        _arrow.Visible = false;
+        _press.Tight = _open.Tight = beside;
         _variant.Visible = App.HasVariants;
-        if (App.HasVariants) _variant.Location = new Point((w - _variant.Width) / 2, _badge.Bottom + S(3));
+        _more.Visible = true;
+        _more.Bounds = new Rectangle(S(5), S(5), S(24), S(24));   // clear of the chosen tile's ring
+
+        int openWidth = _open.GetPreferredSize(Size.Empty).Width;
+        int room = w - S(8) - (beside ? openWidth + S(4) : 0);
+        int status = Math.Min(room, press ? _press.GetPreferredSize(Size.Empty).Width
+                                          : Measure(RowWords.TileLine(_facts).Text, _stateFont).Width + S(2));
+        int x = (w - status - (beside ? openWidth + S(4) : 0)) / 2;
+        var at = new Rectangle(x, line, status, high);
+        if (press) { _press.Bounds = at; _stateAt = Rectangle.Empty; } else _stateAt = at;
+        if (App.HasVariants) _variant.Location = new Point((w - _variant.Width) / 2, line + high + S(3));
+        if (beside) _open.Bounds = new Rectangle(at.Right + S(4), line, openWidth, high);
+        else if (open) _open.Bounds = new Rectangle((w - openWidth) / 2, line + high + S(4), openWidth, high);
+        _progress.Bounds = new Rectangle(S(12), Height - S(6), w - S(24), S(3));
+        Invalidate();
     }
 
     /// <summary>Switches the row between the detailed list layout and a compact grid tile.</summary>
@@ -927,35 +1113,14 @@ public sealed class AppRowControl : UserControl
     {
         _compact = compact;
         _tilePressed = false;
+        if (!compact) Chosen = false; else if (Opened) { Opened = false; _arrow.Glyph = HouseGlyph.ChevronRight; }
         // ⋯ stays on while busy, in the list as in the grid: its menu is then the short one (Launch while it is only
         // downloading, Cancel, Details), so Details is always one button away.
         _more.Enabled = true;
-        // Tab follows the screen, each stop with an index of its own: a tile has ⋯ (top-left) and then the edition picker;
-        // a row runs left to right: edition picker, Install/Update, Launch, Cancel, ⋯.
-        var tabOrder = compact ? new Control[] { _more, _variant, _install, _launch, _cancel }
-                               : new Control[] { _variant, _install, _launch, _cancel, _more };
-        for (int i = 0; i < tabOrder.Length; i++) tabOrder[i].TabIndex = i;
-        if (_nameFont != null && _nameTileFont != null) _name.Font = compact ? _nameTileFont : _nameFont;
+        SetTabOrder();
         BackColor = RowBack();
-        if (compact)
-        {
-            _name.AutoSize = false;
-            _name.TextAlign = ContentAlignment.TopCenter;
-            _badge.AutoSize = false;
-            _badge.TextAlign = ContentAlignment.MiddleCenter;
-        }
-        else
-        {
-            _name.AutoSize = true;
-            _name.TextAlign = ContentAlignment.TopLeft;
-            _badge.AutoSize = true;
-            _badge.TextAlign = ContentAlignment.TopLeft;
-            _blurb.Visible = _version.Visible = true;
-            _whatsNew.Visible = HasWhatsNew;
-            _variant.Visible = App.HasVariants;
-        }
-        ApplyGeometry();   // the mode's sizes (tile vs row) from the DPI, then layout
-        UpdateVisual();
+        UpdateVisual();   // before the sizes: the button's look is part of them
+        Rescale();        // the mode's sizes (tile vs row) from the DPI, then layout
     }
 
     private string? SelectedVariantLabel()
@@ -980,13 +1145,11 @@ public sealed class AppRowControl : UserControl
     public void SetResolvedName(string? name)
     {
         ResolvedName = name;
-        _name.Text = DisplayName;
-        _more.AccessibleName = $"More actions for {DisplayName}";
-        LayoutControls();
+        UpdateVisual();
         UpdateIcon();
     }
 
-    /// <summary>What an Error row's badge says on hover (a friendly line); null for any other state.</summary>
+    /// <summary>Why an Error row failed (a friendly line, on the row and in its tip); null for any other state.</summary>
     public string? ErrorNote { get; private set; }
 
     /// <summary>The Error is the download server's busy answer: the badge says "Server busy".</summary>
@@ -1051,10 +1214,11 @@ public sealed class AppRowControl : UserControl
             catch { /* fall through to the monogram */ }
         }
         bool owns = false;
-        if (img == null) { img = MonogramIcon(DisplayName, Math.Max(1, _icon.Width), DeviceDpi); owns = true; }
-        if (ReferenceEquals(_icon.Image, img)) return;   // unchanged → no repaint
-        var old = _icon.Image;
-        _icon.Image = img;
+        if (img == null) { img = MonogramIcon(DisplayName, S(48), DeviceDpi); owns = true; }
+        if (ReferenceEquals(_icon, img)) return;   // unchanged → no repaint
+        var old = _icon;
+        _icon = img;
+        Invalidate();
         if (_ownsIcon) old?.Dispose();
         _ownsIcon = owns;
     }
@@ -1132,53 +1296,42 @@ public sealed class AppRowControl : UserControl
         _progress.Visible = p > 0;
         if (_progress.Indeterminate) return;   // a late 1.0 can land after the phase switched
         _progress.Value = p;
+        // A tile's button counts it: "Cancel 45%".
+        if (_compact && _pressIs == RowPress.Cancel && Facts() is var now && now.Percent != _facts.Percent)
+        {
+            _facts = now;
+            _press.Text = RowWords.PressWord(_facts, percent: true);
+            LayoutControls();
+        }
     }
 
     private string? _phase;
 
-    /// <summary>Shows a transient phase in the badge ("Downloading…" / "Verifying…" / "Installing…") without
+    /// <summary>Shows a transient phase ("Downloading…" / "Verifying…" / "Installing…") without
     /// touching Status, and switches the bar to a marquee for the indeterminate phases. null restores the
-    /// Status badge and a determinate bar.</summary>
+    /// Status and a determinate bar.</summary>
     public void SetPhase(string? text, bool indeterminate = false, bool cancellable = false)
     {
         _cancellable = text != null && cancellable;
-        if (text == null)
-        {
-            _phase = null;
-            _progress.Indeterminate = false;
-            UpdateVisual();
-            return;
-        }
         _phase = text;
-        ApplyBadge(text, Theme.Sub(_dark));
-        _progress.Indeterminate = indeterminate;
-        _progress.Visible = true;
-        LayoutControls();   // the badge is AutoSize + right-aligned, so a wider text must re-position
+        _progress.Indeterminate = text != null && indeterminate;
+        if (text != null)
+        {
+            _progress.Visible = true;
+            _progress.AccessibleName = $"{text.TrimEnd('…')} {DisplayName}";
+        }
+        UpdateVisual();
     }
 
-    private void ApplyWhatsNewText()
-    {
-        _whatsNew.Visible = HasWhatsNew;
-        if (!HasWhatsNew) { _whatsNew.Text = ""; return; }
-        string label = string.IsNullOrEmpty(_whatsNewVersion) ? "What's new:" : $"New in {_whatsNewVersion}:";
-        _whatsNew.Text = $"{label} {_whatsNewText}";
-    }
+    private string WhatsNewLine() => !HasWhatsNew ? ""
+        : $"{(string.IsNullOrEmpty(_whatsNewVersion) ? "What's new:" : $"New in {_whatsNewVersion}:")} {_whatsNewText}";
 
-    /// <summary>Replaces the "New in" line (relay overlay; null hides it). Re-lays-out only when it changed —
-    /// the line's presence is part of the row's height, so the list re-flows for a genuine change.</summary>
+    /// <summary>Replaces the "New in" line (relay overlay; null hides it).</summary>
     public void SetWhatsNew(string? text, string? version)
     {
         if (text == _whatsNewText && version == _whatsNewVersion) return;
         _whatsNewText = text; _whatsNewVersion = version;
-        ApplyWhatsNewText();
-        if (!_compact) LayoutControls();
-    }
-
-    private void ApplyBadge(string text, Color color)
-    {
-        _badge.Text = text;
-        _badge.ForeColor = color;
-        _badge.PillBack = string.IsNullOrEmpty(text) ? Color.Transparent : Color.FromArgb(38, color);   // ~15% tint
+        UpdateVisual();
     }
 
     /// <summary>Slots of this row in flight: a pipelined batch can be downloading the Full edition while the Light
@@ -1188,8 +1341,6 @@ public sealed class AppRowControl : UserControl
     private bool _openMenuBusy;
     /// <summary>The open menu offers "Cancel download" (it closes when that stops being true).</summary>
     private bool _openMenuCancel;
-    /// <summary>Install / Update / Retry / Back to release is on offer (the list button shows; the tile's ⋯ menu lists it).</summary>
-    private bool _installOffered;
 
     public void SetBusy(bool on)
     {
@@ -1198,21 +1349,20 @@ public sealed class AppRowControl : UserControl
         IsBusy = busy;
         if (_openMenu != null && _openMenuBusy != busy) _openMenu.Close();   // its items were for the other state
         if (!busy) _cancellable = false;
-        _install.Enabled = !busy;
-        RefreshLaunch();
         _more.Enabled = true;   // busy: the short menu (Launch, Cancel, Details), in the list as in the grid
         _progress.Visible = busy;
         if (!busy)
         {
             _progress.Indeterminate = false;
             _progress.Value = 0;
-            if (_phase != null) SetPhase(null);   // safety restore (SetState already restored on success/error)
+            _phase = null;   // safety restore (SetState already restored on success/error)
         }
+        UpdateVisual();
     }
 
-    private void UpdateVisual()
+    /// <summary>The installed and latest versions, how old the latest is, its download size, and how it runs.</summary>
+    private string VersionLine()
     {
-        if (App.HasVariants) SetSelectedVariant(SelectedVariantQuery?.Invoke(this));
         // The row shows the SELECTED variant's slot, so the version line is annotated with that label.
         var selVar = App.HasVariants ? SelectedVariantLabel() : null;
         string instText = Installed == null ? "—" : (selVar != null ? $"{Installed} ({selVar})" : Installed);
@@ -1221,54 +1371,80 @@ public sealed class AppRowControl : UserControl
         string latestText = Latest ?? "—";
         if (latestRel?.Published is { } published) latestText += $" ({RelativeAge.Describe(published, DateTimeOffset.UtcNow)})";
         long size = LatestAssetId == null ? 0 : latestRel?.Assets.FirstOrDefault(a => a.Id == LatestAssetId)?.Size ?? 0;
-        _version.Text = $"Installed: {instText}    ·    Latest: {latestText}"
-            + (size > 0 ? $"    ·    {ByteSize.Format(size)}" : "")
-            + ((Installed != null && VersionCompare.IsDev(Installed)) || (Latest != null && VersionCompare.IsDev(Latest)) ? "    ·    dev build" : "")
-            + (Installed != null && (RunsEmulatedQuery?.Invoke(this) ?? false) ? "    ·    x64 (emulated)" : "");
-        bool held = IsHeld && Installed != null;
-        bool heldUpdate = held && Status == RowStatus.UpdateAvailable;
+        return $"Installed: {instText}  ·  Latest: {latestText}"
+            + (size > 0 ? $"  ·  {ByteSize.Format(size)}" : "")
+            + ((Installed != null && VersionCompare.IsDev(Installed)) || (Latest != null && VersionCompare.IsDev(Latest)) ? "  ·  dev build" : "")
+            + (Installed != null && (RunsEmulatedQuery?.Invoke(this) ?? false) ? "  ·  x64 (emulated)" : "");
+    }
 
-        (string text, Color color) = Status switch
-        {
-            RowStatus.UpToDate => ("Up to date", Theme.Ok),
-            RowStatus.UpdateAvailable => ("Update", Theme.Accent),
-            RowStatus.NotInstalled => ("Not installed", Theme.Sub(_dark)),
-            RowStatus.Installed => ("Installed", Theme.Sub(_dark)),
-            RowStatus.NoRelease => ("No release", Theme.Sub(_dark)),
-            // A development release has Mac and Android builds only, so say why there's nothing here.
-            RowStatus.MissingAsset => (MissingBuildText(), Theme.Warn),
-            RowStatus.Error => (ErrorBusy ? "Server busy" : "Error", Theme.Danger),
-            RowStatus.Checking => ("Checking…", Theme.Sub(_dark)),
-            _ => ("", Theme.Sub(_dark)),
-        };
-        if (heldUpdate) (text, color) = ("Held", Theme.Selector);
-        if (_phase != null) ApplyBadge(_phase, Theme.Sub(_dark)); else ApplyBadge(text, color);   // a live phase wins
-        // Shown or not by the layout below, from _locked / _appLocked (the pill's Visible reads false while the row is hidden).
-        _lockPill.ForeColor = Theme.Warn;
-        _lockPill.PillBack = Color.FromArgb(38, Theme.Warn);
-        // The note (claude.json is damaged) says why when that, not the launcher's show lock, is what locks every row.
-        _tip.SetToolTip(_lockPill, _locked ? _appLockNote ?? "Show lock is on for every app" : _appLockNote ?? "Show lock is on for this app");
-        _tip.SetToolTip(_badge, heldUpdate && Latest != null
-            ? $"{VersionCompare.Display(Latest)} is available — held at {VersionCompare.Display(Installed!)}"
-            : Status == RowStatus.Error ? ErrorNote : null);
-
-        bool installed = Installed != null;
+    /// <summary>Works out every word again from the app's state (RowWords), and what there is to press.</summary>
+    private void UpdateVisual()
+    {
+        if (_dpi == 0) return;
+        if (App.HasVariants) SetSelectedVariant(SelectedVariantQuery?.Invoke(this));
         BackToReleaseTag = ComputeBackToRelease();
-        // A held app offers no Update / Retry (that would move it off its version); show lock offers nothing.
-        bool offerInstall = Status is RowStatus.NotInstalled or RowStatus.UpdateAvailable or RowStatus.Error && !held;
-        _installOffered = !_locked && (BackToReleaseTag != null || offerInstall);
-        _install.Visible = _installOffered;
-        _install.Text = BackToReleaseTag != null ? "Back to release"
-            : Status == RowStatus.UpdateAvailable ? "Update" : (installed ? "Retry" : "Install");
-        // Never while this row is installing: a Refresh / unlock re-running this used to re-enable Install mid-download,
-        // and a click started a second download of the same slot to the same cache file.
-        _install.Enabled = !IsBusy && (BackToReleaseTag != null || LatestAssetId != null);
-        // Launch is available whenever something is installed, even before a refresh has run.
-        _launch.Visible = installed;
-        RefreshLaunch();
-        _more.Visible = true;   // reordering lives here, so every row keeps its ⋯ menu
+        _facts = Facts();
+        var press = RowWords.Press(_facts);
+        if (press != _pressIs)
+        {
+            // Not for the first state a new row is given: nobody can have been pressing it.
+            if (IsHandleCreated) _pressChanged = Environment.TickCount64;
+            _pressIs = press;
+        }
+        // Beside Open there is no room for all of "Back to release"; its tip and spoken name still say it.
+        bool shortBack = press == RowPress.BackToRelease && _compact && Chosen && App.HasVariants;
+        _press.Role = _compact ? HouseRole.Pill : press == RowPress.Cancel ? HouseRole.Secondary : HouseRole.Primary;
+        _press.Tone = press switch { RowPress.Retry => RowTone.Danger, RowPress.Cancel => RowTone.Muted, _ => RowTone.Accent };
+        _press.Icon = _compact ? HouseIcon.None : press switch
+        {
+            RowPress.Update or RowPress.UpdateOther => HouseIcon.CircleArrowUp,
+            RowPress.Retry => HouseIcon.RotateClockwise,
+            RowPress.Cancel => HouseIcon.X,
+            RowPress.BackToRelease => HouseIcon.Clock,
+            _ => HouseIcon.None,
+        };
+        // Only where there is no room for the word. Install keeps its word: that row has no Launch.
+        _press.IconOnly = !_compact && _look.SmallPress && _press.Icon != HouseIcon.None;
+        _press.ShowSymbol = _press.IconOnly;
+        _press.Text = shortBack ? "Go back" : RowWords.PressWord(_facts, percent: _compact);
+        var sentence = RowWords.PressSentence(_facts);
+        _press.AccessibleName = sentence;
+        SetTip(_press, Status == RowStatus.Error && ErrorNote != null && press != RowPress.Cancel ? $"{sentence}\n{ErrorNote}" : sentence);
+        // Retry after a check that failed has nothing to install yet: it checks again (InstallButtonAsync).
+        _press.Enabled = press is RowPress.Cancel or RowPress.UpdateOther || !IsBusy
+            && (BackToReleaseTag != null || LatestAssetId != null || Status == RowStatus.Error);
 
+        _launch.Text = RowWords.OpeningText(_facts) ?? "Launch";
+        _launch.AccessibleName = _opening != null ? $"Opening {DisplayName}" : $"Launch {DisplayName}";
+        _open.AccessibleName = $"Open {DisplayName}";
+        _more.AccessibleName = $"More actions for {DisplayName}";
+        _arrow.AccessibleName = $"More about {DisplayName}";
+        _arrow.Expanded = Opened;
+        SetTip(_arrow, Opened ? "Show less" : "Show more");
+        SetTip(_more, "Edition, reorder, other versions & uninstall");
+        SetTip(this, TipWords());
+        RefreshLaunch();
         LayoutControls();
+    }
+
+    private readonly Dictionary<Control, string> _tips = new();
+    private void SetTip(Control c, string text)
+    {
+        if (_tips.TryGetValue(c, out var was) && was == text) return;
+        _tips[c] = text;
+        _tip.SetToolTip(c, text);
+    }
+
+    /// <summary>The row's tip: everything a narrow row or a tile cuts short, "New in" last.</summary>
+    private string TipWords()
+    {
+        var parts = new List<string> { $"{DisplayName}: {App.Blurb}" };
+        if (Status == RowStatus.Error && ErrorNote != null) parts.Add(ErrorNote);
+        if (IsBusy && _phase != null) parts.Add(_phase);
+        if (HeldWords is { } held) parts.Add(held);
+        if (LockWords is { } locked) parts.Add(locked);
+        if (HasWhatsNew) parts.Add(WhatsNewLine());
+        return string.Join("\n", parts);
     }
 
     /// <summary>What the row says when the newest release has no file for the shown edition on this PC: the edition and the
@@ -1286,7 +1462,7 @@ public sealed class AppRowControl : UserControl
     private bool CanLaunch => Installed != null && !(LaunchBlockedQuery?.Invoke(this) ?? IsBusy);
 
     /// <summary>Re-evaluates the Launch button (MainForm calls it when a slot enters or leaves verify / install).</summary>
-    public void RefreshLaunch() => _launch.Enabled = CanLaunch;
+    public void RefreshLaunch() => _launch.Enabled = _open.Enabled = CanLaunch;
 
     private bool CanCancel => CancellationAvailableQuery?.Invoke(this) ?? _cancellable;
 
@@ -1295,16 +1471,17 @@ public sealed class AppRowControl : UserControl
     /// current step, so the hand-over from download to verification (one ends, the next begins) doesn't close it.</summary>
     public void RefreshCancellation()
     {
-        LayoutControls();
+        UpdateVisual();
         if (_openMenu != null && _openMenuCancel && IsHandleCreated)
             BeginInvoke(() => { if (_openMenu != null && _openMenuCancel && !CanCancel) _openMenu.Close(); });
     }
 
-    /// <summary>The control's own background — which its child labels inherit. A list row is a surface
+    /// <summary>The control's own background — which its buttons sit on. A list row is a surface
     /// that lifts on hover; a GRID TILE is the panel fill (raised on hover, sunken while pressed), with OnPaint
-    /// rounding the corners back to the window ground.</summary>
+    /// rounding the corners back to the window ground. A chosen tile has a light wash of the accent.</summary>
     private Color RowBack() => _compact
-        ? (_tilePressed ? Theme.Sunken(_dark) : _hover ? Theme.Raised(_dark) : Theme.Surface(_dark))
+        ? (_tilePressed ? Theme.Sunken(_dark) : Chosen ? Theme.Blend(Theme.Accent, Theme.Surface(_dark), 0.07)
+           : _hover ? Theme.Raised(_dark) : Theme.Surface(_dark))
         : (_hover ? Theme.CardHover(_dark) : Theme.Card(_dark));
 
     /// <summary>A grid tile's pressed step (a sunken fill while the button is down), like the house buttons.</summary>
@@ -1321,12 +1498,9 @@ public sealed class AppRowControl : UserControl
     {
         _dark = dark;
         BackColor = RowBack();
-        _name.ForeColor = Theme.Fg(dark);
-        _blurb.ForeColor = Theme.Sub(dark);
-        _version.ForeColor = Theme.Muted(dark);
-        _whatsNew.ForeColor = Theme.Selector;   // rule 21 — meta prose is slate, not the accent
-        _variant.Invalidate();                  // the house controls read the theme tokens as they paint
-        UpdateVisual();   // the badge's semantic colours are theme-dependent
-        UpdateIcon();     // ditto the monogram fallback, which is tinted with the accent
+        _variant.Invalidate();   // the house controls read the theme tokens as they paint
+        UpdateVisual();
+        UpdateIcon();            // the monogram fallback is tinted with the accent
+        Invalidate(true);
     }
 }

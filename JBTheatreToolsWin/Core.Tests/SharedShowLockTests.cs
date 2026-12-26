@@ -662,7 +662,7 @@ public sealed class SharedShowLockTests : IDisposable
     public void ReplaceDamagedAsksThenReplacesWithTheLockOnAndTheLauncherFollows()
     {
         var win = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
-        var body = CSharpSource.Read(Path.Combine(win, "MainForm.cs")).Member("private async void ReplaceDamagedClaudeFile()")!;
+        var body = CSharpSource.Window(win).Member("private async void ReplaceDamagedClaudeFile()")!;
         int ask = body.IndexOf("HouseMessage.Ask(this, \"Replace Claude's Damaged Settings File?\", ClaudeSettingsFile.ReplaceQuestion,");
         int again = body.All("RefreshLockedApps(apply: false); if (!ClaudeFileDamaged) { ApplyLock(); return; }").Where(i => i > ask).DefaultIfEmpty(-1).First();
         int write = body.IndexOf("var (result, kept) = await _sharedLock.ReplaceDamagedAsync();");

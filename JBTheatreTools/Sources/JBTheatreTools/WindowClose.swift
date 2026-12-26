@@ -14,14 +14,18 @@ import AppKit
 final class WindowCloseProxy: NSObject, NSWindowDelegate {
     private weak var original: NSWindowDelegate?
     private let shouldKeepRunning: () -> Bool
+    /// Asks about something unsaved first; true when it did, and it closes the window itself once answered.
+    private let askFirst: (@escaping () -> Void) -> Bool
 
-    init(original: NSWindowDelegate?, shouldKeepRunning: @escaping () -> Bool) {
+    init(original: NSWindowDelegate?, askFirst: @escaping (@escaping () -> Void) -> Bool = { _ in false }, shouldKeepRunning: @escaping () -> Bool) {
         self.original = original
+        self.askFirst = askFirst
         self.shouldKeepRunning = shouldKeepRunning
         super.init()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if askFirst({ [weak sender] in sender?.performClose(nil) }) { return false }
         if shouldKeepRunning() {
             NSApp.hide(nil)   // stay alive in the Dock; clicking the Dock icon re-shows the window
             return false
@@ -42,12 +46,16 @@ final class WindowCloseProxy: NSObject, NSWindowDelegate {
 /// delegate. Drop it in a `.background(...)` of the root view.
 struct WindowCloseConfigurator: NSViewRepresentable {
     let shouldKeepRunning: () -> Bool
+    var askFirst: (@escaping () -> Void) -> Bool = { _ in false }
+    var window: (NSWindow) -> Void = { _ in }
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         DispatchQueue.main.async {
-            guard let window = view.window, !(window.delegate is WindowCloseProxy) else { return }
-            let proxy = WindowCloseProxy(original: window.delegate, shouldKeepRunning: shouldKeepRunning)
+            guard let window = view.window else { return }
+            self.window(window)
+            guard !(window.delegate is WindowCloseProxy) else { return }
+            let proxy = WindowCloseProxy(original: window.delegate, askFirst: askFirst, shouldKeepRunning: shouldKeepRunning)
             context.coordinator.proxy = proxy   // retain — NSWindow.delegate is a weak reference
             window.delegate = proxy
         }

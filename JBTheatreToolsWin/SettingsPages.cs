@@ -2,14 +2,14 @@ using System.Globalization;
 
 namespace JBTheatreTools;
 
-/// <summary>What Settings needs from the main window for the Storage and Support panels (and the web trigger).</summary>
+/// <summary>What the Storage, Files & logs, Settings backup and Dashboard buttons pages need from the window.</summary>
 public sealed record SettingsExtras(
     Func<Task<(long Installed, long Cache)>> Storage,
     Func<bool> CanClearCache,
     Func<Task> ClearCache,
-    Action<IWin32Window, bool> CopyDiagnostics,    // owner: the Settings dialog, so its message sits on top; true = the detailed log
+    Action<IWin32Window, bool> CopyDiagnostics,    // owner: what its message sits on; true = the detailed log
     Action<IWin32Window>? BackUpAll = null,
-    Func<IWin32Window, bool>? RestoreAll = null,   // true: the launcher's own settings were restored (Settings then closes)
+    Func<IWin32Window, bool>? RestoreAll = null,   // true: the launcher's own settings were restored (the pages are then made again)
     Action<IWin32Window>? OpenStagehand = null,
     Func<bool>? StagehandInstalled = null,
     Func<string>? ApplyWebTrigger = null,                                    // applies what Settings set: '' or why it isn't listening
@@ -18,26 +18,17 @@ public sealed record SettingsExtras(
     Func<bool>? WebTriggerHasToken = null,
     Action? WebTriggerTokenChanged = null,
     Func<string>? WebTriggerAnswering = null,                                 // "Answering presses: …" ('' when off)
-    Action<bool>? PublishShowLock = null,                                     // writes the suite show lock without holding up the dialog
     Func<bool>? ClaudeSettingsDamaged = null);                                // claude.json is damaged now (restoring waits, as under show lock)
 
-/// <summary>Settings, laid out like the macOS Settings sheet (SettingsView.swift): two equal columns of rounded panels,
-/// each under a caps micro-label, with the same grouping — Download access, Updates, Appearance, When I close the window
-/// and Quick launch on the left; Show lock, When updates are found, Install location, Storage and Support on the right —
-/// and a bottom bar with Reset App Order / Show Hidden Apps and Done. The window is as tall as the panels
-/// need, up to the screen's working area; beyond that the panel area scrolls (a 1366×768 laptop) and Done stays in view.
+/// <summary>Every page but the app list: Hidden apps, Show lock, Activity, Backup &amp; setup and the Settings pages. One page is
+/// in front at a time: a column of rounded panels, at most 640 wide and 12 apart, which scrolls when it is taller than the
+/// window.
 ///
-/// Layout is done here in device pixels from the dialog's DeviceDpi (every number is a 96-DPI design value through S()),
-/// re-run whenever something changes height — the auth mode, a status line, the launcher check's result, the Development
-/// builds reveal — so a hidden line never leaves a gap. Tab order follows the reading order: the left column, the right
-/// column, then the bottom bar with Done last.</summary>
-public sealed class SettingsDialog : Form
+/// Layout is done here in device pixels from DeviceDpi (every number is a 96-DPI design value through S()), and again whenever
+/// something changes height — the auth mode, a status line, the launcher check's result, the Development builds reveal — so a
+/// hidden line never leaves a gap. Tab follows the reading order.</summary>
+public sealed partial class SettingsPages : Panel
 {
-    /// <summary>The user pressed Update (launcher update): the main window runs it once Settings has closed.</summary>
-    public bool RequestedLauncherUpdate { get; private set; }
-
-    /// <summary>The release the Update button showed when it was pressed; the main window installs only that one.</summary>
-    public string? RequestedLauncherTag { get; private set; }
     private readonly LauncherOffer _offer = new();
     private int _checkGeneration;   // a check that finishes after the channel changed is dropped
 
@@ -87,7 +78,7 @@ public sealed class SettingsDialog : Form
 
     private readonly string? _downloadServer;
 
-    // Right-hand column: show lock, when updates are found, install location, storage, support.
+    // Show lock, when updates are found, install location, storage, files & logs.
     private readonly HouseCheckBox _showLock = new();
     private readonly HouseCheckBox _notify = new();
     private readonly HouseCheckBox _autoInstall = new();
@@ -99,7 +90,7 @@ public sealed class SettingsDialog : Form
     private readonly Label _storageNote = new();
     private readonly HouseButton _clearCache = new() { AutoSize = true };
     private readonly HouseButton _diag = new() { AutoSize = true };
-    private readonly HouseButton _diagDetailed = new() { Text = "Copy detailed log", AutoSize = true };
+    private readonly HouseButton _diagDetailed = new() { Text = "Copy Detailed Log", AutoSize = true };
     private readonly HouseButton _openStagehand = new() { AutoSize = true };
     private readonly HouseButton _backUpAll = new() { Text = "Back up all apps…", AutoSize = true };
     private readonly HouseButton _restoreAll = new() { Text = "Restore all apps…", AutoSize = true };
@@ -107,13 +98,16 @@ public sealed class SettingsDialog : Form
     private readonly Label _lockHeld = new();
     private readonly Label _stagehandMissing = new();
     private readonly SettingsExtras? _extras;
+    private readonly PageHost _host;
+    /// <summary>What a message box or picker sits on.</summary>
+    private IWin32Window Window => FindForm() ?? (IWin32Window)this;
 
-    // Dashboard web trigger (left column, last): on/off, address, port, token (never shown back), status, the apps a
+    // Dashboard buttons: on/off, address, port, token (never shown back), status, the apps a
     // button may open, and the guide.
     private readonly HouseCheckBox _trigOn = new();
     /// <summary>Who answers presses right now (this window, the background copy Stagehand keeps running, or nobody).</summary>
     private readonly Label _trigAnswering = new();
-    /// <summary>Refreshes the status line while Settings is open (a taken port is tried again every 3 s).</summary>
+    /// <summary>Refreshes the status line while the pages exist (a taken port is tried again every 3 s).</summary>
     private readonly System.Windows.Forms.Timer _trigPoll = new() { Interval = 1000 };
     private readonly Label _trigBindLabel = new() { Text = "Listen on" };
     private readonly HouseTextField _trigBindField = new();
@@ -136,21 +130,15 @@ public sealed class SettingsDialog : Form
     private readonly Dictionary<string, (Label Notice, HouseButton Retry)> _trigPermControls = new();
     private readonly List<string> _trigAppIds = new();
     private bool _trigPermSyncing;
-    /// <summary>Restore all replaced the launcher's settings: closing then never asks about the fields' old edits.</summary>
-    private bool _restoredAll;
-
-    // Bottom bar.
     private readonly HouseButton _openLog = new() { Text = "Open Log", AutoSize = true };
     private readonly HouseCheckBox _verbose = new();
     private readonly HouseButton _resetOrder = new() { Text = "Reset App Order", AutoSize = true };
-    private readonly HouseButton _showHidden = new() { AutoSize = true };
-    private readonly HouseButton _done = new(HouseRole.Primary) { Text = "Done", DialogResult = DialogResult.OK };
 
-    // Layout: the scrolling panel area, the two columns of sections, and the bar.
+    // Layout: the scrolling area, and each page's panels in it.
     private readonly Panel _scroll = new() { AutoScroll = true };
     private readonly Panel _content = new();
-    private readonly Panel _bar = new();
-    private readonly List<Section> _left = new(), _right = new();
+    private readonly Dictionary<LauncherPage, List<Section>> _pages = new();
+    private IEnumerable<Section> Sections => _pages.Values.SelectMany(p => p);
     /// <summary>Hint / secondary prose and values (the Sub tone), recoloured by ApplyTheme.</summary>
     private readonly List<Label> _subLabels = new();
     /// <summary>What each control should show as, independent of the form being on screen yet (Control.Visible reads
@@ -160,16 +148,17 @@ public sealed class SettingsDialog : Form
     private readonly List<Control> _pendingControls = new();
     private readonly List<Font> _fonts = new();
     private int _fontDpi;
-    private bool _built, _fitting;
+    private bool _built;
     private int S(int v) => Theme.Px(v, DeviceDpi);
 
     /// <summary>One panel: its heading, its rounded body and its lines. A line places its controls at (x, y) within
     /// width w and returns the height it used — 0 when it shows nothing, and then it takes no gap either.</summary>
     private sealed record Section(HouseHeading Heading, HousePanel Body, List<Func<int, int, int, int>> Lines);
 
-    public SettingsDialog(AppSettings settings, SelfInfo? selfInfo, string currentVersion, string? downloadServer,
-                          SettingsExtras? extras = null)
+    public SettingsPages(AppSettings settings, SelfInfo? selfInfo, string currentVersion, string? downloadServer,
+                         PageHost host, SettingsExtras? extras = null)
     {
+        _host = host;
         _extras = extras;
         _settings = settings;
         _trigPanel = new WebTriggerPanel(new TriggerStore(this));
@@ -178,15 +167,6 @@ public sealed class SettingsDialog : Form
         _currentVersion = currentVersion;
         _downloadServer = downloadServer;
 
-        Text = "Settings";
-        FormBorderStyle = FormBorderStyle.FixedDialog;
-        StartPosition = FormStartPosition.CenterParent;
-        MaximizeBox = false;
-        MinimizeBox = false;
-        ShowInTaskbar = false;
-        // DPI: this dialog lays itself out (LayoutAll) in device pixels from DeviceDpi, so the framework's AutoScale
-        // pass is off — one source of truth, as in the main window (see Theme.Px).
-        AutoScaleMode = AutoScaleMode.None;
         SuspendLayout();
 
         // --- Download access (auth mode + per-mode credentials) ---
@@ -196,6 +176,7 @@ public sealed class SettingsDialog : Form
         _authMode.SelectedIndexChanged += (_, _) =>
         {
             _settings.AuthMode = _authMode.SelectedIndex == 1 ? "server" : "token";
+            _host.Changed(SettingsChange.Access);
             UpdateAuthPanels();
         };
 
@@ -206,16 +187,17 @@ public sealed class SettingsDialog : Form
         _save.Text = "Save";
         // Credential Manager's answer decides: a refused save keeps what was typed (masked) for a retry.
         _save.Click += (_, _) => SecretSaved(_token, SecretSave.Save(_token.Text, _ => true, TokenStore.Save),
-            error => _tokenError = error, UpdateTokenState);
+            error => _tokenError = error, () => { UpdateTokenState(); if (_tokenError.Length == 0) _host.Changed(SettingsChange.Access); });
 
         _remove.Text = "Remove";
         _remove.Click += (_, _) =>
         {
-            if (HouseMessage.Show(this,
+            if (HouseMessage.Show(Window,
                     "Remove the saved token? You'll need to paste one again before you can install or update apps.",
                     "Remove token", MessageBoxButtons.YesNo, MessageBoxIcon.Question, destructive: true) != DialogResult.Yes) return;
             _tokenError = SecretSave.Remove(TokenStore.Clear) ? "" : SecretSave.NotRemoved;
             UpdateTokenState();
+            _host.Changed(SettingsChange.Access);
         };
 
         _tokenLink.Text = "Create a fine-grained token on GitHub →";
@@ -232,24 +214,22 @@ public sealed class SettingsDialog : Form
         _serverPassField.Placeholder = "Suite passphrase…";
 
         _serverSave.Text = "Save";
-        // Normalised first: one that is empty once normalised (spaces or punctuation only) would never be sent.
-        _serverSave.Click += (_, _) => SecretSaved(_serverPass, SecretSave.Save(_serverPass.Text,
-                pass => DownloadAccess.IsUsablePassphrase(pass) && AuthClient.ResolveServerUrl(_settings, _downloadServer) != null,
-                TokenStore.SaveServerPass),
-            error => _serverError = error, UpdateServerState);
+        _serverSave.Click += async (_, _) => await SaveServerPassAsync();
+        _serverPass.TextChanged += (_, _) => { if (_serverTrial.Text.Length > 0 && !_trying) { _serverTrial.Text = ""; LayoutAll(); } };
 
         _serverRemove.Text = "Remove";
         _serverRemove.Click += (_, _) =>
         {
-            if (HouseMessage.Show(this,
+            if (HouseMessage.Show(Window,
                     "Remove the server passphrase? Full releases still download without it. Development builds need it.",
                     "Remove passphrase", MessageBoxButtons.YesNo, MessageBoxIcon.Question, destructive: true) != DialogResult.Yes) return;
             _serverError = SecretSave.Remove(TokenStore.ClearServerPass) ? "" : SecretSave.NotRemoved;
             UpdateServerState();
+            _host.Changed(SettingsChange.Access);
         };
 
         // Forgiving-entry note: the passphrase is normalised (case- and spacing-insensitive) before it's sent.
-        _serverHint.Text = "Capitalisation and spaces don't matter — type the phrase however you like.";
+        _serverHint.Text = "Capitals, spaces and punctuation don’t matter.";
 
         // Surface the effective relay host read-only, so a non-default override is visible.
         var relay = AuthClient.ResolveServerUrl(_settings, _downloadServer);
@@ -264,6 +244,7 @@ public sealed class SettingsDialog : Form
             _settings.UpdateMode = _updateMode.SelectedIndex switch { 1 => "manual", 2 => "never", _ => "everyLaunch" };
             _updateHint.Text = UpdateHint();
             UpdateIntervalEnabled();
+            _host.Changed(SettingsChange.Plain);
             LayoutAll();
         };
         _updateHint.Text = UpdateHint();
@@ -278,7 +259,10 @@ public sealed class SettingsDialog : Form
         _interval.SelectedIndex = Math.Max(0, intervalIdx);
         _interval.AccessibleName = "While open, check again";
         _interval.SelectedIndexChanged += (_, _) =>
+        {
             _settings.AutoCheckInterval = UpdatePolicy.Intervals[Math.Max(0, _interval.SelectedIndex)].Raw;
+            _host.Changed(SettingsChange.Plain);
+        };
 
         _versionLabel.Text = $"JB Theatre Tools v{_currentVersion}";
         // Hidden Dev channel: seven clicks on the version within three seconds reveal "Development builds" (like
@@ -304,6 +288,7 @@ public sealed class SettingsDialog : Form
             if (hadOffer || _checkResult.Text.Length > 0)
                 SetResult("Development builds changed. Press Check for Updates again.", Theme.Sub(Theme.CurrentDark));
             UpdateDevChannel();
+            _host.Changed(SettingsChange.DevChannel);
         };
         _devHint.Text = DownloadAccess.DevBuildsNeedPassphrase;
 
@@ -315,76 +300,67 @@ public sealed class SettingsDialog : Form
         };
 
         _viewRelease.Text = "Update";
-        // The update restarts the launcher, so it runs from the main window: Settings closes (keeping its changes) and
-        // hands over — the main window's banner shows the download and its outcome.
-        _viewRelease.Click += (_, _) =>
-        {
-            if (_selfInfo == null) return;
-            RequestedLauncherTag = _offer.Tag;
-            RequestedLauncherUpdate = true;
-            DialogResult = DialogResult.OK;
-        };
+        // The update restarts the launcher, so the window runs it: its banner shows the download and its outcome.
+        _viewRelease.Click += (_, _) => { if (_selfInfo != null) _host.UpdateLauncher(_offer.Tag); };
 
         // --- Appearance ---
         _appearance.SelectedIndex = _settings.Appearance switch { "light" => 1, "dark" => 2, _ => 0 };
         _appearance.SelectedIndexChanged += (_, _) =>
+        {
             _settings.Appearance = _appearance.SelectedIndex switch { 1 => "light", 2 => "dark", _ => "system" };
+            _host.Changed(SettingsChange.Appearance);
+        };
 
         // --- Close behaviour ---
-        _closeBehavior.Items.AddRange(new object[] { "Quit the app", "Keep running in the tray" });
+        _closeBehavior.Items.AddRange(new object[] { "Quits JB Theatre Tools", "Keeps it running in the tray" });
         _closeBehavior.SelectedIndex = _settings.CloseBehavior == "keepRunning" ? 1 : 0;
         _closeBehavior.AccessibleName = "When I close the window";
         _closeBehavior.SelectedIndexChanged += (_, _) =>
         {
             _settings.CloseBehavior = _closeBehavior.SelectedIndex == 1 ? "keepRunning" : "quit";
             _closeHint.Text = CloseHint();
+            _host.Changed(SettingsChange.Plain);
             LayoutAll();
         };
         _closeHint.Text = CloseHint();
 
         // --- Quick launch ---
-        _tray.Text = "Always show the icon in the notification area";
+        _tray.Text = "Show in the tray";
         _tray.Checked = _settings.AlwaysShowTray;
-        _tray.CheckedChanged += (_, _) => _settings.AlwaysShowTray = _tray.Checked;
+        _tray.CheckedChanged += (_, _) => { _settings.AlwaysShowTray = _tray.Checked; _host.Changed(SettingsChange.Tray); };
 
         // --- Show lock ---
         _showLock.Text = "Show lock for every app";
         _showLock.Checked = _settings.ShowLock;
+        // Only asked for here: the window turns it on, or asks and turns it off, as from Ctrl+L and the top bar, and keeps the
+        // record of the shared file. The box then shows what is so.
         _showLock.CheckedChanged += (_, _) =>
         {
-            // Turning the lock OFF asks, as everywhere else (a stray click mustn't re-enable installs mid-show).
-            if (!_showLock.Checked && _settings.ShowLock && !DialogKit.ConfirmTurnOffShowLock(this))
-            {
-                _showLock.Checked = true;   // re-enters with Checked == true: no second prompt
-                return;
-            }
-            _settings.ShowLock = _showLock.Checked;
-            // Shared with Stagehand and the apps at once (the main window reads claude.json back when it's active again).
-            // Through the main window's record of it, so a write that fails is shown there (with Retry) and never undone.
-            // (The main window always passes it, and publishes again when Settings closes with the lock changed.)
-            _extras?.PublishShowLock?.Invoke(_showLock.Checked);
-            UpdateCacheButton();
+            if (_lockSyncing) return;
+            _host.RequestShowLock(_showLock.Checked);
+            SyncLock();
         };
 
-        // --- When updates are found (the check itself — mode and interval — is under Updates) ---
+        // --- When updates are found (the check itself — mode and interval — is under When to look) ---
         _notify.Text = "Notify me when updates are available";
         _notify.Checked = _settings.NotifyUpdates;
-        _notify.CheckedChanged += (_, _) => _settings.NotifyUpdates = _notify.Checked;
+        _notify.CheckedChanged += (_, _) => { _settings.NotifyUpdates = _notify.Checked; _host.Changed(SettingsChange.Plain); };
         _autoInstall.Text = "Install updates automatically";
         _autoInstall.Checked = _settings.AutoInstallUpdates;
-        _autoInstall.CheckedChanged += (_, _) => _settings.AutoInstallUpdates = _autoInstall.Checked;
+        _autoInstall.CheckedChanged += (_, _) => { _settings.AutoInstallUpdates = _autoInstall.Checked; _host.Changed(SettingsChange.Plain); };
 
         // --- Install location ---
         _installToApps.Text = "Add Desktop shortcuts for apps";
         _installToApps.Checked = _settings.InstallToApplications;
-        _installToApps.CheckedChanged += (_, _) => _settings.InstallToApplications = _installToApps.Checked;
+        _installToApps.CheckedChanged += (_, _) => { _settings.InstallToApplications = _installToApps.Checked; _host.Changed(SettingsChange.InstallLocation); };
         _installHint.Text = "Every app you install is in the Start menu, so Windows Search finds it. This also puts a shortcut on the Desktop.";
 
         // --- Storage ---
         _storageInstalled.Text = _storageCache.Text = _extras == null ? "—" : "Calculating…";
         _storageInstalled.TextAlign = _storageCache.TextAlign = ContentAlignment.TopRight;
-        _storageNote.Text = "The cache holds leftover downloads; clearing it never touches installed apps.";
-        _clearCache.Text = "Clear Download Cache";
+        _storageNote.Text = "Leftover downloads. Clearing them never touches installed apps.";
+        _clearCache.Text = "Clear";
+        _clearCache.AccessibleName = "Clear the download cache";
         _clearCache.Click += async (_, _) =>
         {
             try
@@ -394,14 +370,15 @@ public sealed class SettingsDialog : Form
                 await _extras.ClearCache();
                 await RefreshStorageAsync();
                 UpdateCacheButton();
+                _host.Message("Cache cleared");
             }
             catch (Exception ex) { Log.Write($"settings: clear cache failed: {ex.Message}"); UpdateCacheButton(); }
         };
 
         // --- Support ---
         _diag.Text = "Copy Diagnostics";
-        _diag.Click += (_, _) => _extras?.CopyDiagnostics(this, false);
-        _diagDetailed.Click += (_, _) => _extras?.CopyDiagnostics(this, true);
+        _diag.Click += (_, _) => _extras?.CopyDiagnostics(Window, false);
+        _diagDetailed.Click += (_, _) => _extras?.CopyDiagnostics(Window, true);
         _verbose.Text = "Verbose logging (for troubleshooting)";
         _verbose.Checked = _settings.Verbose;
         _verbose.CheckedChanged += (_, _) =>
@@ -415,24 +392,18 @@ public sealed class SettingsDialog : Form
         // --- Claude: show lock for every app (shared with Stagehand and the apps) + Open Stagehand ---
         _lockHeld.Text = ShowLockWords.Held;
         _openStagehand.Text = "Open Stagehand";
-        bool stagehand = _extras?.StagehandInstalled?.Invoke() == true;
-        _openStagehand.Enabled = stagehand && _extras?.OpenStagehand != null;
-        _openStagehand.Click += (_, _) => _extras?.OpenStagehand?.Invoke(this);
-        _stagehandMissing.Text = "Install Stagehand first";
+        _openStagehand.Click += (_, _) => _extras?.OpenStagehand?.Invoke(Window);
+        _stagehandMissing.Text = "Install Stagehand first.";
 
         // --- Back up & restore ---
         _backUpAll.Enabled = _extras?.BackUpAll != null;
-        _backUpAll.Click += (_, _) => _extras?.BackUpAll?.Invoke(this);
-        _restoreAll.Click += (_, _) =>
-        {
-            if (_extras?.RestoreAll?.Invoke(this) == true) { _restoredAll = true; DialogResult = DialogResult.OK; Close(); }   // the main window re-reads everything
-        };
+        _backUpAll.Click += (_, _) => _extras?.BackUpAll?.Invoke(Window);
+        // Restoring the launcher's own settings makes these pages again, from what was restored.
+        _restoreAll.Click += (_, _) => _extras?.RestoreAll?.Invoke(Window);
         _restoreLocked.Text = "Restoring waits until show lock is off.";
-        _restoreLocked.ForeColor = Theme.Info;
-        _lockHeld.ForeColor = Theme.Info;
+        _restoreLocked.ForeColor = Theme.InfoText;
+        _lockHeld.ForeColor = Theme.InfoText;
         _stagehandMissing.ForeColor = Theme.Sub(Theme.CurrentDark);
-        UpdateRestoreButton();
-        _showLock.CheckedChanged += (_, _) => { UpdateRestoreButton(); LayoutAll(); };
 
         // --- Dashboard web trigger ---
         _trigOn.Text = "Switch on the web trigger";
@@ -453,7 +424,7 @@ public sealed class SettingsDialog : Form
         _trigGuide.Click += (_, _) =>
         {
             using var guide = new WebTriggerGuideDialog(_settings.WebTriggerPort, Theme.CurrentDark);
-            guide.ShowDialog(this);
+            guide.ShowDialog(Window);
         };
         foreach (var (id, name) in _extras?.WebTriggerApps?.Invoke() ?? Array.Empty<(string, string)>())
         {
@@ -469,18 +440,12 @@ public sealed class SettingsDialog : Form
         }
         _trigNoApps.Text = "Nothing installed yet: only installed apps can be ticked.";
 
-        // --- Bottom bar ---
         _openLog.Click += (_, _) => OpenLogAction.Run(this, _openLog);
-        // Clears the saved order; MainForm re-applies (→ catalog order) when the dialog closes.
-        _resetOrder.Click += (_, _) => _settings.AppOrder.Clear();
-        _showHidden.Text = _settings.HiddenApps.Count > 0 ? $"Show Hidden Apps ({_settings.HiddenApps.Count})" : "Show Hidden Apps";
-        _showHidden.Enabled = _settings.HiddenApps.Count > 0;
-        // Un-hides everything; MainForm re-applies when the dialog closes.
-        _showHidden.Click += (_, _) => { _settings.HiddenApps.Clear(); _showHidden.Enabled = false; _showHidden.Text = "Show Hidden Apps"; LayoutBar(); };
-        AcceptButton = _done;
+        _resetOrder.Click += (_, _) => _host.ResetOrder();
+        BuildExtras();
         // Enter in a secret field with something typed in it saves it (the mac Save button's Return shortcut); Enter in
-        // the web trigger's Listen on or Port always saves that section (with its usual checks); anywhere else Enter is
-        // Done. Done used to take it from these fields too, closing Settings with the edit unsaved (SettingsFields).
+        // the web trigger's Listen on or Port always saves that section (with its usual checks); anywhere else Enter does
+        // nothing of its own (SettingsFields).
         BindSubmit(_token, SettingsFields.Field.Token);
         BindSubmit(_serverPass, SettingsFields.Field.ServerPass);
         BindSubmit(_trigTokenField.Box, SettingsFields.Field.TriggerToken);
@@ -493,60 +458,43 @@ public sealed class SettingsDialog : Form
         SetShown(_diag, _extras != null);
         SetShown(_diagDetailed, _extras != null);
         // Shown while dev mode is ON, when a passphrase (download server) or token (token mode) is saved, or after the
-        // gesture above (this session only): otherwise switch it off and the checkbox is gone next time Settings opens.
+        // gesture above (this session only): otherwise switch it off and the checkbox is gone next time the pages are made.
         UpdateDevChannel(layout: false);
 
-        // Tab order = reading order: the panel area (left column, then right), then the bar with Done last.
         _scroll.Controls.Add(_content);
-        _bar.Controls.AddRange(new Control[] { _resetOrder, _showHidden, _done });
-        for (int i = 0; i < _bar.Controls.Count; i++) _bar.Controls[i].TabIndex = i;
-        _bar.Paint += (_, e) => { using var pen = new Pen(Theme.Line(Theme.CurrentDark)); e.Graphics.DrawLine(pen, 0, 0, _bar.Width, 0); };
-        _bar.Resize += (_, _) => LayoutBar();
-        _scroll.ClientSizeChanged += (_, _) => LayoutColumns();   // a scrollbar appearing narrows the columns
+        _scroll.ClientSizeChanged += (_, _) => LayoutAll();   // a scrollbar appearing narrows the panels
         _scroll.HandleCreated += (_, _) => HouseDraw.NativeTheme(_scroll, Theme.CurrentDark);
+        _scroll.Dock = DockStyle.Fill;
         Controls.Add(_scroll);
-        Controls.Add(_bar);
-        _scroll.TabIndex = 0;
-        _bar.TabIndex = 1;
 
         UpdateServerState();
         UpdateAuthPanels();
         UpdateIntervalEnabled();
         UpdateTriggerState();
-        _trigPoll.Start();
 
         _built = true;
         ApplyDpi();
-        SizeToContent(Screen.PrimaryScreen?.WorkingArea);   // a first guess; OnLoad fits it to the dialog's own screen
         ResumeLayout(false);
+    }
 
-        // ApplyTheme runs before the window exists: give the title bar its theme once there is one.
-        HandleCreated += (_, _) => Theme.ApplyTitleBar(this, Theme.CurrentDark);
-        Shown += async (_, _) =>
+    /// <summary>In <paramref name="box"/>, Enter presses the button <see cref="SettingsFields.ForEnter"/> picks for
+    /// <paramref name="field"/> and what it holds; with nothing to save it does nothing.</summary>
+    private void BindSubmit(TextBox box, SettingsFields.Field field)
+    {
+        box.KeyDown += (_, e) =>
         {
-            Theme.ApplyTitleBar(this, Theme.CurrentDark);
-            try { await RefreshStorageAsync(); UpdateCacheButton(); }
-            catch (Exception ex) { Log.Write($"settings: storage failed: {ex.Message}"); }
+            if (e.KeyData != Keys.Enter) return;
+            e.Handled = e.SuppressKeyPress = true;
+            EnterButton(SettingsFields.ForEnter(field, box.Text))?.PerformClick();
         };
     }
 
-    /// <summary>While <paramref name="box"/> has the focus, Enter presses the button <see cref="SettingsFields.ForEnter"/>
-    /// picks for <paramref name="field"/> and what it holds (the dialog's AcceptButton follows the field); otherwise
-    /// Enter is Done.</summary>
-    private void BindSubmit(TextBox box, SettingsFields.Field field)
-    {
-        void Sync() => AcceptButton = box.Focused ? EnterButton(SettingsFields.ForEnter(field, box.Text)) : _done;
-        box.GotFocus += (_, _) => Sync();
-        box.LostFocus += (_, _) => Sync();
-        box.TextChanged += (_, _) => Sync();
-    }
-
-    private HouseButton EnterButton(SettingsFields.Enter enter) => enter switch
+    private HouseButton? EnterButton(SettingsFields.Enter enter) => enter switch
     {
         SettingsFields.Enter.SaveToken => _save,
         SettingsFields.Enter.SaveServerPass => _serverSave,
         SettingsFields.Enter.SaveTrigger => _trigSave,
-        _ => _done,
+        _ => null,
     };
 
     /// <summary>The web trigger's Listen on or Port holds an edit that isn't saved, or a new token is typed but not saved
@@ -556,22 +504,35 @@ public sealed class SettingsDialog : Form
         SettingsFields.TriggerUnsaved(_trigBindField.Box.Text, _trigPortField.Box.Text, _trigTokenField.Box.Text,
             _settings.WebTriggerBind, _settings.WebTriggerPort);
 
-    /// <summary>Done, the X and the Update button close Settings: with an unsaved Listen on or Port edit it asks first
-    /// (Save / Discard / Cancel; never naming what was typed). Restore all, and Windows closing the app, don't ask.</summary>
-    protected override void OnFormClosing(FormClosingEventArgs e)
+    /// <summary>The web trigger has an edit that isn't saved: nothing may close the window by itself now.</summary>
+    public bool Unsaved => TriggerUnsaved();
+
+    /// <summary>Asked on leaving Dashboard buttons and on closing the window: with an unsaved address, port or token it asks
+    /// first (Save, Don't Save, Stay Here; never naming what was typed). False = stay. The window doesn't ask when Windows
+    /// itself is closing it.</summary>
+    public bool MayLeave()
     {
-        base.OnFormClosing(e);
-        if (e.Cancel || _restoredAll || e.CloseReason is not (CloseReason.UserClosing or CloseReason.None)) return;
-        if (SettingsFields.MayClose(TriggerUnsaved(), AskTriggerClose, () => { SaveTrigger(); return !TriggerUnsaved(); })) return;
-        e.Cancel = true;                    // WinForms puts the dialog's result back to None
-        RequestedLauncherUpdate = false;    // an Update press that didn't close Settings never runs later
-        Log.Write("settings: closing waited: the web trigger's address or port isn't saved");
+        if (SettingsFields.MayClose(TriggerUnsaved(), AskTriggerClose, () => { SaveTrigger(); return !TriggerUnsaved(); }))
+        {
+            ForgetTriggerEdits();
+            return true;
+        }
+        Log.Write("settings: stayed on Dashboard buttons: the web trigger's address or port isn't saved");
+        return false;
+    }
+
+    /// <summary>The fields show what is saved again: an edit that was turned down is gone, as it was when Settings closed.</summary>
+    private void ForgetTriggerEdits()
+    {
+        _trigBindField.Box.Text = _settings.WebTriggerBind;
+        _trigPortField.Box.Text = _settings.WebTriggerPort.ToString(CultureInfo.InvariantCulture);
+        _trigTokenField.Box.Clear();
     }
 
     private SettingsFields.CloseAnswer AskTriggerClose() =>
-        HouseMessage.Ask(this, "Save the web trigger changes?",
-                "Listen on, Port or a new token in Dashboard web trigger isn't saved. Save it now, or discard the change?",
-                new[] { ("Save", DialogResult.Yes), ("Discard", DialogResult.No), ("Cancel", DialogResult.Cancel) },
+        HouseMessage.Ask(Window, "Save the web trigger’s changes?",
+                "You changed its address, port or token and haven’t saved.",
+                new[] { ("Save", DialogResult.Yes), ("Don’t Save", DialogResult.No), ("Stay Here", DialogResult.Cancel) },
                 defaultResult: DialogResult.Yes, cancelResult: DialogResult.Cancel, MessageBoxIcon.Question) switch
         {
             DialogResult.Yes => SettingsFields.CloseAnswer.Save,
@@ -585,21 +546,37 @@ public sealed class SettingsDialog : Form
     {
         bool Token() => _settings.AuthMode != "server";
         bool Server() => _settings.AuthMode == "server";
-        _left.Add(NewSection("Download access",
-            Fixed(_authMode),
-            Full(_tokenState, Token), Full(_tokenField, Token), Row(Token, _save, _remove),
-            Full(_tokenLink, Token), Full(_tokenHelp, Token),
-            Full(_serverState, Server), Full(_serverPassField, Server), Full(_serverHint, Server),
-            Row(Server, _serverSave, _serverRemove), Full(_serverRelay, () => Server() && _serverRelay.Text.Length > 0)));
-        _left.Add(NewSection("Updates",
-            Fixed(_updateMode), Full(_updateHint), Split(_intervalLabel, _interval),
-            Rule(), Split(_versionLabel, _check), CheckResult(), Full(_devChannel),
-            Full(_devHint, () => IsShown(_devChannel) && DownloadAccess.ShowDevPassphraseHint(
-                _settings.AuthMode, _hasPassphrase, _settings.DevChannel))));
-        _left.Add(NewSection("Appearance", Fixed(_appearance)));
-        _left.Add(NewSection("When I close the window", Fixed(_closeBehavior), Full(_closeHint)));
-        _left.Add(NewSection("Quick launch", Full(_tray),
-            Full(Hint("Right-click the icon to launch any installed app, or check for updates."))));
+        void Add(LauncherPage page, params Section[] panels) => _pages[page] = panels.ToList();
+
+        Add(LauncherPage.General,
+            NewSection("Appearance", Fixed(_appearance)),
+            NewSection("When I close the window", Split(new Label { Text = "Closing it" }, _closeBehavior), Full(_closeHint), Full(_tray),
+                Full(Hint("A tray icon that opens any installed app without this window."))),
+            NewSection("Keyboard", KeyLines()));
+
+        Add(LauncherPage.Access, NewSection("Download access",
+            Split(new Label { Text = "Downloads via" }, _authMode),
+            Full(_tokenState, Token), Full(_tokenField, Token), Full(_tokenHelp, Token), Row(Token, _save, _remove),
+            Full(_tokenLink, Token),
+            Full(_serverState, Server), Full(_serverPassField, Server), Full(_serverTrial, () => Server() && _serverTrial.Text.Length > 0),
+            Full(_serverHint, Server), Row(Server, _serverSave, _serverRemove),
+            Full(_serverRelay, () => Server() && _serverRelay.Text.Length > 0)));
+
+        Add(LauncherPage.Checks,
+            NewSection("When to look", Split(new Label { Text = "Check for updates" }, _updateMode), Full(_updateHint),
+                Split(_intervalLabel, _interval)),
+            NewSection("When updates are found", Full(_notify), Full(_autoInstall),
+                Full(Hint("Never for held or show-locked apps, apps that are open, or while show lock is on."))),
+            NewSection("This launcher", Split(_versionLabel, _check), CheckResult(), Full(_devChannel),
+                Full(_devHint, () => IsShown(_devChannel) && DownloadAccess.ShowDevPassphraseHint(
+                    _settings.AuthMode, _hasPassphrase, _settings.DevChannel))));
+
+        Add(LauncherPage.Storage,
+            NewSection("Install location", Full(_installToApps), Full(_installHint)),
+            NewSection("Storage", Split(_storageInstalledLabel, _storageInstalled), Split(_storageCacheLabel, _storageCache),
+                Full(_storageNote), Row(null, _clearCache)),
+            NewSection("Order of the apps", Item("Reset App Order", "Puts apps and sections back as they came. Pins and hidden apps stay.", _resetOrder)));
+
         var trigger = new List<Func<int, int, int, int>>
         {
             Full(_trigOn),
@@ -608,63 +585,69 @@ public sealed class SettingsDialog : Form
                       (_extras?.StagehandInstalled?.Invoke() == false ? " " + LauncherTrigger.StagehandMissing : ""))),
             Split(_trigBindLabel, _trigBindField), Split(_trigPortLabel, _trigPortField),
             Full(_trigTokenState), Full(_trigTokenField), Row(null, _trigSave, _trigRemoveToken),
-            Full(_trigStatus), Full(_trigAnswering, () => _trigAnswering.Text.Length > 0), Rule(), Full(_trigAppsLabel),
+            Full(_trigStatus), Full(_trigAnswering, () => _trigAnswering.Text.Length > 0), Row(null, _trigGuide),
         };
+        var triggerPanel = NewSection("Dashboard web trigger", trigger.ToArray());
+        var ticks = new List<Func<int, int, int, int>>();
         for (int i = 0; i < _trigApps.Count; i++)
         {
             string id = _trigAppIds[i];
             var (notice, retry) = _trigPermControls[id];
-            trigger.Add(Full(_trigApps[i]));
-            trigger.Add(Full(notice, () => notice.Text.Length > 0));
-            trigger.Add(Row(null, retry));
+            ticks.Add(Full(_trigApps[i]));
+            ticks.Add(Full(notice, () => notice.Text.Length > 0));
+            ticks.Add(Row(null, retry));
         }
-        trigger.Add(Full(_trigNoApps, () => _trigApps.Count == 0));
-        trigger.Add(Row(null, _trigGuide));
-        _left.Add(NewSection("Dashboard web trigger", trigger.ToArray()));
+        ticks.Add(Full(_trigNoApps, () => _trigApps.Count == 0));
+        Add(LauncherPage.Dashboard, triggerPanel, NewSection("Apps a button may open", ticks.ToArray()));
 
-        _right.Add(NewSection("Claude", Full(_showLock),
-            Full(Hint(ShowLockWords.Sentence)),
-            Full(_lockHeld, () => _settings.ShowLock),
-            Full(Hint("In this launcher, installs and uninstalls wait too; launching still works. Ctrl+L in the main window.")),
-            Rule(),
-            Row(null, _openStagehand),
-            Full(_stagehandMissing, () => !_openStagehand.Enabled),
-            Full(Hint("Stagehand sets which apps Claude can use and what it may do in each."))));
-        _right.Add(NewSection("Settings backup", Row(null, _backUpAll, _restoreAll),
-            Full(Hint("Save every app's settings, and this launcher's, in one backup — then restore them here or on a new show computer.")),
-            Full(_restoreLocked, () => RestoreLocked)));
-        _right.Add(NewSection("When updates are found", Full(_notify), Full(_autoInstall),
-            Full(Hint("Held apps and apps that are open are left alone, and nothing installs during show lock."))));
-        _right.Add(NewSection("Install location", Full(_installToApps), Full(_installHint)));
-        _right.Add(NewSection("Storage", Split(_storageInstalledLabel, _storageInstalled), Split(_storageCacheLabel, _storageCache),
-            Row(null, _clearCache), Full(_storageNote)));
-        _right.Add(NewSection("Support", Row(null, _diag, _diagDetailed),
-            Full(Hint("Copy Diagnostics is a short summary: versions, settings and each app's state, with no log lines. Copy detailed log adds the recent log lines, which can name folders and files, so read it before you paste it. Neither includes passwords or tokens.")),
-            Full(_verbose), Row(null, _openLog),
-            Full(Hint("Records every step in the log so a problem can be traced. Turn it off when you have what you need."))));
+        Add(LauncherPage.Files, NewSection("If something goes wrong",
+            Item("Copy Diagnostics", "A short summary: versions, settings and each app’s state. No log lines.", _diag),
+            Item("Copy Detailed Log", "Adds the recent log, which can name folders and files. Read it before you paste it. Neither holds your token or passphrase.", _diagDetailed),
+            Item("Open Log", "The whole log, in your text editor.", _openLog),
+            Rule(), Full(_verbose),
+            Full(Hint("Records every step so a problem can be traced. Turn it off when you have what you need."))));
+
+        Add(LauncherPage.Lock,
+            NewSection("Every app", Full(_showLock), Full(Hint(ShowLockWords.Sentence.Replace('\'', '’'))),
+                Full(Hint("In this launcher, installs, updates and uninstalls wait too. Launching still works. Ctrl+L turns it on and off, from any page.")),
+                Full(_lockHeld, () => _settings.ShowLock)),
+            NewSection("One app at a time", Full(Hint("Lock only the apps the show depends on. A locked app is left out of Update All.")),
+                Full(_noLockApps, () => _lockTicks.Controls.Count == 0), Stack(_lockTicks, columns: 210)));
+
+        Add(LauncherPage.Backup,
+            NewSection("Settings backup",
+                Full(Hint("Every app’s settings, and this launcher’s, in one file. Restore them here or on a new show computer.")),
+                Row(null, _backUpAll, _restoreAll), Full(_restoreLocked, () => RestoreLocked)),
+            NewSection("Set up another computer the same way",
+                Full(Hint("A setup file holds which apps are installed, and your order, pins and hidden apps. It holds no settings or passwords.")),
+                Row(null, _exportSetup, _importSetup)),
+            NewSection("A computer with no internet",
+                Full(Hint("Fetch an app here, carry it over on a USB stick, and install it there. Its signature is checked before it is installed.")),
+                Row(null, _downloadElsewhere, _installFromFile), Full(_fileLocked, () => _host.InstallsLocked())));
+
+        Add(LauncherPage.Claude, NewSection("Claude",
+            Full(Hint("Stagehand sets which apps Claude can use and what it may do in each.")),
+            Row(null, _openStagehand, _toShowLock), Full(_stagehandMissing, () => !_openStagehand.Enabled)));
+
+        Add(LauncherPage.Hidden, NewSection("Hidden apps",
+            Full(Hint("They aren’t in the list. The installed ones are still updated.")), Stack(_hiddenRows, columns: 0), Row(null, _showAllHidden)));
+        Add(LauncherPage.Activity, NewSection("Activity", History()));
+        Add(LauncherPage.About, NewSection("About", AboutLines()));
 
         _subLabels.AddRange(new[] { _tokenHelp, _serverHint, _serverRelay, _updateHint, _devHint, _checkResult, _closeHint, _installHint,
-                                    _storageInstalled, _storageCache, _storageNote, _trigTokenState, _trigNoApps, _trigAnswering });
-        foreach (var l in new[] { _tokenState, _serverState, _serverHint, _serverRelay, _tokenHelp, _updateHint, _devHint, _intervalLabel,
-                                  _versionLabel, _checkResult, _closeHint, _installHint, _storageInstalledLabel, _storageInstalled,
-                                  _storageCacheLabel, _storageCache, _storageNote, _restoreLocked, _lockHeld, _stagehandMissing,
-                                  _trigBindLabel, _trigPortLabel, _trigTokenState, _trigStatus, _trigAnswering, _trigAppsLabel, _trigNoApps }
-            .Concat(_trigPermControls.Values.Select(c => c.Notice)))
-        {
-            l.AutoSize = false;
-            l.UseMnemonic = false;
-        }
+                                    _storageInstalled, _storageCache, _storageNote, _trigTokenState, _trigNoApps, _trigAnswering, _noLockApps });
 
-        // The left column's panels, then the right column's: the tab order runs down one column, then the other.
+        // The tab order runs down the page in front.
         int tab = 0;
-        foreach (var s in _left.Concat(_right))
+        foreach (var s in Sections)
         {
-            _content.Controls.Add(s.Heading);
             _content.Controls.Add(s.Body);
-            s.Heading.TabIndex = tab++;
             s.Body.TabIndex = tab++;
+            s.Body.Visible = false;
             for (int i = 0; i < s.Body.Controls.Count; i++) s.Body.Controls[i].TabIndex = i;
         }
+        _content.Controls.Add(_nothingHidden);
+        _nothingHidden.Visible = false;
     }
 
     private Label Hint(string text)
@@ -676,11 +659,13 @@ public sealed class SettingsDialog : Form
 
     private Section NewSection(string title, params Func<int, int, int, int>[] lines)
     {
-        var body = new HousePanel();
+        var heading = new HouseHeading(title);
+        var body = new HousePanel { AccessibleName = title, AccessibleRole = AccessibleRole.Grouping };
+        body.Controls.Add(heading);
         // The lines' controls live in the panel, in line order (= the tab order within the panel).
         foreach (var c in _pendingControls) body.Controls.Add(c);
         _pendingControls.Clear();
-        return new Section(new HouseHeading(title), body, lines.ToList());
+        return new Section(heading, body, lines.ToList());
     }
 
     private void Own(params Control[] controls)
@@ -688,6 +673,7 @@ public sealed class SettingsDialog : Form
         foreach (var c in controls)
         {
             _pendingControls.Add(c);
+            if (c is Label and not LinkLabel) { c.AutoSize = false; ((Label)c).UseMnemonic = false; }
             _shown.TryAdd(c, true);
         }
     }
@@ -829,7 +815,7 @@ public sealed class SettingsDialog : Form
 
     // ── Layout ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-    /// <summary>Builds the dialog's fonts for its current DPI — the form font every label, check box, dropdown and text
+    /// <summary>Builds the fonts for the current DPI — the font every label, check box, dropdown and text
     /// field inherits (body, 13px), and the t-small step (12px) for the secondary prose — then re-lays everything out.</summary>
     private void ApplyDpi()
     {
@@ -846,136 +832,79 @@ public sealed class SettingsDialog : Form
             foreach (var l in _subLabels) if (l != _storageInstalled && l != _storageCache) l.Font = small;
             _tokenLink.Font = small;
             foreach (var combo in new[] { _authMode, _updateMode, _interval, _closeBehavior }) combo.ItemHeight = S(20);
-            foreach (var s in _left.Concat(_right)) s.Heading.Rescale();
+            foreach (var s in Sections) s.Heading.Rescale();
+            RescaleExtras(body, small);
             _appearance.Rescale();
             // Control.Font keeps the old instance when the new one Equals it: never dispose a font that is still in use.
             foreach (var f in old)
-                if (!ReferenceEquals(Font, f) && !ReferenceEquals(_tokenLink.Font, f) && !_subLabels.Any(l => ReferenceEquals(l.Font, f)))
+                if (!ReferenceEquals(Font, f) && !UsesFont(f) && !ReferenceEquals(_tokenLink.Font, f) && !_subLabels.Any(l => ReferenceEquals(l.Font, f)))
                     f.Dispose();
         }
         LayoutAll();
     }
 
-    /// <summary>Lays out the columns and the bar, then fits the window's height (cheap; run after anything that changes
-    /// a line's height).</summary>
+    /// <summary>Lays out the page in front (cheap; run after anything that changes a line's height).</summary>
     private void LayoutAll()
     {
         if (!_built) return;
-        LayoutColumns();
-        LayoutBar();
-        FitHeight();
+        if (_laying) return;
+        _laying = true;
+        try
+        {
+            LayoutPage();
+            // A scrollbar that came or went changed the width there is.
+            if (_scroll.ClientSize.Width != _content.Width) LayoutPage();
+        }
+        finally { _laying = false; }
     }
 
-    private void LayoutColumns()
+    private void LayoutPage()
     {
-        if (!_built) return;
         _content.SuspendLayout();
-        int pad = S(20), gap = S(16);
-        int width = _scroll.ClientSize.Width;
-        int colW = Math.Max(S(200), (width - 2 * pad - gap) / 2);
-        int leftBottom = LayoutColumn(_left, pad, pad, colW);
-        int rightBottom = LayoutColumn(_right, pad + colW + gap, pad, colW);
-        _content.Bounds = new Rectangle(_content.Left, _content.Top, width, Math.Max(leftBottom, rightBottom) + pad);
+        int pad = S(16), width = _scroll.ClientSize.Width;
+        bool empty = _page == LauncherPage.Hidden && _hiddenRows.Controls.Count == 0;
+        _trigPoll.Enabled = _page == LauncherPage.Dashboard && Visible;   // looked at only while it is on screen
+        foreach (var (page, panels) in _pages)
+            foreach (var s in panels) s.Body.Visible = page == _page && !empty;
+        _nothingHidden.Visible = empty;
+        int bottom;
+        if (empty)
+        {
+            _nothingHidden.Bounds = new Rectangle(0, 0, width, Math.Max(_nothingHidden.WantHeight, _scroll.ClientSize.Height));
+            bottom = _nothingHidden.Height;
+        }
+        else bottom = LayoutColumn(_pages[_page], pad, pad, Math.Max(S(200), Math.Min(S(640), width - 2 * pad))) + pad;
+        _content.Size = new Size(width, bottom);
         _content.ResumeLayout(false);
     }
 
-    /// <summary>Stacks a column's sections from <paramref name="y"/>: heading, 6 px, the panel (12 px padding, 8 px
-    /// between lines), 16 px to the next heading. Returns the column's bottom.</summary>
+    /// <summary>Stacks the page's panels from <paramref name="y"/>, 12 apart: in each its heading, then its lines, 9 apart.
+    /// Returns the last one's bottom.</summary>
     private int LayoutColumn(List<Section> sections, int x, int y, int w)
     {
-        int inner = S(12), lineGap = S(8), headGap = S(6), sectionGap = S(16);
+        int side = S(14), inner = S(12), lineGap = S(9);
         foreach (var s in sections)
         {
-            s.Heading.Bounds = new Rectangle(x + S(2), y, w - S(2), s.Heading.Height);
-            y = s.Heading.Bottom + headGap;
-            int py = inner, lines = 0;
+            s.Heading.Bounds = new Rectangle(side, inner, w - 2 * side, s.Heading.Height);
+            int py = s.Heading.Bottom;
             foreach (var place in s.Lines)
             {
-                int gap = lines > 0 ? lineGap : 0;
-                int h = place(inner, py + gap, w - 2 * inner);
-                if (h <= 0) continue;
-                py += gap + h;
-                lines++;
+                int h = place(side, py + lineGap, w - 2 * side);
+                if (h > 0) py += lineGap + h;
             }
             s.Body.Bounds = new Rectangle(x, y, w, py + inner);
-            y = s.Body.Bottom + sectionGap;
+            y = s.Body.Bottom + S(12);
         }
-        return y - sectionGap;
+        return y - S(12);
     }
 
-    /// <summary>The bar: Open Log · Reset App Order · Show Hidden Apps on the left, Done on the right.</summary>
-    private void LayoutBar()
-    {
-        if (!_built) return;
-        int pad = S(20), h = _resetOrder.GetPreferredSize(Size.Empty).Height;
-        _bar.Height = h + 2 * S(14);
-        int y = (_bar.Height - h) / 2, x = pad;
-        foreach (var b in new[] { _resetOrder, _showHidden })
-        {
-            b.Size = b.GetPreferredSize(Size.Empty);
-            b.Location = new Point(x, y);
-            x = b.Right + S(8);
-        }
-        _done.Size = new Size(Math.Max(S(84), _done.GetPreferredSize(Size.Empty).Width), h);
-        _done.Location = new Point(_bar.Width - pad - _done.Width, y);
-    }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); if (_built) ApplyDpi(); }
+    protected override void OnDpiChangedAfterParent(EventArgs e) { base.OnDpiChangedAfterParent(e); if (_built) ApplyDpi(); }
 
-    /// <summary>The window: two 430 px columns wide (the mac sheet's width), never wider than the working area of its
-    /// screen (the columns narrow instead: a 1280-wide screen at 150 %), and as tall as the panels need.</summary>
-    private void SizeToContent(Rectangle? workingArea)
+    protected override void OnVisibleChanged(EventArgs e)
     {
-        int width = S(2 * 430 + 16 + 2 * 20);
-        if (workingArea is { } wa)
-        {
-            width = SettingsWindow.Fit(width, wa.Width, Width - ClientSize.Width, S(16), S(480));
-            if (IsHandleCreated && Right > wa.Right) Left = Math.Max(wa.Left, wa.Right - (width + Width - ClientSize.Width));
-        }
-        ClientSize = new Size(width, ClientSize.Height);
-        _scroll.Bounds = new Rectangle(0, 0, width, Math.Max(S(200), ClientSize.Height - _bar.Height));
-        LayoutColumns();
-        LayoutBar();
-        FitHeight(workingArea);
-    }
-
-    /// <summary>Grows or shrinks the window to the panels' height — never past the working area of its screen, where
-    /// the panel area scrolls instead — keeping the window on screen and the bar at the bottom.</summary>
-    private void FitHeight(Rectangle? workingArea = null)
-    {
-        if (_fitting || !_built) return;
-        var area = workingArea ?? (IsHandleCreated ? Screen.FromHandle(Handle).WorkingArea : (Rectangle?)null);
-        if (area is not { } wa) return;
-        _fitting = true;
-        try
-        {
-            int chrome = Height - ClientSize.Height;   // the title bar and borders
-            int want = _content.Height + _bar.Height;
-            int h = SettingsWindow.Fit(want, wa.Height, chrome, S(16), S(360));
-            if (h != ClientSize.Height || _bar.Bottom != h)
-            {
-                ClientSize = new Size(ClientSize.Width, h);
-                _bar.Bounds = new Rectangle(0, h - _bar.Height, ClientSize.Width, _bar.Height);
-                _scroll.Bounds = new Rectangle(0, 0, ClientSize.Width, h - _bar.Height);
-                if (IsHandleCreated && Bottom > wa.Bottom) Top = Math.Max(wa.Top, wa.Bottom - Height);
-            }
-        }
-        finally { _fitting = false; }
-    }
-
-    protected override void OnLoad(EventArgs e)
-    {
-        base.OnLoad(e);
-        // The handle now exists on its real monitor: its DPI and working area are known.
-        ApplyDpi();
-        SizeToContent(Screen.FromHandle(Handle).WorkingArea);
-        CenterToParent();
-        ActiveControl = _authMode;
-    }
-
-    protected override void OnDpiChanged(DpiChangedEventArgs e)
-    {
-        base.OnDpiChanged(e);
-        ApplyDpi();
-        SizeToContent(Screen.FromHandle(Handle).WorkingArea);
+        base.OnVisibleChanged(e);
+        _trigPoll.Enabled = !IsDisposed && _page == LauncherPage.Dashboard && Visible;
     }
 
     protected override void Dispose(bool disposing)
@@ -1005,17 +934,21 @@ public sealed class SettingsDialog : Form
         LayoutAll();
     }
 
-    /// <summary>Clearing the cache is off during show lock and while anything is downloading or installing.</summary>
+    /// <summary>What waits for show lock on Backup &amp; setup: restoring, importing a setup, installing from a file.</summary>
     private void UpdateRestoreButton()
     {
         _restoreAll.Enabled = _extras?.RestoreAll != null && !RestoreLocked;
         _restoreLocked.Text = _settings.ShowLock ? "Restoring waits until show lock is off."
             : InstallLock.Check(false) == InstallLock.Reason.Busy ? InstallLock.BusyReason : InstallLock.DamagedReason;
+        _importSetup.Enabled = !_host.InstallsLocked() && !_host.BatchRunning();
+        _installFromFile.Enabled = !_host.InstallsLocked();
+        _fileLocked.Text = _settings.ShowLock || !_host.InstallsLocked() ? "Importing and installing wait until show lock is off." : _restoreLocked.Text;
     }
 
     /// <summary>Restoring waits: show lock, or claude.json damaged (read afresh each time this is asked).</summary>
     private bool RestoreLocked => _settings.ShowLock || _extras?.ClaudeSettingsDamaged?.Invoke() == true;
 
+    /// <summary>Clearing the cache is off during show lock and while anything is downloading or installing.</summary>
     private void UpdateCacheButton() =>
         _clearCache.Enabled = _extras != null && !_settings.ShowLock && _extras.CanClearCache();
 
@@ -1028,8 +961,7 @@ public sealed class SettingsDialog : Form
         _intervalLabel.ForeColor = on ? Theme.Fg(Theme.CurrentDark) : Theme.Muted(Theme.CurrentDark);
     }
 
-    /// <summary>Shows the Development builds switch at the foot of the Updates panel (the window grows for it, or the
-    /// panel area scrolls to it).</summary>
+    /// <summary>Shows the Development builds switch at the foot of This launcher, and scrolls to it.</summary>
     private void RevealDevChannel()
     {
         _devRevealed = true;
@@ -1049,9 +981,9 @@ public sealed class SettingsDialog : Form
     private void UpdateServerState()
     {
         // Full releases download without a passphrase; a saved one adds development builds. (Never reads it back out.)
-        bool has = AuthClient.ResolveServerUrl(_settings, _downloadServer) != null && AuthClient.HasServerPassphrase();
+        bool has = AuthClient.ResolveServerUrl(_settings, _downloadServer) != null && _host.HasServerPassphrase();
         _serverState.Text = WithError(_serverError, DownloadAccess.ServerStatus(has));
-        _serverState.ForeColor = _serverError.Length > 0 ? Theme.Danger : has ? Theme.Ok : Theme.Sub(Theme.CurrentDark);
+        _serverState.ForeColor = _serverError.Length > 0 ? Theme.DangerText : has ? Theme.OkText : Theme.Sub(Theme.CurrentDark);
         SetShown(_serverRemove, has);
         UpdateDevChannel();
     }
@@ -1062,10 +994,10 @@ public sealed class SettingsDialog : Form
     private void UpdateDevChannel(bool layout = true)
     {
         bool server = DownloadAccess.IsServer(_settings.AuthMode);
-        _hasPassphrase = server && AuthClient.HasServerPassphrase();
+        _hasPassphrase = server && _host.HasServerPassphrase();
         SetShown(_devChannel, DownloadAccess.ShowDevSwitch(_settings.AuthMode,
             hasPassphrase: _hasPassphrase,
-            hasToken: !server && TokenStore.Load() != null,
+            hasToken: !server && _host.HasToken(),
             revealed: _devRevealed, devOn: _devOnAtOpen || _settings.DevChannel));
         if (layout) LayoutAll();
     }
@@ -1078,7 +1010,7 @@ public sealed class SettingsDialog : Form
         _offer.Clear();
         SetResult("Checking…", Theme.Sub(Theme.CurrentDark));
         int generation = ++_checkGeneration;
-        bool dev = _settings.DevChannel;   // the switch as it is now; the saved channel only follows once Settings closes
+        bool dev = _settings.DevChannel;   // the switch as it is now
         try
         {
             using var client = AuthClient.SelfUpdate(_settings, _downloadServer);   // public repo; never blocks on creds
@@ -1088,11 +1020,11 @@ public sealed class SettingsDialog : Form
             {
                 _offer.Show(info.TagName, dev);
                 SetShown(_viewRelease, true);
-                SetResult(Versions.IsNewer(info.TagName, _currentVersion) ? $"{info.TagName} is available." : $"Back to the release: {info.TagName}.", Theme.Info);
+                SetResult(Versions.IsNewer(info.TagName, _currentVersion) ? $"{info.TagName} is available." : $"Back to the release: {info.TagName}.", Theme.InfoText);
             }
             else
             {
-                SetResult($"You're up to date (v{_currentVersion}).", Theme.Ok);
+                SetResult($"You're up to date (v{_currentVersion}).", Theme.OkText);
             }
         }
         catch (GitHubException ge) when (ge.Kind == GitHubErrorKind.NoRelease)
@@ -1120,13 +1052,13 @@ public sealed class SettingsDialog : Form
     private string UpdateHint() => _settings.UpdateMode switch
     {
         "manual" => "Only checks when you press Refresh or Check for Updates.",
-        "never" => "Never checks automatically. You can still install/update from the buttons.",
-        _ => "Checks all apps and the launcher each time it opens.",
+        "never" => "Never checks by itself. You can still install and update with the buttons.",
+        _ => "Checks every app and the launcher each time it opens.",
     };
 
     private string CloseHint() => _settings.CloseBehavior == "keepRunning"
-        ? "Closing the window keeps JB Theatre Tools running in the notification area — double-click its icon to reopen it."
-        : "Closing the window quits JB Theatre Tools.";
+        ? "Double-click its icon in the tray to open the window again."
+        : "";
 
     private static void OpenUrl(string url)
     {
@@ -1155,7 +1087,7 @@ public sealed class SettingsDialog : Form
 
     private void RemoveTriggerToken()
     {
-        if (HouseMessage.Show(this,
+        if (HouseMessage.Show(Window,
                 "Remove the web trigger's token? Buttons then work without one, and listening on a network address switches off (only this computer, 127.0.0.1, works without a token).",
                 "Remove token", MessageBoxButtons.YesNo, MessageBoxIcon.Question, destructive: true) != DialogResult.Yes) return;
         _trigPanel.RemoveToken();
@@ -1174,7 +1106,7 @@ public sealed class SettingsDialog : Form
         var note = _trigPermNotices.Record(id, name, allow, outcome);
         var (notice, retry) = _trigPermControls[id];
         notice.Text = note.Text;
-        notice.ForeColor = note.Saved ? Theme.Ok : Theme.Danger;
+        notice.ForeColor = note.Saved ? Theme.OkText : Theme.DangerText;
         retry.AccessibleName = note.RetryName;
         SetShown(retry, !note.Saved);
         LayoutAll();
@@ -1191,7 +1123,7 @@ public sealed class SettingsDialog : Form
 
     /// <summary>What <see cref="WebTriggerPanel"/> works on: this launcher's settings, the token in Credential Manager
     /// and the main window's apply callback.</summary>
-    private sealed class TriggerStore(SettingsDialog d) : IWebTriggerStore
+    private sealed class TriggerStore(SettingsPages d) : IWebTriggerStore
     {
         public bool Enabled { get => d._settings.WebTriggerEnabled; set => d._settings.WebTriggerEnabled = value; }
         public string Bind { get => d._settings.WebTriggerBind; set => d._settings.WebTriggerBind = value; }
@@ -1234,7 +1166,7 @@ public sealed class SettingsDialog : Form
         _trigPanel.Reconcile();   // an Off waiting to be saved is settled once the file shows Off
         var (status, statusProblem) = _extras?.WebTriggerStatus?.Invoke() ?? ("", false);
         var (text, problem) = _trigPanel.Status(status, statusProblem);   // a problem from Save stays in view
-        var color = problem ? Theme.Danger : _settings.WebTriggerEnabled ? Theme.Ok : Theme.Sub(Theme.CurrentDark);
+        var color = problem ? Theme.DangerText : _settings.WebTriggerEnabled ? Theme.OkText : Theme.Sub(Theme.CurrentDark);
         var answering = _extras?.WebTriggerAnswering?.Invoke() ?? "";
         if (text == _trigStatus.Text && color == _trigStatus.ForeColor && answering == _trigAnswering.Text) return;
         ShowTriggerStatus(status, statusProblem);
@@ -1247,17 +1179,17 @@ public sealed class SettingsDialog : Form
         _trigStatus.Text = text;
         _trigAnswering.Text = _extras?.WebTriggerAnswering?.Invoke() ?? "";
         _trigAnswering.ForeColor = Theme.Sub(Theme.CurrentDark);
-        _trigStatus.ForeColor = problem ? Theme.Danger : _settings.WebTriggerEnabled ? Theme.Ok : Theme.Sub(Theme.CurrentDark);
+        _trigStatus.ForeColor = problem ? Theme.DangerText : _settings.WebTriggerEnabled ? Theme.OkText : Theme.Sub(Theme.CurrentDark);
         LayoutAll();
     }
 
     private void UpdateTokenState()
     {
-        bool has = TokenStore.Load() != null;
+        bool has = _host.HasToken();
         _tokenState.Text = WithError(_tokenError, has
             ? "A token is saved in Credential Manager."
             : "No token saved — downloads are disabled until you add one.");
-        _tokenState.ForeColor = _tokenError.Length > 0 ? Theme.Danger : has ? Theme.Ok : Theme.Sub(Theme.CurrentDark);
+        _tokenState.ForeColor = _tokenError.Length > 0 ? Theme.DangerText : has ? Theme.OkText : Theme.Sub(Theme.CurrentDark);
         SetShown(_remove, has);
         UpdateDevChannel();
     }
@@ -1281,9 +1213,9 @@ public sealed class SettingsDialog : Form
         Theme.SetCurrent(dark);
         BackColor = Theme.Bg(dark);
         ForeColor = Theme.Fg(dark);
-        _scroll.BackColor = _content.BackColor = _bar.BackColor = Theme.Bg(dark);
+        _scroll.BackColor = _content.BackColor = Theme.Bg(dark);
         // The panels are the Raised step (their children inherit it); prose inside them carries its own tone.
-        foreach (var s in _left.Concat(_right))
+        foreach (var s in Sections)
         {
             s.Body.BackColor = Theme.Raised(dark);
             foreach (Control c in s.Body.Controls)
@@ -1297,8 +1229,8 @@ public sealed class SettingsDialog : Form
         _serverPassField.ApplyTheme(dark);
         foreach (var field in new[] { _trigBindField, _trigPortField, _trigTokenField }) field.ApplyTheme(dark);
         foreach (var l in _subLabels) l.ForeColor = Theme.Sub(dark);
-        _restoreLocked.ForeColor = Theme.Info;
-        _lockHeld.ForeColor = Theme.Info;
+        _restoreLocked.ForeColor = Theme.InfoText;
+        _lockHeld.ForeColor = Theme.InfoText;
         _stagehandMissing.ForeColor = Theme.Sub(dark);
         _tokenLink.LinkColor = _tokenLink.ActiveLinkColor = _tokenLink.VisitedLinkColor = Theme.Accent;
         HouseDraw.NativeTheme(_scroll, dark);
@@ -1306,7 +1238,7 @@ public sealed class SettingsDialog : Form
         UpdateTokenState();
         UpdateServerState();
         UpdateTriggerState();
-        if (IsHandleCreated) Theme.ApplyTitleBar(this, dark);
+        ThemeExtras(dark);
         Invalidate(true);
     }
 }

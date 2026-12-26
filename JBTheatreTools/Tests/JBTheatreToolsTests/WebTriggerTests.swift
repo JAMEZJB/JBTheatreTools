@@ -247,8 +247,9 @@ final class WebTriggerTests: XCTestCase {
     private func request(_ method: String = "POST", _ path: String, body: String = "{}", headers: [String: String] = [:],
                          contentType: String = "application/json") -> WebTriggerHTTP.Request {
         var h = ["host": "127.0.0.1:42154", "content-type": contentType]
-        for (k, v) in headers { h[k.lowercased()] = v }
         let data = Data(body.utf8)
+        h["content-length"] = String(data.count)
+        for (k, v) in headers { h[k.lowercased()] = v }
         return WebTriggerHTTP.Request(method: method, target: path, headers: h, body: data.count <= WebTriggerContract.maxBody ? data : nil,
                                       length: data.count)
     }
@@ -278,6 +279,36 @@ final class WebTriggerTests: XCTestCase {
         do { let a = await answer(request("POST", "/actions/status/extra")); XCTAssertEqual(a.0, 404) }
         do { let a = await answer(request("POST", "/actions/status", body: "")); XCTAssertEqual(a.0, 200) }   // an empty body reads as {}
         do { let a = await answer(request("POST", "/actions/" + String(repeating: "a", count: 70))); XCTAssertEqual(a.0, 404) }
+    }
+
+    func testARequestWithoutALengthRunsNothing() async {
+        let fake = Fake()
+        guard case .request(let r) = WebTriggerHTTP.parse(Data("POST /actions/show-lock-on HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n".utf8)) else {
+            return XCTFail("not parsed")
+        }
+        let a = await answer(r, fake: fake)
+        XCTAssertEqual(a.0, 400)
+        XCTAssertFalse(fake.lock)
+    }
+
+    /// One other computer can't take every place, and no number of them can take the ones kept for this computer.
+    func testPlacesAreSharedOut() {
+        var p = WebTriggerPlaces()
+        XCTAssertEqual((0..<20).filter { _ in p.enter("10.0.0.2", here: false) }.count, 8)
+        XCTAssertEqual((0..<20).filter { _ in p.enter("10.0.0.3", here: false) }.count, 4)
+        XCTAssertFalse(p.enter("10.0.0.4", here: false))
+        XCTAssertEqual((0..<20).filter { _ in p.enter("127.0.0.1", here: true) }.count, 4)
+        XCTAssertEqual(p.open, 16)
+        p.leave("127.0.0.1", here: true)
+        XCTAssertFalse(p.enter("10.0.0.4", here: false), "that place is this computer's")
+        XCTAssertTrue(p.enter("127.0.0.1", here: true))
+        p.leave("10.0.0.2", here: false)
+        XCTAssertTrue(p.enter("10.0.0.4", here: false))
+        for _ in 0..<7 { p.leave("10.0.0.2", here: false) }
+        for _ in 0..<4 { p.leave("10.0.0.3", here: false); p.leave("127.0.0.1", here: true) }
+        p.leave("10.0.0.4", here: false)
+        XCTAssertEqual(p.open, 0)
+        XCTAssertEqual((0..<20).filter { _ in p.enter("127.0.0.1", here: true) }.count, 16)
     }
 
     func testBrowserShapedRequestsAreRefused() async {

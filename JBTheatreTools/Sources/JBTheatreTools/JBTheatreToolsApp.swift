@@ -11,6 +11,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Set by the app once the model exists: the Dock icon's menu lists what it can open.
     @MainActor weak var state: AppState?
+    @MainActor weak var window: WindowModel?
+
+    /// Quitting with web trigger edits not saved yet asks first. A shut down, restart or log out is never held up, nor is
+    /// the launcher restarting itself after an update.
+    @MainActor func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let window, window.mustAsk, state?.leavingForItself != true, !QuitReason.isSystem(QuitReason.current) else { return .terminateNow }
+        window.askAboutTrigger { NSApp.terminate(nil) }
+        return .terminateCancel
+    }
 
     /// Quick launch from the Dock icon (right-click / long-press): every installed app, the same list as the menu-bar
     /// menu and the Windows tray's Launch submenu.
@@ -47,20 +56,29 @@ struct JBTheatreToolsApp: App {
     /// A plain stored property, NOT `@StateObject`: the App struct lives for the whole process, so the model
     /// needs no SwiftUI ownership — and `@StateObject` would subscribe the App's body to every AppState
     /// publish, re-creating `ContentView` (an `@self` change) and rendering the list a second time per event.
-    private let state = AppState()
+    private let state: AppState
+    private let window: WindowModel
     /// Settings → Quick launch → "Show in the menu bar".
     @AppStorage(AppState.menuBarKey) private var showMenuBar = false
+
+    init() {
+        let state = AppState()
+        self.state = state
+        window = WindowModel(state)
+        NSWindow.allowsAutomaticWindowTabbing = false   // a tab would be a second window (see LauncherCommands)
+    }
 
     var body: some Scene {
         WindowGroup("JB Theatre Tools") {
             ContentView()
                 .environmentObject(state)
                 .environmentObject(state.progressHub)
+                .environmentObject(window)
                 .environment(\.appState, state)
-                .onAppear { appDelegate.state = state }
+                .onAppear { appDelegate.state = state; appDelegate.window = window }
         }
         .windowResizability(.contentSize)
-        .commands { LauncherCommands(state: state, chrome: state.chrome) }
+        .commands { LauncherCommands(state: state, win: window, chrome: state.chrome) }
 
         // The binding writes ONLY on a real change: MenuBarExtra pushes `isInserted` back on every scene update,
         // and a UserDefaults write re-fires every @AppStorage in the window → re-render → scene update → write…

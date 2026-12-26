@@ -5,7 +5,7 @@ namespace JBTheatreTools;
 /// the access reached none. The same on the Mac (<c>EmptyListNotice</c> in EmptyListNotice.swift).</summary>
 public static class EmptyListNotice
 {
-    public const string AllHiddenText = "All apps are hidden. Settings → Show Hidden Apps brings them back.";
+    public const string AllHiddenText = "Every app is hidden. The Hidden page, under Apps, shows them again.";
 
     public enum Kind { None, PassphraseNeeded, BadCredentials, AllHidden, NoAccess }
 

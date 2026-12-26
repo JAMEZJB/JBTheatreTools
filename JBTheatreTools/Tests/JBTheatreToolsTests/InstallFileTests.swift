@@ -361,4 +361,98 @@ final class InstallFileTests: XCTestCase {
         XCTAssertEqual(CLI.exitCode(for: SupportLock.Busy()), 8, "another install is running: retry")
         assertNothingInstalled()
     }
+
+    // MARK: - Install from a File: the window works out the app, edition and version
+
+    private func copied(_ asset: String, comment: String, leaveOut: String? = nil) throws -> URL {
+        for (name, data) in try release(asset, Data("placeholder build".utf8), comment: comment) where name != leaveOut {
+            try data.write(to: usb.appendingPathComponent(name))
+        }
+        return usb.appendingPathComponent(asset)
+    }
+    private func plan(_ file: URL) throws -> InstallFromFile.Plan {
+        try InstallFromFile.plan(file: file, apps: catalog.apps, publicKey: publicKey)
+    }
+    private func refusal(_ file: URL) -> InstallFromFile.Refusal? {
+        do { _ = try plan(file); return nil } catch { return error as? InstallFromFile.Refusal }
+    }
+
+    func testTheWindowReadsTheAppEditionAndVersion() throws {
+        let p = try plan(copied("Duo-Full-macOS.zip", comment: "DuoRepo v1.11.2"))
+        XCTAssertEqual(p.question, "Install Duo (Full) v1.11.2? Its signature is good.")
+        XCTAssertEqual(p.edition, "full")
+        XCTAssertEqual(p.options.positional.first, "duo")
+        XCTAssertEqual(p.options.tag, "v1.11.2")
+        XCTAssertEqual(p.options.edition, "full")
+    }
+
+    /// An app whose releases are dated ("build-20261216") installs from a file too, in the window and by command.
+    func testADatedReleaseInstallsFromAFile() throws {
+        let dated = "build-20261216"
+        for (name, data) in try release("Demo-macOS.zip", try zip("Demo", marker: "dated"), comment: "DemoRepo \(dated)") {
+            try data.write(to: usb.appendingPathComponent(name))
+        }
+        let p = try plan(usb.appendingPathComponent("Demo-macOS.zip"))
+        XCTAssertEqual(p.tag, dated)
+        XCTAssertEqual(p.question, "Install Demo build-20261216? Its signature is good.")
+        XCTAssertEqual(run(tag: dated).code, 0)
+        XCTAssertEqual(installs.installedVersion("demo"), dated)
+    }
+
+    func testTheWindowTakesADevelopmentBuildOnlyWhenTheyAreOn() throws {
+        let file = try copied("Demo-macOS.zip", comment: "DemoRepo v1.2.0-dev.3")
+        XCTAssertEqual(refusal(file), .developmentBuild)
+        XCTAssertEqual(try InstallFromFile.plan(file: file, apps: catalog.apps, allowDev: true, publicKey: publicKey).tag, "v1.2.0-dev.3")
+    }
+
+    func testTheWindowSaysWhatHappensToTheInstalledVersion() throws {
+        let p = try plan(copied("Demo-macOS.zip", comment: "DemoRepo v1.2.0"))
+        XCTAssertEqual(p.effect(installed: nil), "")
+        XCTAssertEqual(p.effect(installed: "v1.1.0"), "It replaces v1.1.0.")
+        XCTAssertEqual(p.effect(installed: "v1.1.0", held: true, ownLock: true), "It replaces v1.1.0. Its own show lock is on. Its updates are held.")
+        XCTAssertEqual(p.effect(installed: "1.2.0"), "v1.2.0 is already installed. This puts it on again.")
+        XCTAssertEqual(p.effect(installed: "v1.3.0"), "v1.3.0 is installed now, which is newer. This goes back.")
+    }
+
+    func testTheSignatureDecidesBetweenTwoAppsWithOneFileName() throws {
+        XCTAssertEqual(try plan(copied("Demo-macOS.zip", comment: "OtherRepo v2.0.0")).appId, "other")
+    }
+
+    func testTheWindowSaysWhichFileIsMissing() throws {
+        let file = try copied("Demo-macOS.zip", comment: "DemoRepo v1.0.0", leaveOut: "SHA256SUMS.minisig")
+        XCTAssertEqual(refusal(file), .missing("SHA256SUMS.minisig", file: "Demo-macOS.zip"))
+        try fm.removeItem(at: usb.appendingPathComponent("SHA256SUMS"))
+        XCTAssertEqual(refusal(file), .missing("SHA256SUMS", file: "Demo-macOS.zip"))
+    }
+
+    func testTheWindowRefusesWhatItCannotVouchFor() throws {
+        // A name no app has, and another system's build.
+        XCTAssertEqual(refusal(usb.appendingPathComponent("Demo-macOS (1).zip")), .unknownName("Demo-macOS (1).zip"))
+        XCTAssertEqual(refusal(usb.appendingPathComponent("WinOnly.exe")), .otherComputer(file: "WinOnly.exe", app: "Win Only"))
+        XCTAssertEqual(refusal(usb.appendingPathComponent("SHA256SUMS.minisig")), .checksums("SHA256SUMS.minisig"))
+        // Signed for an app this file isn't.
+        XCTAssertEqual(refusal(try copied("Demo-macOS.zip", comment: "DuoRepo v1.0.0")), .otherApp(file: "Demo-macOS.zip", app: "Demo"))
+        // A signed comment that names no version.
+        for comment in ["DemoRepo", "DemoRepo v", "DemoRepo 1.0.0", "DemoRepo v1 extra"] {
+            XCTAssertEqual(refusal(try copied("Demo-macOS.zip", comment: comment)), .unreadableComment, comment)
+        }
+        // Changed after it was signed: the file, then the list.
+        let file = try copied("Demo-macOS.zip", comment: "DemoRepo v1.0.0")
+        try Data("changed".utf8).write(to: file)
+        guard case .notTheFile = refusal(file) else { return XCTFail("a changed file must be refused") }
+        try Data("00  Demo-macOS.zip\n".utf8).write(to: usb.appendingPathComponent("SHA256SUMS"))
+        guard case .badSignature = refusal(file) else { return XCTFail("a changed list must be refused") }
+        // Signed by somebody else's key.
+        XCTAssertThrowsError(try InstallFromFile.plan(file: copied("Demo-macOS.zip", comment: "DemoRepo v1.0.0"), apps: catalog.apps)) {
+            guard case .badSignature? = $0 as? InstallFromFile.Refusal else { return XCTFail("\($0)") }
+        }
+    }
+
+    func testTheComputersAnAppCanBeFetchedFor() throws {
+        let demo = try XCTUnwrap(catalog.apps.first { $0.id == "demo" })
+        XCTAssertEqual(OtherComputer.choices(demo, edition: nil).map(\.label), ["Windows (most PCs)", "Windows on Arm", "macOS"])
+        XCTAssertEqual(OtherComputer.choices(demo, edition: nil).map(\.asset), ["Demo-Windows-x64.exe", "Demo-Windows-x64.exe", "Demo-macOS.zip"])
+        let duo = try XCTUnwrap(catalog.apps.first { $0.id == "duo" })
+        XCTAssertEqual(OtherComputer.choices(duo, edition: "full").map(\.asset), ["Duo-Full-macOS.zip"])
+    }
 }

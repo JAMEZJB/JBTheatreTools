@@ -11,9 +11,15 @@ import AppKit
 /// Parity note: `JBTheatreToolsWin/Theme.cs` carries the identical numbers for the WinForms build.
 enum JBTokens {
     /// Builds a colour that resolves light/dark from the drawing appearance.
-    static func dynamic(light: UInt32, dark: UInt32) -> Color {
+    /// `strongLight` / `strongDark` take over when the Mac is set to increase contrast.
+    static func dynamic(light: UInt32, dark: UInt32, strongLight: UInt32? = nil, strongDark: UInt32? = nil) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? ns(dark) : ns(light)
+            switch appearance.bestMatch(from: [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua]) {
+            case .some(.darkAqua): return ns(dark)
+            case .some(.accessibilityHighContrastDarkAqua): return ns(strongDark ?? dark)
+            case .some(.accessibilityHighContrastAqua): return ns(strongLight ?? light)
+            default: return ns(light)
+            }
         })
     }
 
@@ -39,14 +45,14 @@ extension Color {
     /// A step down — wells, segmented-control troughs.
     static let jbSunken = JBTokens.dynamic(light: 0xECEEF1, dark: 0x101215)
     /// Hairline separation (rule: hairlines, not card shadows).
-    static let jbLine = JBTokens.dynamic(light: 0xDCDFE4, dark: 0x2C3138)
+    static let jbLine = JBTokens.dynamic(light: 0xDCDFE4, dark: 0x2C3138, strongLight: 0x5F6670, strongDark: 0x9AA1AB)
     /// A stronger hairline — control borders, hovered tiles.
-    static let jbLineStrong = JBTokens.dynamic(light: 0xC6CAD2, dark: 0x3A4048)
+    static let jbLineStrong = JBTokens.dynamic(light: 0xC6CAD2, dark: 0x3A4048, strongLight: 0x5F6670, strongDark: 0x9AA1AB)
 
     // ── text ───────────────────────────────────────────────────────────────────────────────────────
     static let jbText = JBTokens.dynamic(light: 0x16181C, dark: 0xE8EAEE)
-    static let jbText2 = JBTokens.dynamic(light: 0x5F6670, dark: 0x9AA1AB)
-    static let jbText3 = JBTokens.dynamic(light: 0x676E78, dark: 0x868D97)   // kit v2.2.1 --text-3 (4.5:1)
+    static let jbText2 = JBTokens.dynamic(light: 0x5F6670, dark: 0x9AA1AB, strongLight: 0x3E444D, strongDark: 0xC3C8D0)
+    static let jbText3 = JBTokens.dynamic(light: 0x676E78, dark: 0x868D97, strongLight: 0x3E444D, strongDark: 0xC3C8D0)   // kit v2.2.1 --text-3 (4.5:1)
 
     // ── identity + semantics ──────────────────────────────────────────────────────────────────────
     /// Suite accent: purple #AF52DE light / #C77BF0 dark. Reserved for identity, the primary action,
@@ -62,6 +68,16 @@ extension Color {
     static let jbWarn = JBTokens.dynamic(light: 0xC2610B, dark: 0xF0883E)
     static let jbDanger = JBTokens.dynamic(light: 0xD3312B, dark: 0xF85149)
     static let jbInfo = JBTokens.dynamic(light: 0x1F6FD6, dark: 0x58A6FF)
+
+    // ── words in a status colour ──────────────────────────────────────────────────────────────────
+    // The colours above are for dots, borders and fills; as small words on their own pale ground they are too light to
+    // read. These are the same hues for text only (4.5:1 or better on a pill and on a panel).
+    static let jbOkText = JBTokens.dynamic(light: 0x147236, dark: 0x3FB950)
+    static let jbWarnText = JBTokens.dynamic(light: 0xA04E07, dark: 0xF0883E)
+    static let jbDangerText = JBTokens.dynamic(light: 0xBE2620, dark: 0xFF6B63)
+    static let jbAccentText = JBTokens.dynamic(light: 0x8A35B8, dark: 0xC77BF0)
+    static let jbSlateText = JBTokens.dynamic(light: 0x526376, dark: 0x93A5B9)
+    static let jbInfoText = JBTokens.dynamic(light: 0x1B62BE, dark: 0x58A6FF)
 
     // ── derived ────────────────────────────────────────────────────────────────────────────────────
     /// Fill behind a hovered row: a sunken step in light, a raised step in dark.
@@ -200,6 +216,10 @@ struct JBSegmented<ID: Hashable>: View {
     let segments: [Segment]
     @Binding var selection: ID
     var compact = false
+    /// What the choice is about, read out before the segments.
+    var name: String? = nil
+    /// Each segment is a button the keyboard can reach. Not in a row or tile: the apps are one Tab stop.
+    var reachable = false
 
     @Environment(\.isEnabled) private var enabled
 
@@ -207,24 +227,15 @@ struct JBSegmented<ID: Hashable>: View {
         HStack(spacing: 2) {
             ForEach(segments) { seg in
                 let selected = seg.id == selection
-                HStack(spacing: 3) {
-                    if let s = seg.symbol { Image(systemName: s).font(.system(size: compact ? 9 : 11, weight: .medium)) }
-                    if let l = seg.label { Text(l).font(.system(size: compact ? 10 : 11, weight: .medium)) }
+                Group {
+                    if reachable { Button { if !selected { selection = seg.id } } label: { draw(seg, selected) }.buttonStyle(.plain) }
+                    else { draw(seg, selected).onTapGesture { if !selected { selection = seg.id } } }
                 }
-                .foregroundStyle(selected ? Color.jbText : Color.jbText2)
-                .padding(.horizontal, compact ? 7 : 9)
-                .padding(.vertical, compact ? 2 : 3)
-                .background(
-                    RoundedRectangle(cornerRadius: JBRadius.ctl - 2, style: .continuous)
-                        .fill(selected ? Color.jbSurface : Color.clear)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: JBRadius.ctl - 2, style: .continuous)
-                        .strokeBorder(selected ? Color.jbLineStrong : Color.clear)
-                )
-                .contentShape(Rectangle())
-                .onTapGesture { if !selected { selection = seg.id } }
                 .help(seg.help ?? "")
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(seg.label ?? seg.help ?? "")
+                .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+                .accessibilityAction { if !selected { selection = seg.id } }
             }
         }
         .padding(2)
@@ -232,6 +243,27 @@ struct JBSegmented<ID: Hashable>: View {
         .overlay(RoundedRectangle(cornerRadius: JBRadius.ctl, style: .continuous).strokeBorder(Color.jbLine))
         .opacity(enabled ? 1 : 0.45)
         .allowsHitTesting(enabled)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(name ?? "")
+    }
+
+    private func draw(_ seg: Segment, _ selected: Bool) -> some View {
+        HStack(spacing: 3) {
+            if let s = seg.symbol { Image(systemName: s).font(.system(size: compact ? 9 : 11, weight: .medium)) }
+            if let l = seg.label { Text(l).font(.system(size: compact ? 10 : 11, weight: .medium)) }
+        }
+        .foregroundStyle(selected ? Color.jbText : Color.jbText2)
+        .padding(.horizontal, compact ? 7 : 9)
+        .padding(.vertical, compact ? 2 : 3)
+        .background(
+            RoundedRectangle(cornerRadius: JBRadius.ctl - 2, style: .continuous)
+                .fill(selected ? Color.jbSurface : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: JBRadius.ctl - 2, style: .continuous)
+                .strokeBorder(selected ? Color.jbLineStrong : Color.clear)
+        )
+        .contentShape(Rectangle())
     }
 }
 

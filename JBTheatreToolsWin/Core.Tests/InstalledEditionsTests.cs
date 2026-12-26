@@ -44,7 +44,7 @@ public class InstalledEditionsTests
     public void TheWindowUsesTheOneEnumeration()
     {
         var win = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
-        var main = CSharpSource.Read(Path.Combine(win, "MainForm.cs"));
+        var main = CSharpSource.Window(win);
         Assert.True(main.Contains("if (AnyEditionInstalled(app)) _eligible.Add(app.Id);"));
         Assert.True(main.Contains("if (AnyEditionInstalled(r.App)) _eligible.Add(r.App.Id);"));
         Assert.True(main.Contains("if (AnyEditionInstalled(row.App) || accessible) _eligible.Add(row.App.Id);"));

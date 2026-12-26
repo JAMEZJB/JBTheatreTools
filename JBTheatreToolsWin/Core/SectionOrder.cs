@@ -30,4 +30,16 @@ public static class SectionOrder
         (next[i], next[j]) = (next[j], next[i]);
         return ApplyVisibleOrder(full, next);
     }
+
+    /// <summary>The full order after dropping <paramref name="key"/> into the gap before the visible section at
+    /// <paramref name="gap"/> (0 = above the first; the count = below the last), or null when that is where it already is.</summary>
+    public static List<string>? MoveTo(IReadOnlyList<string> full, IReadOnlyList<string> visible, string key, int gap)
+    {
+        var next = visible.ToList();
+        int from = next.IndexOf(key);
+        if (from < 0 || gap < 0 || gap > next.Count || gap == from || gap == from + 1) return null;
+        next.RemoveAt(from);
+        next.Insert(gap > from ? gap - 1 : gap, key);
+        return ApplyVisibleOrder(full, next);
+    }
 }

@@ -486,7 +486,7 @@ final class RestoreAllModelTests: XCTestCase {
         }
         // Both phases: the field, the reason, Check Again and the button, each by the screen's answer.
         for hook in ["if screen.passphraseField { passphraseField }",
-                     "if let note = screen.note { Text(note).font(JBFont.small).foregroundStyle(Color.jbInfo) }",
+                     "if let note = screen.note { Text(note).font(JBFont.small).foregroundStyle(Color.jbInfoText) }",
                      "if screen.checkAgain { Button(\"Check Again\") { checkAgain() }.buttonStyle(.jbSecondary) }",
                      ".disabled(!screen.actionEnabled)"] {
             XCTAssertEqual(sheet.components(separatedBy: hook).count - 1, 2, "both phases: \(hook)")

@@ -319,13 +319,16 @@ final class InstallLockTests: XCTestCase {
     /// Rows, the row menu, Update All / Download All, Import Setup and Restore are off while installs are locked (show lock
     /// or a damaged claude.json), as they are under show lock.
     func testTheWindowsButtonsFollowInstallsLocked() throws {
-        let content = try SwiftSource.read("ContentView.swift")
-        XCTAssertEqual(content.count(of: "locked: state.installsLocked"), 2, "the list rows and the grid tiles")
-        XCTAssertEqual(content.count(of: ".disabled(state.installsLocked || row.busy)"), 4, "Intel, versions, roll back, uninstall")
-        XCTAssertEqual(content.count(of: "state.showLock || row.busy"), 0)
-        XCTAssertTrue(content.contains("state.hasCredentials && !state.installsLocked && !state.batchRunning"))
-        XCTAssertTrue(content.contains("state.hasVisibleRows, state.hasCredentials, !state.installsLocked,"))
-        XCTAssertTrue(content.contains(".disabled(state.installsLocked || state.batchRunning)"), "Import Setup")
+        let apps = try SwiftSource.read("AppsPage.swift")
+        XCTAssertEqual(apps.count(of: "locked: state.installsLocked || state.isAppLocked("), 2, "the list rows and the grid tiles")
+        let menu = try SwiftSource.read("AppMenu.swift")
+        XCTAssertTrue(menu.contains("let id = row.id, locked = state.installsLocked, appLocked = state.isAppLocked(id)"))
+        XCTAssertEqual(menu.count(of: "!(locked || row.busy)"), 5, "the other edition's update, Intel, versions, roll back, uninstall")
+        XCTAssertEqual(menu.count(of: "state.showLock"), 0)
+        XCTAssertTrue(try SwiftSource.read("AppState.swift").contains("hasCredentials && !installsLocked && !batchRunning && !checking && updatesAvailable > 0"))
+        XCTAssertTrue(try SwiftSource.read("TopBar.swift").contains("state.hasVisibleRows, state.hasCredentials, !state.installsLocked,"))
+        XCTAssertEqual(try SwiftSource.read("Pages.swift").count(of: ".disabled(state.fileInstallsWait)"), 2, "Import Setup, Install from a File")
+        XCTAssertTrue(try SwiftSource.read("AppStateWindow.swift").contains("var fileInstallsWait: Bool { installsLocked || batchRunning || launcherDownloading }"))
         XCTAssertTrue(try SwiftSource.read("SettingsView.swift").contains(".disabled(state.installsLocked || state.batchRunning || openingBackup)"))
     }
 

@@ -93,7 +93,8 @@ public static partial class Cli
         var slot = app.InstallKey(variant);
         var appName = app.Name + app.VariantSuffix(variant);
         if (string.IsNullOrWhiteSpace(tag)) return Fail(ExitCode.Usage, "--install-file needs --tag (the release the file came from, e.g. v1.16.2).");
-        var tagName = tag.StartsWith('v') ? tag : "v" + tag;
+        // "1.2.0" is v1.2.0. A dated release ("build-20261216") is signed under its own name, with no v in front.
+        var tagName = VersionCompare.Display(tag);
         var file = Path.GetFullPath(positional[1]);
         if (!File.Exists(file)) return Fail(ExitCode.NotFound, $"no file at {file}.");
         var assetName = app.WindowsAsset(variant, _x64Slots);

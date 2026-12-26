@@ -35,7 +35,7 @@ public static class DownloadAccess
 
     /// <summary>Settings → Download access, download server, passphrase saved.</summary>
     public const string ServerPassphraseSaved =
-        "Passphrase saved. Development builds are available: switch them on under Updates.";
+        "Passphrase saved. Development builds are available: switch them on under Update checks.";
 
     public static bool IsServer(string? authMode) => authMode == "server";
 

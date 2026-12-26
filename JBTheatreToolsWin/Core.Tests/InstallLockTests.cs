@@ -267,7 +267,7 @@ public sealed class InstallLockTests : IDisposable
     [Fact]
     public void TheWindowsGuardsReadTheFileAtTheAction()
     {
-        var form = Source("MainForm.cs");
+        var form = CSharpSource.Window(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!);
         var blocked = form.Member("private bool BlockedByLock(string what)")!;
         Assert.True(blocked.Contains("switch (InstallLockReason())"));
         foreach (var reason in new[] { "ShowLock", "Damaged", "Busy" })
@@ -280,7 +280,7 @@ public sealed class InstallLockTests : IDisposable
             Assert.True(form.Contains($"BlockedByLock({path})"), path);
         var dialogs = Source("BackupDialogs.cs");
         Assert.True(dialogs.Contains("if (_locked() != null)") || dialogs.Contains("if (_locked() is { } why)"), "the restore re-checks at Restore");
-        var settings = Source("SettingsDialog.cs");
+        var settings = CSharpSource.Pages(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!);
         Assert.True(settings.Contains("private bool RestoreLocked => _settings.ShowLock || _extras?.ClaudeSettingsDamaged?.Invoke() == true;"));
         Assert.True(settings.Contains("_restoreAll.Enabled = _extras?.RestoreAll != null && !RestoreLocked;"));
         Assert.True(form.Contains("ClaudeSettingsDamaged: () => InstallLock.Check(false) is InstallLock.Reason.Damaged or InstallLock.Reason.Busy"));   // busy waits too
@@ -291,7 +291,7 @@ public sealed class InstallLockTests : IDisposable
     [Fact]
     public void TheInstallRunsTheStepsWithTheFreshRead()
     {
-        var core = Source("MainForm.cs").Member("private async Task<Exception?> InstallDownloadedCoreAsync(Downloaded d, bool interactive)")!;
+        var core = CSharpSource.Window(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!).Member("private async Task<Exception?> InstallDownloadedCoreAsync(Downloaded d, bool interactive)")!;
         int steps = core.IndexOf("step = await InstallSteps.AfterVerifyAsync(");
         Assert.True(core.Contains("InstallSteps.AfterVerifyAsync(InstallSteps.BlockedFor(() => BlockedByLock(what), d.Tag == null, () => AppLockedNow(row.App.Id)),"),
             "BlockedFor is the argument the steps run, so they read the app's own show lock too, for an update to the latest");   // BlockedFor is the argument the steps run, so they read the app's own show lock too, for an update to the latest
@@ -309,7 +309,7 @@ public sealed class InstallLockTests : IDisposable
     [Fact]
     public void TurnOffReadsTheLockAfterTheQuestion()
     {
-        var form = Source("MainForm.cs");
+        var form = CSharpSource.Window(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!);
         var request = form.Member("private void RequestShowLock(bool on)")!;
         Assert.StartsWith(CSharpSource.Parse("{ if (on) _offQuestion.LockOnAsked();").Code, request.Code);
         Assert.True(request.Contains("if (!on && !_offQuestion.Ask(() => Locked, () => DialogKit.ConfirmTurnOffShowLock(this)))"));
@@ -324,7 +324,7 @@ public sealed class InstallLockTests : IDisposable
     [Fact]
     public void TheLaunchersOwnUpdateReadsTheLockAgainBeforeTheSwap()
     {
-        var update = Source("MainForm.cs").Member("private async Task UpdateLauncherAsync(string? expectedTag = null)")!;
+        var update = CSharpSource.Window(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!).Member("private async Task UpdateLauncherAsync(string? expectedTag = null)")!;
         int before = update.IndexOf("if (InstallLock.Message(InstallLockReason(), \"Show lock is on — turn it off to update JB Theatre Tools.\") is { } refused)");
         int download = update.IndexOf("var staged = await LauncherUpdate.DownloadAsync(");
         int again = update.IndexOf("if (InstallLock.Message(InstallLockReason(), \"Show lock is on — turn it off to update JB Theatre Tools.\") is { } refusedNow)");
@@ -355,12 +355,16 @@ public sealed class InstallLockTests : IDisposable
     [Fact]
     public void TheWindowsButtonsFollowInstallsLocked()
     {
-        var form = Source("MainForm.cs");
+        var form = CSharpSource.Window(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!);
         Assert.Equal(2, form.All("SetLocked(InstallsLocked)").Count());
         Assert.Empty(form.All("SetLocked(Locked)"));
         Assert.Empty(form.All("SetLocked(_settings.ShowLock)"));
         Assert.True(form.Contains("|| (!InstallsLocked && _rows.Any(WouldShow)"));
-        Assert.True(form.Contains("new ToolStripMenuItem(\"Import setup…\") { Enabled = !InstallsLocked && !_batchRunning };"));
+        Assert.True(form.Contains("InstallsLocked = () => InstallsLocked,"));
+        Assert.True(form.Contains("BatchRunning = () => _batchRunning,"));
+        var pages = CSharpSource.Pages(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!);
+        Assert.True(pages.Contains("_importSetup.Enabled = !_host.InstallsLocked() && !_host.BatchRunning();"));
+        Assert.True(pages.Contains("_installFromFile.Enabled = !_host.InstallsLocked();"));
         Assert.True(form.Contains("if (!InstallsLocked && !_batchRunning && UpdatesAvailable() > 0) _ = UpdateAllAsync();"));
     }
 }

@@ -40,6 +40,12 @@ public sealed class AppSettings
     public string WebTriggerBind { get; set; } = WebTriggerContract.DefaultBind;
     public int WebTriggerPort { get; set; } = WebTriggerContract.DefaultPort;
     public List<string> WebTriggerApps { get; set; } = new();
+    // The sidebar as the person left it. These belong to this window, so they are not in the settings backup or the setup file.
+    public bool SidebarOpen { get; set; } = true;
+    public bool SidebarAppsOpen { get; set; } = true;
+    public bool SidebarComputerOpen { get; set; } = true;
+    public bool SidebarSectionsOpen { get; set; } = true;
+    public bool SidebarSettingsOpen { get; set; } = true;
     public string ServerUrl { get; set; } = "";           // user-INVISIBLE relay-URL override (settings.json only, no UI); normally
                                                           // empty — the URL comes from the catalog's downloadServer
 

@@ -30,6 +30,8 @@ enum FetchOutcome: Sendable {
     /// The download server (or GitHub) is busy: the friendly line (`ServerBusy`). A row's error, like `error`; a
     /// scheduled check stops its pass on it.
     case busy(String)
+    /// This computer has no internet: one banner for the window when every app says so, else that row's error.
+    case offline(String)
 
     /// A failed check's outcome. Only a refused credential (`unauthorized`) and the server's "needs the passphrase"
     /// raise the window's one global message; anything else (a 404 hides the row, a 429 or 503 is that row's error)
@@ -41,6 +43,7 @@ enum FetchOutcome: Sendable {
         case GitHubError.needsPassphrase: return .needsPassphrase
         case GitHubError.noRelease: return .noRelease
         case GitHubError.busy(let message): return .busy(message)
+        case _ where OfflineBanner.isOffline(error): return .offline(error.localizedDescription)
         default: return .error(error.localizedDescription)
         }
     }
@@ -54,20 +57,20 @@ enum FetchOutcome: Sendable {
     }
 }
 
-/// The one secondary sheet the launcher shows at a time (release notes, an app's details, the activity history,
-/// a setup-file preview) — a single `.sheet(item:)` in ContentView presents whichever is set.
+/// The one secondary sheet the launcher shows at a time (release notes, an app's details, a setup-file preview,
+/// a download for another computer) — a single `.sheet(item:)` in ContentView presents whichever is set.
 enum LauncherSheet: Identifiable {
     case notes(NotesModel)
     case details(String)                 // row id
-    case activity([ActivityEvent])
     case importPreview(ImportPreviewModel)
+    case otherComputer(String?)          // row id to start on
 
     var id: String {
         switch self {
         case .notes: return "notes"
         case .details(let id): return "details-\(id)"
-        case .activity: return "activity"
         case .importPreview: return "import"
+        case .otherComputer: return "other-computer"
         }
     }
 }
@@ -157,7 +160,24 @@ final class AppState: ObservableObject {
         /// call `latest(from:)` per render (the header's update/download counts, slot checks) reads this instead —
         /// re-sorting 21 release lists on every render was a hidden per-frame cost.
         @Published var latestRelease: ReleaseInfo?
-        @Published var status: Status = .unknown { didSet { if status != .checking { settledStatus = status } } }
+        @Published var status: Status = .unknown { didSet { if status != .checking { beforeOpenFailed = nil; settledStatus = status } } }
+        /// What the row said before opening the app failed; nil unless the error shown is about opening it. Such an error is
+        /// answered by opening it again, never by installing it.
+        @Published private(set) var beforeOpenFailed: Status?
+        func openFailed(_ reason: String) {
+            let before = beforeOpenFailed ?? settledStatus
+            status = .error(reason)
+            beforeOpenFailed = before
+        }
+        /// Opening it is being tried again: the row goes back to what it said.
+        func openingAgain() { if let before = beforeOpenFailed { status = before } }
+        /// A check that learned nothing: back to what the row said, and an app that didn't open is still only that.
+        func checkedNothing() {
+            guard status == .checking else { return }
+            let before = beforeOpenFailed
+            status = settledStatus
+            beforeOpenFailed = before
+        }
         /// The last status that wasn't "Checking…". Visibility and the status filter use it while a check runs, so
         /// a refresh neither empties a filtered list nor flashes rows out of the list and back in.
         private(set) var settledStatus: Status = .unknown
@@ -171,6 +191,8 @@ final class AppState: ObservableObject {
         /// download — say an automatic update on slow venue Wi-Fi — never stops the operator opening the app.
         @Published var installing: Bool = false
         var installingCount: Int = 0
+        /// "Opening…" since it was pressed: the edition's name when it isn't the one shown, "" for the one shown.
+        @Published var opening: String?
         /// The installed app's self-declared bundle name (kept for diagnostics only — NOT shown; see displayName).
         @Published var resolvedName: String?
         /// Suffix for the selected non-default variant (e.g. " (Full)"), appended to the curated name so a Full
@@ -243,11 +265,41 @@ final class AppState: ObservableObject {
     }
     /// Per-download progress, published separately so ticks never re-render the list (see `ProgressHub`).
     let progressHub = ProgressHub()
-    @Published var hasToken: Bool = TokenStore.exists()
+    @Published var hasToken = false
     /// True when the built-in download server is configured and a passphrase is saved. (Set in init,
     /// after the catalog — which carries the server URL — has loaded.)
     @Published var hasServerAuth: Bool = false
+    /// The app list itself couldn't be loaded: the one message that takes the list's place.
     @Published var globalError: String?
+    /// The saved passphrase or token was refused at the last check: a banner, with the list still under it.
+    @Published var accessRefused: String?
+    /// The last check found no internet for any app: one banner, and every row stays as it was.
+    @Published var offline = false
+    /// When a check last worked: at least one app answered. (`lastCheck` below also counts failed ones, so a failing
+    /// check isn't repeated every minute.)
+    @Published private(set) var lastWorked: Date?
+    /// The one message at the bottom of the window, and a number that changes with every new one.
+    @Published private(set) var message: BottomMessage?
+    @Published private(set) var messageSerial = 0
+    /// The app the keyboard should go to (one brought back, or one a message's button went to), taken by the page.
+    @Published var focusApp: String?
+    /// Reads changes out (VoiceOver). Tests replace its `post`.
+    let announcer = Announcer()
+    /// The apps hidden since the launcher started, the last one last: Edit > Undo takes them back. Not the window's own
+    /// undo, which its text boxes use for typing.
+    private var hides: [String] = []
+    /// Which editions are opening, by install slot (`Row.opening` shows it).
+    var openingTracker = OpeningTracker()
+    var openingTimer: Task<Void, Never>?
+    var openingObserver: NSObjectProtocol?
+    /// Drawn from made-up apps, for tests: nothing is read from or written to this Mac.
+    let isPreview: Bool
+    /// The launcher is quitting to restart as a new copy of itself: nothing may hold that up.
+    private(set) var leavingForItself = false
+    /// The new launcher is starting and this one is about to step aside: nothing typed now would be kept.
+    @Published private(set) var handingOver = false
+    /// Something typed in the window isn't saved yet (`WindowModel.mustAsk`): the launcher doesn't restart itself over it.
+    var unsavedEdits: () -> Bool = { false }
     /// Set to the latest tag when a newer launcher release exists (drives the in-app banner).
     @Published var launcherUpdateAvailable: String?
     @Published var launcherDownloading = false
@@ -293,6 +345,9 @@ final class AppState: ObservableObject {
     /// Stop pressed during a batch: finish the slot that's installing, start nothing more.
     /// Stop was pressed: the header shows "Stopping…" until the app that's installing finishes.
     @Published private(set) var batchStopRequested = false
+    /// Where the running batch is, for the top bar.
+    struct BatchProgress: Equatable { var at: Int; var total: Int; var name: String; var verb: BatchSummary.Verb }
+    @Published private(set) var batchProgress: BatchProgress?
     /** A check was asked for while one was running (e.g. a new passphrase saved mid-check): run one more after it. */
     private var refreshRequested = false
     /** The rows of the running batch — what Stop cancels (never a separate install started from a row). */
@@ -309,6 +364,8 @@ final class AppState: ObservableObject {
     /// Set when someone asks for a visible check while a quiet one runs (see `refreshAll`).
     private var nextRefreshVisible = false
     private(set) var isRefreshing = false
+    /// A check is running, for the words that say so.
+    @Published private(set) var checking = false
     /// When the last check ran (the "While open, check every…" scheduler's clock).
     private var lastCheck: Date?
     private var scheduler: Task<Void, Never>?
@@ -341,7 +398,9 @@ final class AppState: ObservableObject {
     /// Per-machine category section order — overrides the catalog order once the user drags a section.
     /// Empty until the user reorders; categories not in it fall back to catalog order, then alphabetical.
     private var categoryOrder: [String] = []
-    private var explainerContinuation: CheckedContinuation<Void, Never>?
+    private var explainerWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Once a run is enough: it says what macOS will ask, and macOS asks once.
+    private(set) var keychainExplained = false
     private static let codeIDKey = "theatre.lastKeychainCodeID"
     private static let appOrderKey = "theatre.appOrder"
     private static let pinnedKey = "theatre.pinnedApps"
@@ -357,6 +416,8 @@ final class AppState: ObservableObject {
     private var devTap: AnyCancellable?
     private var activationObserver: NSObjectProtocol?
     init() {
+        isPreview = false
+        hasToken = TokenStore.exists()
         if ProcessInfo.processInfo.environment["JBTT_LOOP_WATCH"] == "1" {
             devTap = objectWillChange.sink { LoopWatch.mark("AppState.willChange") }
         }
@@ -432,6 +493,34 @@ final class AppState: ObservableObject {
         // The Dashboard web trigger listens in the launcher's own process (never a command-line run), and only when on.
         // It lives with the process, not the window: with "keep running" the window can close and buttons still work.
         Task { [weak self] in await self?.startWebTriggerIfEnabled() }
+    }
+
+    /// A window drawn from made-up apps (tests): no Keychain, no settings file, no catalog, no listener, no network.
+    init(previewRows: [Row], categories: [String]) {
+        isPreview = true
+        showLock = false
+        rows = previewRows
+        catalogOrder = previewRows.map(\.id)
+        catalogCategories = categories
+        hasRefreshed = true
+        serverBase = "http://127.0.0.1:9"
+        lastWorked = Date()
+        for row in previewRows where row.app.hasVariants { variantSelection[row.id] = row.app.variants?.first?.id }
+    }
+
+    /// Sets what a preview shows; only on a preview.
+    func preview(checking: Bool = false, showLock: Bool? = nil, held: Set<String>? = nil, lockedApps: Set<String>? = nil, lastWorked: Date?? = nil,
+                 batch: BatchProgress? = nil, offline: Bool = false, accessRefused: String? = nil) {
+        guard isPreview else { return }
+        self.checking = checking
+        self.offline = offline
+        self.accessRefused = accessRefused
+        if let showLock { self.showLock = showLock }
+        if let held { heldIds = held }
+        if let lockedApps { appLocks = AppShowLockWrites.Locks(apps: lockedApps) }
+        if let lastWorked { self.lastWorked = lastWorked }
+        if let batch { batchRunning = true; batchProgress = batch }
+        bumpRows()
     }
 
     // MARK: - Auth mode
@@ -581,6 +670,7 @@ final class AppState: ObservableObject {
 
     private func resetRowsUnchecked() {
         hasRefreshed = false
+        accessRefused = nil   // it was about the credential that has gone
         for i in rows.indices {
             // Keep installed apps visible & launchable; everything else reverts to "unchecked".
             rows[i].status = rows[i].installed != nil ? .installed : .unknown
@@ -635,6 +725,7 @@ final class AppState: ObservableObject {
     /// running build differs from the one that last accessed it (i.e. an update — so macOS WILL
     /// prompt), shows the explainer first and waits for the user to acknowledge it.
     func ensureKeychainExplained() async {
+        guard !keychainExplained else { return }
         switch Self.authMode {
         case .token:
             guard TokenStore.cachedToken == nil else { return }    // already read → no prompt coming
@@ -646,8 +737,13 @@ final class AppState: ObservableObject {
         }
         let last = UserDefaults.standard.string(forKey: Self.codeIDKey)
         guard last != CodeIdentity.current() else { return }  // same build → OS won't prompt
+        await explainKeychain()
+    }
+
+    /// Shows the explainer and waits until it is closed; everything that waits goes on together.
+    func explainKeychain() async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            explainerContinuation = cont
+            explainerWaiters.append(cont)
             showKeychainExplainer = true
         }
     }
@@ -655,8 +751,11 @@ final class AppState: ObservableObject {
     /// Invoked when the user dismisses/acknowledges the explainer — resumes the waiting flow.
     func acknowledgeKeychainExplainer() {
         showKeychainExplainer = false
-        explainerContinuation?.resume()
-        explainerContinuation = nil
+        guard !explainerWaiters.isEmpty else { return }
+        keychainExplained = true
+        let waiting = explainerWaiters
+        explainerWaiters = []
+        waiting.forEach { $0.resume() }
     }
 
     // MARK: - Refresh
@@ -675,6 +774,7 @@ final class AppState: ObservableObject {
             return
         }
         isRefreshing = true
+        checking = true
         var visible = !quiet
         repeat {
             refreshRequested = false
@@ -683,6 +783,7 @@ final class AppState: ObservableObject {
             visible = nextRefreshVisible
         } while refreshRequested
         isRefreshing = false
+        checking = false
     }
 
     private func refreshOnce(quiet: Bool = false) async {
@@ -695,6 +796,9 @@ final class AppState: ObservableObject {
         // Clear a stale network/credential error from a previous run (but keep a catalog-load error,
         // which leaves `rows` empty).
         if !rows.isEmpty { globalError = nil }
+        if !quiet { announcer.say("Checking for updates") }
+        var offlineRows: [(id: String, message: String)] = []
+        var worked = false, refused = false, answers = 0
 
         // Mark every row "checking" in a SINGLE publish — mutate a local copy and assign `rows` once — so we
         // don't re-render the whole list 20× just to show the spinners (that churn was the boot-time lag).
@@ -726,6 +830,13 @@ final class AppState: ObservableObject {
             }
             for await (id, outcome) in group {
                 if skipRest { continue }   // asked before the busy answer came back: the row stays as it was
+                answers += 1
+                switch outcome {
+                case .offline(let message): offlineRows.append((id, message))
+                case .releases, .noAccess, .noRelease: worked = true
+                case .unauthorized, .needsPassphrase: refused = true
+                case .error, .busy: break
+                }
                 applyRefreshOutcome(id: id, outcome: outcome, quiet: quiet)
                 if quiet, case .busy = outcome {
                     skipRest = true
@@ -745,8 +856,22 @@ final class AppState: ObservableObject {
             WhatsNewNotes.cache(data)
             AppLog.shared.log("what's-new: applied \(notes.notes.count) relay line(s)")
         }
+        // No internet at all: one banner, and each row goes back to what it showed. Some answered: the others say why
+        // they didn't, on their own row.
+        let nowOffline = OfflineBanner.raised(offlineRows.map { _ in true } + Array(repeating: false, count: answers - offlineRows.count))
+        for (id, message) in offlineRows {
+            update(id) { row in
+                if nowOffline || quiet { row.checkedNothing() }
+                else { row.status = .error(message) }
+            }
+        }
+        if offline != nowOffline { offline = nowOffline }
+        if !refused, !nowOffline, accessRefused != nil { accessRefused = nil }
+        if worked { lastWorked = Date() }
         hasRefreshed = true
         lastCheck = Date()
+        bumpRows()
+        sayCheckEnded(quiet: quiet, refused: refused)
         afterCheck()
     }
 
@@ -790,15 +915,13 @@ final class AppState: ObservableObject {
             // The credential itself is bad — surface one clear message instead of N broken rows. The cached releases
             // go too, so nothing (e.g. automatic updates) keeps acting on data this credential can no longer reach.
             update(id) { $0.status = .noAccess; $0.releases = []; $0.latestRelease = nil; $0.latest = nil; $0.latestAssetId = nil }
-            globalError = Self.authMode == .token
-                ? "Your GitHub token is invalid or expired. Open Settings to paste a new one."
-                : "The download server rejected the passphrase. Check it in Settings."
+            accessRefused = AccessWords.refused(Self.authMode)
             AppLog.shared.log("refresh: credentials rejected (\(Self.authMode.rawValue) mode)")
         case .needsPassphrase:
             // The download server wouldn't serve this without the passphrase (a server that serves nothing
             // without one). One clear message, the same as for a refused credential.
             update(id) { $0.status = .noAccess; $0.releases = []; $0.latestRelease = nil; $0.latest = nil; $0.latestAssetId = nil }
-            globalError = GitHubError.needsPassphrase.errorDescription
+            accessRefused = GitHubError.needsPassphrase.errorDescription
             AppLog.shared.log("refresh: the download server needs the passphrase for \(id)")
         case .noRelease:
             AppLog.shared.debug("refresh", "\(id): the repository has no published release yet")
@@ -806,6 +929,9 @@ final class AppState: ObservableObject {
         case .error(let msg), .busy(let msg):
             if !quiet { update(id) { $0.status = .error(msg) } }
             AppLog.shared.log("refresh \(id) error\(quiet ? " (scheduled check — row left as it was)" : ""): \(msg)")
+        case .offline(let msg):
+            // Settled once every app has answered (`refreshOnce`).
+            AppLog.shared.log("refresh \(id): no internet connection (\(msg))")
         }
     }
 
@@ -878,6 +1004,8 @@ final class AppState: ObservableObject {
         let label: String
         /// The tag an update would install (nil: current, held, locked or no build here).
         let updateTag: String?
+        /// A newer tag than the installed one, also while a lock keeps it from being offered.
+        var newerTag: String? = nil
         var id: String { variant ?? "" }
     }
 
@@ -886,14 +1014,14 @@ final class AppState: ObservableObject {
         InstalledEditions.others(row.app.variants?.map(\.id), chosen: selectedVariantId(row.app),
                                  isInstalled: { InstallManager.shared.installedVersion(row.app.installKey(variantId: $0)) != nil })
             .map { vid in
-                var tag: String?
+                var newer: String?
                 if let name = row.app.macAssetName(variantId: vid),
                    let latest = Self.latest(from: row.releases, for: name),
                    latest.assets.contains(where: { $0.name == name }),
                    let installed = InstallManager.shared.installedVersion(row.app.installKey(variantId: vid)),
-                   !isHeld(row.app.id), !isAppLocked(row.app.id),
-                   Self.versionIsNewer(latest.tagName, than: installed) { tag = latest.tagName }
-                return OtherEdition(variant: vid, label: row.app.variantLabel(vid) ?? vid ?? "", updateTag: tag)
+                   Self.versionIsNewer(latest.tagName, than: installed) { newer = latest.tagName }
+                let offered = !isHeld(row.app.id) && !isAppLocked(row.app.id)
+                return OtherEdition(variant: vid, label: row.app.variantLabel(vid) ?? vid ?? "", updateTag: offered ? newer : nil, newerTag: newer)
             }
     }
 
@@ -936,6 +1064,9 @@ final class AppState: ObservableObject {
     /// All hidden apps (for the Settings "Hidden apps" list — shown regardless of reachability).
     var hiddenRows: [Row] { rows.filter { hiddenIds.contains($0.id) } }
     var hasHiddenApps: Bool { !hiddenIds.isEmpty }
+    /// Whether the app list is drawn: only a list that couldn't be loaded, with nothing to show, takes its place.
+    nonisolated static func listShows(globalError: String?, hasVisibleRows: Bool) -> Bool { globalError == nil || hasVisibleRows }
+
     /// True when at least one row is shown (drives the "everything's hidden" empty state).
     var hasVisibleRows: Bool { !pinnedDisplayRows.isEmpty || !mainDisplayRows.isEmpty }
 
@@ -967,11 +1098,14 @@ final class AppState: ObservableObject {
     /// The launcher's sections in render order: Pinned first (if any), then each category in the effective
     /// order — the user's saved section order (if they've reordered), then the catalog's `categories` order
     /// for any not covered, then any leftover category alphabetically. Empty categories are dropped.
-    var displayGroups: [DisplayGroup] {
+    var displayGroups: [DisplayGroup] { groups(filtering: isFiltering) }
+    /// Every section with everything in it, whatever the filter shows (the sidebar's list and counts).
+    var allGroups: [DisplayGroup] { groups(filtering: false) }
+
+    private func groups(filtering: Bool) -> [DisplayGroup] {
         var groups: [DisplayGroup] = []
         // Find & filter narrows what's shown here only; the drag / move helpers keep working on the full groups
         // (and are switched off while a filter is active — see `isFiltering`).
-        let filtering = isFiltering
         let pinned = filtering ? pinnedDisplayRows.filter { matchesFilter($0) } : pinnedDisplayRows
         if !pinned.isEmpty { groups.append(DisplayGroup(key: Self.pinnedGroupKey, title: "Pinned", rows: pinned)) }
         let main = filtering ? mainDisplayRows.filter { matchesFilter($0) } : mainDisplayRows
@@ -1002,6 +1136,21 @@ final class AppState: ObservableObject {
 
     /// While filtering, every section shows open so a match can never hide behind a fold.
     func isCollapsed(_ key: String) -> Bool { collapsedGroups.contains(key) && !isFiltering }
+
+    func fold(_ key: String, _ folded: Bool) {
+        guard collapsedGroups.contains(key) != folded else { return }
+        toggleCollapsed(key)
+        if let title = displayGroups.first(where: { $0.key == key })?.title { announcer.say(SpokenWords.section(title, open: !folded)) }
+    }
+    func foldAll(_ folded: Bool) {
+        collapsedGroups = folded ? Set(displayGroups.map(\.key)) : []
+        if !isPreview { UserDefaults.standard.set(collapsedGroups.sorted(), forKey: Self.collapsedKey) }
+        announcer.say(folded ? "Every section folded" : "Every section open")
+    }
+    /// Installed apps whose own show lock is on.
+    var lockedAppCount: Int { rows.filter { $0.anyEditionInstalled && appLocks.apps.contains($0.id) }.count }
+    /// Update All is on offer: something to update, nothing else running, installs not locked.
+    var canUpdateAll: Bool { hasCredentials && !installsLocked && !batchRunning && !checking && updatesAvailable > 0 }
 
     /// Toggles a section's collapsed state (call inside `withAnimation` for the fold to animate) and persists. Not
     /// while filtering: every section shows open then, and a fold nobody can see mustn't change the layout the list
@@ -1061,6 +1210,8 @@ final class AppState: ObservableObject {
         categoryOrder = order
         UserDefaults.standard.set(order, forKey: Self.categoryOrderKey)
         AppLog.shared.log("reordered category sections")
+        let shown = categoryOrderKeys
+        if let at = shown.firstIndex(of: key) { announcer.say(SpokenWords.moved(key, to: at + 1, of: shown.count, in: "the sections")) }
     }
 
     /// The section next to `key` (up or down) that it can swap with — nil at either end, for the Pinned group, or
@@ -1079,18 +1230,57 @@ final class AppState: ObservableObject {
         if pinnedIds.contains(id) { pinnedIds.remove(id) } else { pinnedIds.insert(id) }
         UserDefaults.standard.set(Array(pinnedIds), forKey: Self.pinnedKey)
         AppLog.shared.log("\(pinnedIds.contains(id) ? "pinned" : "unpinned") \(id)")
+        if let name = appName(id) { announcer.say(SpokenWords.pinned(name, pinnedIds.contains(id))) }
     }
 
     func setHidden(_ id: String, _ hidden: Bool) {
+        guard hiddenIds.contains(id) != hidden else { return }
         if hidden { hiddenIds.insert(id) } else { hiddenIds.remove(id) }
         UserDefaults.standard.set(Array(hiddenIds), forKey: Self.hiddenKey)
         AppLog.shared.log("\(hidden ? "hid" : "unhid") \(id)")
+        guard let name = appName(id) else { return }
+        if hidden {
+            // Undo stays good until the launcher quits, also after the message has gone.
+            hides.append(id)
+            show(.hidden(name, id: id))
+        } else { announcer.say(SpokenWords.shown(name)) }
     }
+
+    /// ⌘Z: brings back the app hidden last. False when there is none.
+    @discardableResult
+    func undoLastHide() -> Bool {
+        while let id = hides.popLast() {
+            if hiddenIds.contains(id) { undoHide(id); return true }
+        }
+        return false
+    }
+
+    /// Brings a hidden app back and puts the keyboard on it: Undo, by the button or the key.
+    func undoHide(_ id: String) {
+        guard hiddenIds.contains(id) else { return }
+        setHidden(id, false)
+        if case .undoHide(id)? = message?.button { dismissMessage() }
+        focusApp = id
+    }
+
+    /// The app's name as the row shows it.
+    func appName(_ id: String) -> String? { rows.first { $0.id == id }?.displayName }
+
+    // MARK: The message at the bottom
+
+    func show(_ message: BottomMessage) {
+        self.message = message
+        messageSerial += 1
+        announcer.say(message.spoken, message.urgent ? .interrupts : .waits)
+    }
+
+    func dismissMessage() { if message != nil { message = nil } }
 
     func showAllHidden() {
         hiddenIds.removeAll()
         UserDefaults.standard.set([String](), forKey: Self.hiddenKey)
         AppLog.shared.log("unhid all apps")
+        announcer.say("Every app is back in the list")
     }
 
     // MARK: Variants (apps that ship more than one download, e.g. NDI Light/Full)
@@ -1137,6 +1327,9 @@ final class AppState: ObservableObject {
         }
         bumpRows()   // the header: the edition the row shows is the one Download All installs
         AppLog.shared.log("variant for \(appId) → \(variantId)")
+        if let row = rows.first(where: { $0.id == appId }) {
+            announcer.say(SpokenWords.edition(row.app.name, row.app.variantLabel(variantId) ?? variantId, version: row.installed))
+        }
     }
 
     /// Re-reads the list preferences (order, pins, hidden, held, editions, sections) after "Restore all apps" wrote the
@@ -1258,6 +1451,20 @@ final class AppState: ObservableObject {
         rows.swapAt(i, j)
         persistOrder()
         AppLog.shared.log("moved \(id) \(up ? "up" : "down")")
+        sayPlace(of: id)
+    }
+
+    /// Moves an app a number of places inside its section (⌥ and an arrow), stopping at either end.
+    func moveRow(_ id: String, by places: Int) {
+        let key = groupKey(of: id)
+        var ids = rowIds(inSection: key)
+        guard !isFiltering, let from = ids.firstIndex(of: id) else { return }
+        let to = min(max(0, from + places), ids.count - 1)
+        guard to != from else { return }
+        ids.remove(at: from)
+        ids.insert(id, at: to)
+        applyGroupOrder(key: key, orderedIds: ids)
+        sayPlace(of: id)
     }
 
     /// Pure in-place drag-reorder (list & grid): moves `draggedId` next to `targetId` within the same pin
@@ -1403,11 +1610,12 @@ final class AppState: ObservableObject {
     typealias Slot = (id: String, variant: String?, tag: String?)
 
     /// Updates every app that currently has an update available, one at a time.
+    /// How it went is the message at the bottom (`finishBatch`).
     func updateAll() async {
         guard !blockedByLock("update all") else { return }
         let work = updateWork()
         AppLog.shared.log("update all: \(work.count) slot(s)")
-        await runSlots(work, label: "update all", refill: { [unowned self] in self.updateWork() })
+        await runSlots(work, label: "update all", verb: .updated, refill: { [unowned self] in self.updateWork() })
     }
 
     /// Every installed, non-held slot with an update, default editions first.
@@ -1467,7 +1675,7 @@ final class AppState: ObservableObject {
     /// check found meanwhile — is added to the end, so the batch never finishes with work the button would still offer.
     /// Each slot runs at most once per batch (a failure isn't re-added). Returns what was installed.
     @discardableResult
-    private func runSlots(_ initial: [Slot], label: String, unattended: Bool = false,
+    private func runSlots(_ initial: [Slot], label: String, verb: BatchSummary.Verb = .installed, unattended: Bool = false,
                           refill: (() -> [Slot])? = nil) async -> [(name: String, version: String)] {
         var done: [(name: String, version: String)] = []
         guard !batchRunning, !launcherDownloading else {
@@ -1480,6 +1688,8 @@ final class AppState: ObservableObject {
         busyAnswerRows = []
         var work = initial
         batchIds = Set(work.map(\.id))
+        var failed: [(id: String, name: String)] = [], leftOpen = 0, wentOffline = false
+        if !unattended, !work.isEmpty { announcer.say(BatchSummary.start(work.map { slotName($0) }, verb: verb)) }
         // The list is fixed when the batch starts, but the person can keep working: each slot is re-checked just
         // before its turn (and before its look-ahead download starts) so the batch never undoes or repeats that.
         var installedAtStart = work.map { installedVersion($0) }
@@ -1513,10 +1723,14 @@ final class AppState: ObservableObject {
             guard i < work.count || topUp() else { break }
             let slot = work[i]
             if batchStopRequested { break }
+            batchProgress = BatchProgress(at: i + 1, total: work.count, name: slotName(slot), verb: verb)
+            // Its look-ahead download may have failed already: that reason is this batch's, and stays.
+            if next == nil { slotEnds[slotKey(slot)] = nil }
             if let reason = skipReason(i) {
                 if next != nil { downloadTasks[slot.id]?.cancel() }   // its look-ahead download: no point finishing it
                 if let n = next, let d = await n.value { discard(d) }
                 next = nil
+                slotEnds[slotKey(slot)] = nil
                 AppLog.shared.log("\(label): \(slot.id) \(reason) — skipped")
                 continue
             }
@@ -1556,6 +1770,18 @@ final class AppState: ObservableObject {
                let app = rows.first(where: { $0.id == slot.id })?.app {
                 done.append((name: app.name + app.variantSuffix(slot.variant), version: after))
             }
+            switch slotEnds.removeValue(forKey: slotKey(slot)) {
+            case .failed(let reason)?:
+                failed.append((slot.id, slotName(slot)))
+                announcer.say(SpokenWords.failed(slotName(slot), reason), .interrupts)
+            case .leftOpen?: leftOpen += 1
+            case .offline?:
+                // No internet: the rest would only fail one by one.
+                wentOffline = true
+                batchStopRequested = true
+                if next != nil, i + 1 < work.count { downloadTasks[work[i + 1].id]?.cancel() }   // nor the one already started
+            default: break
+            }
             // The download server is busy: start nothing more (asking again now only adds to its load). The look-ahead
             // download, if one started, is stopped; every slot left says it wasn't started, as a row error.
             if let busy = busyAnswer {
@@ -1579,11 +1805,56 @@ final class AppState: ObservableObject {
         if let next, let d = await next.value { discard(d) }
         let stopped = batchStopRequested
         batchIds = []
+        batchProgress = nil
         batchRunning = false
         batchStopRequested = false
+        finishBatch(done: done.count, failed: failed, leftOpen: leftOpen, verb: verb, stopped: stopped && busyAnswer == nil,
+                    offline: wentOffline, unattended: unattended)
         AppLog.shared.log("\(label) \(stopped ? "stopped" : "complete") (\(done.count) installed)")
         bumpRows()
         return done
+    }
+
+    /// "PDF Tools (Full)": a slot's app as its row names it.
+    private func slotName(_ slot: Slot) -> String {
+        guard let app = rows.first(where: { $0.id == slot.id })?.app else { return slot.id }
+        return app.name + app.variantSuffix(slot.variant)
+    }
+    private func slotKey(_ slot: Slot) -> String {
+        rows.first(where: { $0.id == slot.id })?.app.installKey(variantId: slot.variant) ?? slot.id
+    }
+
+    /// The line at the end of a batch, on screen and read out. Show goes to the first app that failed, whose row says why.
+    private func finishBatch(done: Int, failed: [(id: String, name: String)], leftOpen: Int, verb: BatchSummary.Verb,
+                             stopped: Bool, offline: Bool, unattended: Bool) {
+        let summary = BatchSummary.text(done: done, failed: failed.map(\.name), leftOpen: leftOpen, verb: verb)
+        if offline {
+            show(BottomMessage(text: [summary, OfflineBanner.short].compactMap { $0 }.joined(separator: ". "), urgent: true))
+        } else if let summary {
+            // An automatic update that left an open app for later has nothing to tell.
+            if unattended, done == 0, failed.isEmpty { return }
+            show(BottomMessage(text: stopped ? "Stopped. \(summary)" : summary, button: failed.first.map { .show($0.id) }, urgent: !failed.isEmpty))
+        } else if stopped, !unattended { show(BottomMessage(text: "Stopped")) }
+    }
+
+    /// How an install slot ended, for whoever started it: the row, a batch, and what is read out.
+    private enum SlotEnd { case installed(String), failed(String), cancelled, leftOpen, offline }
+    private var slotEnds: [String: SlotEnd] = [:]
+
+    /// A slot that couldn't be downloaded or installed. No internet leaves the row as it is; anything else is its error,
+    /// and names the version that is still there.
+    private func slotFailed(_ key: String, row id: String, _ error: Error) {
+        if OfflineBanner.stopsInstalls(error) { slotEnds[key] = .offline; return }
+        slotFailed(key, row: id, error.localizedDescription)
+    }
+    private func slotFailed(_ key: String, row id: String, _ reason: String) {
+        let text = Self.failure(reason, stillInstalled: InstallManager.shared.installedVersion(key))
+        slotEnds[key] = .failed(text)
+        update(id) { $0.status = .error(text) }
+    }
+    nonisolated static func failure(_ reason: String, stillInstalled version: String?) -> String {
+        guard let version else { return reason }
+        return reason + (reason.hasSuffix(".") ? "" : ".") + " \(VersionDisplay.display(version)) is still installed."
     }
 
     /// Stop a running batch: the batch's download in flight is cancelled and nothing more starts (a slot that has
@@ -1601,6 +1872,28 @@ final class AppState: ObservableObject {
         refreshLockedApps()
         return appLocks.contains(id)
     }
+
+    /// Registers an install slot worked on outside a download (Install from a File), like an install: a batch can't start it
+    /// and Launch waits. False when something already has it, or the launcher is updating itself (it restarts at the end).
+    func beginSlot(_ slot: String, row id: String) -> Bool {
+        guard !launcherDownloading, slotsInFlight.insert(slot).inserted else { return false }
+        beginBusy(id)
+        update(id) { $0.installingCount += 1; $0.installing = true }
+        return true
+    }
+    func endSlot(_ slot: String, row id: String) {
+        update(id) { $0.installingCount = max(0, $0.installingCount - 1); $0.installing = $0.installingCount > 0 }
+        slotsInFlight.remove(slot)
+        endBusy(id)
+    }
+    /// A row's installed version and status as they are on disk now.
+    func rereadInstalled(_ id: String) {
+        guard let i = rows.firstIndex(where: { $0.id == id }) else { return }
+        rows[i].installed = InstallManager.shared.installedVersion(installKey(for: rows[i].app))
+        recomputeRow(i)
+        bumpRows()
+    }
+    func clientForDownloads() -> GitHubClient? { activeClient() }
 
     /// Drops a downloaded slot that won't be installed.
     private func discard(_ d: Downloaded) {
@@ -1664,7 +1957,7 @@ final class AppState: ObservableObject {
         let work = downloadWork(includeFull: includeFull)
         AppLog.shared.log("download all\(includeFull ? " (incl. Full)" : ""): \(work.count) slot(s)")
         // An app switched to Full (or an update found) while it runs is picked up before it ends.
-        await runSlots(work, label: "download all\(includeFull ? " (incl. Full)" : "")",
+        await runSlots(work, label: "download all\(includeFull ? " (incl. Full)" : "")", verb: .installed,
                        refill: { [unowned self] in self.downloadWork(includeFull: includeFull) })
     }
 
@@ -1912,9 +2205,23 @@ final class AppState: ObservableObject {
     /// Two phases so Download All can overlap them (see `runSlots`): phase 1 is network-bound, phase 2 is
     /// CPU/disk-bound. A single interactive install just runs them back to back.
     func install(_ id: String, tag: String? = nil, variantOverride: String? = nil, lenient: Bool = false) async {
-        guard var d = await downloadPhase(id, tag: tag, variantOverride: variantOverride, lenient: lenient && tag != nil) else { return }
-        d.lenient = lenient && tag != nil
-        await installPhase(d, id: id)
+        guard let app = rows.first(where: { $0.id == id })?.app else { return }
+        let variant = variantOverride ?? selectedVariantId(app)
+        let key = app.installKey(variantId: variant), name = app.name + app.variantSuffix(variant)
+        if !slotsInFlight.contains(key) { slotEnds[key] = nil }
+        if var d = await downloadPhase(id, tag: tag, variantOverride: variantOverride, lenient: lenient && tag != nil) {
+            d.lenient = lenient && tag != nil
+            await installPhase(d, id: id)
+        }
+        guard !slotsInFlight.contains(key) else { return }   // it was already on its way: whoever started it says how it ends
+        switch slotEnds.removeValue(forKey: key) {
+        case .installed(let version)?: announcer.say(SpokenWords.installed(name, version))
+        case .failed(let reason)?: announcer.say(SpokenWords.failed(name, reason), .interrupts)
+        case .cancelled?: announcer.say(SpokenWords.cancelled(name, staysAt: InstallManager.shared.installedVersion(key)))
+        case .leftOpen?: announcer.say("\(name) is open. The update is left for later")
+        case .offline?: show(BottomMessage(text: OfflineBanner.short, urgent: true))
+        case nil: break
+        }
     }
 
     /// Phase 1 — resolve the release + asset and download it into the cache. Marks the row busy for the whole
@@ -1938,7 +2245,10 @@ final class AppState: ObservableObject {
             catch {
                 AppLog.shared.warn("install", "\(id): not started, the release list could not be read: \(error.localizedDescription)")
                 noteBusy(error, row: id)
-                update(id) { $0.status = .error(error.localizedDescription) }; endBusy(id); return nil
+                let key = app.installKey(variantId: variantOverride ?? selectedVariantId(app))
+                slotFailed(key, row: id, error)
+                if Self.isTransient(error) { transientFailures.insert(key) }
+                endBusy(id); return nil
             }
             let picked = Self.latest(from: releases, for: macAsset(for: app))
             update(id) { $0.releases = releases; $0.latestRelease = picked }
@@ -1951,14 +2261,14 @@ final class AppState: ObservableObject {
                                  : Self.latest(from: releases, for: app.macAssetName(variantId: variantId))
         guard let rel = release else {
             AppLog.shared.warn("install", "\(id): not started, version \(tag ?? "latest") was not found among \(releases.count) release(s)")
-            update(id) { $0.status = .error("Version \(tag ?? "latest") not found.") }; endBusy(id); return nil
+            slotFailed(app.installKey(variantId: variantId), row: id, "Version \(tag ?? "latest") not found.")
+            endBusy(id); return nil
         }
         guard let asset = rel.assets.first(where: { $0.name == app.macAssetName(variantId: variantId) }) else {
             AppLog.shared.warn("install", "\(id): not started, \(rel.tagName) has no \(app.macAssetName(variantId: variantId))")
-            update(id) {
-                $0.status = .error(VersionChoice.missingError(edition: app.hasVariants ? app.variantLabel(variantId) : nil,
-                                                              platform: "macOS", tag: VersionDisplay.display(rel.tagName)))
-            }
+            slotFailed(app.installKey(variantId: variantId), row: id,
+                       VersionChoice.missingError(edition: app.hasVariants ? app.variantLabel(variantId) : nil,
+                                                  platform: "macOS", tag: VersionDisplay.display(rel.tagName)))
             endBusy(id); return nil
         }
         AppLog.shared.debug("install", "\(id): \(unattended ? "automatic update" : "asked for in the window") → \(rel.tagName) \(asset.name) (\(asset.size) bytes)\(tag != nil ? ", a chosen version" : ", the latest")\(lenient ? ", lenient check" : ", strict check")")
@@ -1970,6 +2280,9 @@ final class AppState: ObservableObject {
             endBusy(id)
             return nil
         }
+        if !batchIds.contains(id) {
+            announcer.say(SpokenWords.started(slotName, updating: InstallManager.shared.installedVersion(slotKey) != nil))
+        }
         var handedOn = false   // true once the Downloaded goes to installPhase / discard, which free the slot
         defer { if !handedOn { slotsInFlight.remove(slotKey) } }
         // A strict install (everything but the ⋯ version list) needs signed checksums: say so now rather than after
@@ -1977,7 +2290,7 @@ final class AppState: ObservableObject {
         if !lenient, !Self.hasSignedManifest(rel) {
             let reason = Self.strictFailureReason(
                 rel.assets.contains { $0.name == "SHA256SUMS" } ? .unsigned : .noManifest, assetName: asset.name)
-            update(id) { $0.status = .error("\(VersionDisplay.display(rel.tagName)) can’t be verified: \(reason).") }
+            slotFailed(slotKey, row: id, "\(VersionDisplay.display(rel.tagName)) can’t be verified: \(reason).")
             AppLog.shared.log("install \(app.id) \(rel.tagName): BLOCKED (strict, before download) — \(reason)")
             HistoryStore.add(app: slotKey, name: slotName, action: "failed", to: rel.tagName, note: reason)
             endBusy(id)
@@ -1989,7 +2302,7 @@ final class AppState: ObservableObject {
         // The free-space query is a CacheDelete XPC round-trip (~100 ms): never on the main actor.
         let free = await Task.detached(priority: .userInitiated) { InstallManager.shared.freeSpace() }.value
         if let message = DiskSpace.shortfall(required: needed, free: free) {
-            update(id) { $0.status = .error(message) }
+            slotFailed(slotKey, row: id, message)
             AppLog.shared.log("install \(app.id) \(rel.tagName): \(message)")
             HistoryStore.add(app: slotKey, name: slotName, action: "failed", to: rel.tagName, note: message)
             endBusy(id)
@@ -2030,14 +2343,17 @@ final class AppState: ObservableObject {
                 // Cancelled (the row's Cancel, or Stop): not a failure — the row simply goes back to how it was.
                 try? FileManager.default.removeItem(at: zipDest)
                 AppLog.shared.log("install \(app.id): download cancelled")
+                slotEnds[slotKey] = .cancelled
                 endBusy(id)
                 return nil
             }
             // Refused as bigger than the release lists: nothing of it may stay in the cache.
             if error is DownloadLimits.TooLarge { try? FileManager.default.removeItem(at: zipDest) }
-            update(id) { $0.status = .error(error.localizedDescription) }
+            slotFailed(slotKey, row: id, error)
             AppLog.shared.log("install \(app.id) FAILED: \(error.localizedDescription)")
-            HistoryStore.add(app: slotKey, name: slotName, action: "failed", to: rel.tagName, note: error.localizedDescription)
+            if !OfflineBanner.stopsInstalls(error) {
+                HistoryStore.add(app: slotKey, name: slotName, action: "failed", to: rel.tagName, note: error.localizedDescription)
+            }
             if Self.isTransient(error) { transientFailures.insert(slotKey) }   // a batch retries it once
             noteBusy(error, row: id)
             endBusy(id)
@@ -2160,10 +2476,12 @@ final class AppState: ObservableObject {
                 // An automatic update never interrupts an open app: leave it for the next check.
                 Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
                 AppLog.shared.log("\(what): left for later — it's open (automatic update)")
+                slotEnds[slotKey] = .leftOpen
                 return
             case .postponed:
                 Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
                 AppLog.shared.log("\(what): postponed — \(name) is open")
+                slotEnds[slotKey] = .leftOpen
                 return
             case .stillRunning:
                 Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
@@ -2199,19 +2517,21 @@ final class AppState: ObservableObject {
             AppLog.shared.log("installed \(app.id) \(rel.tagName)\(variantId.map { " [\($0)]" } ?? "")\(toApps ? " (Applications)" : "")")
             HistoryStore.add(app: slotKey, name: app.name + app.variantSuffix(variantId),
                              action: ActivityHistory.action(from: fromVersion, to: rel.tagName), from: fromVersion, to: rel.tagName)
+            slotEnds[slotKey] = .installed(rel.tagName)
             bumpRows()   // header counts (Update All (N) / Download All) re-derive once per slot
             LoopWatch.mark("install-main end \(app.id)")
         } catch where check.isCancelled {
             // Cancelled before the install started: not a failure. Only this download goes; the installed version stays.
             Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
             let kept = InstallManager.shared.installedVersion(app.installKey(variantId: variantId))
+            slotEnds[app.installKey(variantId: variantId)] = .cancelled
             AppLog.shared.log("install \(app.id) \(rel.tagName): cancelled before installing — \(kept.map { "\($0) stays installed" } ?? "nothing was installed")")
         } catch {
             // A failed check or install leaves nothing in the cache: a SHA256SUMS or signature refused as too big (or one
             // that couldn't be fetched) would otherwise leave the whole build behind. The next attempt downloads again.
             Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: zipDest) }
             noteBusy(error, row: id)
-            update(id) { $0.status = .error(error.localizedDescription) }
+            slotFailed(app.installKey(variantId: variantId), row: id, error)
             AppLog.shared.log("install \(app.id) FAILED: \(error.localizedDescription)")
             HistoryStore.add(app: app.installKey(variantId: variantId), name: app.name + app.variantSuffix(variantId),
                              action: "failed", to: rel.tagName, note: error.localizedDescription)
@@ -2327,6 +2647,7 @@ final class AppState: ObservableObject {
         if let failure {
             rows[i].status = .error(failure)
             AppLog.shared.log("uninstall \(id) FAILED: \(failure)")
+            if let name = appName(id) { announcer.say(SpokenWords.failed(name, failure), .interrupts) }
             return
         }
         rows[i].installed = nil
@@ -2339,6 +2660,7 @@ final class AppState: ObservableObject {
             rows[i].status = .missingAsset
         }
         AppLog.shared.log("uninstalled \(id)")
+        if let name = appName(id) { announcer.say("\(name): not installed") }
         bumpRows()   // header counts (Download All) re-derive
     }
 
@@ -2414,17 +2736,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    func launch(_ id: String) {
-        guard let i = rows.firstIndex(where: { $0.id == id }), !rows[i].installing else { return }
-        do {
-            try InstallManager.shared.launch(installKey: installKey(for: rows[i].app))
-        } catch InstallError.rosettaMissing {
-            offerRosetta(rows[i].displayName)
-        } catch {
-            rows[i].status = .error(error.localizedDescription)
-        }
-    }
-
     // MARK: - Install-location relocation
 
     /// Called when the "install to Applications" setting changes. If some installed apps are still in
@@ -2435,6 +2746,14 @@ final class AppState: ObservableObject {
             InstallManager.shared.needsRelocation($0, toApplications: toApplications)
         }.count
         relocationPrompt = count > 0 ? RelocationPrompt(toApplications: toApplications, count: count) : nil
+    }
+
+    /// A backup changed the setting: the same question as for changing it by hand, once nothing is in front of the window.
+    var restoredInstallLocation = false
+    func settleInstallLocation() {
+        guard restoredInstallLocation else { return }
+        restoredInstallLocation = false
+        if !installsLocked { installLocationChanged(toApplications: UserDefaults.standard.bool(forKey: "theatre.installToApplications")) }
     }
 
     /// Moves every installed app to match the chosen location, collecting any that couldn't move
@@ -2517,6 +2836,9 @@ final class AppState: ObservableObject {
         UserDefaults.standard.set(Array(heldIds), forKey: Self.heldKey)
         bumpRows()   // header counts (Update All) re-derive
         AppLog.shared.log("\(isHeld(id) ? "held" : "released hold on") \(id)")
+        if let row = rows.first(where: { $0.id == id }) {
+            announcer.say(SpokenWords.held(row.displayName, isHeld(id), version: row.installed))
+        }
     }
 
     // MARK: - Show lock (installs / updates / uninstalls paused; Launch still works)
@@ -2556,6 +2878,7 @@ final class AppState: ObservableObject {
         if on { offQuestion.lockOnAsked() }
         guard showLock != on else { return }
         showLock = on
+        announcer.say(SpokenWords.showLock(on))
         syncChrome()
         UserDefaults.standard.set(on, forKey: Self.showLockKey)
         // The launcher's own lock holds whatever happens to the shared one. The write to claude.json runs off the main
@@ -2596,6 +2919,12 @@ final class AppState: ObservableObject {
 
     /// Why a row's app counts as show-locked when it isn't its own switch, or nil.
     func appLockNote(_ id: String) -> String? { appLocks.note }
+    /// Why an app is show-locked, in words, for its row, tile and VoiceOver; "" when it isn't.
+    func lockWords(_ id: String) -> String {
+        if showLock { return "Show lock is on" }
+        guard installsLocked || isAppLocked(id) else { return "" }
+        return appLocks.note ?? "Its own show lock is on"
+    }
 
     /// The app details' "Show lock" switch: this app only, shared with the app's own switch and Stagehand. Written off
     /// the main thread; a write that fails is said in the lock banner, with Retry.
@@ -2606,6 +2935,7 @@ final class AppState: ObservableObject {
         }
         refreshLockedApps()
         AppLog.shared.log("show lock for \(id) \(on ? "on" : "off")")
+        announcer.say(SpokenWords.showLock(on, app: rows.first { $0.id == id }?.app.name ?? id))
     }
 
     /// `appLocks` from claude.json and the app switches still waiting; the banner follows.
@@ -2832,7 +3162,7 @@ final class AppState: ObservableObject {
         }
         guard !work.isEmpty else { return }
         AppLog.shared.log("automatic update: \(work.count) slot(s)")
-        let done = await runSlots(work, label: "automatic update", unattended: true)
+        let done = await runSlots(work, label: "automatic update", verb: .updated, unattended: true)
         if !done.isEmpty, Self.notifyUpdates, !showLock, !NSApp.isActive {
             Notifier.post(title: "JB Theatre Tools", body: UpdatePolicy.autoUpdateSummary(done))
         }
@@ -2952,8 +3282,6 @@ final class AppState: ObservableObject {
     }
 
     func showDetails(_ id: String) { activeSheet = .details(id) }
-
-    func showActivity() { activeSheet = .activity(HistoryStore.load()) }
 
     // MARK: - The launcher's own "what's new", once after it has been updated
 
@@ -3490,7 +3818,7 @@ final class AppState: ObservableObject {
 
     @discardableResult
     func offerToMoveLauncher() async -> Bool {
-        guard !Self.moveOffered else { return false }   // once per run, not for every new window (⌘N)
+        guard !Self.moveOffered else { return false }   // once per run
         Self.moveOffered = true
         let env = ProcessInfo.processInfo.environment
         // The other dev-harness runs (snapshots, loop watch, automatic Download All / update) aren't asked.
@@ -3620,7 +3948,7 @@ final class AppState: ObservableObject {
             catch { AppLog.shared.log("move: left the downloaded copy \(here.path): \(error.localizedDescription)") }
         }
         AppLog.shared.log("move: the moved copy is open — quitting this one")
-        NSApp.terminate(nil)
+        leavingForItself = true; NSApp.terminate(nil)
         // A quit this early in start-up can be dropped by AppKit (seen on macOS 14). Nothing has started yet — this runs
         // before the scheduler and the first check — so make sure this copy steps aside.
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { exit(0) }
@@ -3633,8 +3961,13 @@ final class AppState: ObservableObject {
             launcherDownloadMessage = "JB Theatre Tools \(tag) is installed — press Restart when the installs have finished (or it opens next time)."
             return
         }
+        guard !unsavedEdits() else {
+            launcherDownloadMessage = "JB Theatre Tools \(tag) is installed. Save the web trigger's changes, then press Restart (or it opens next time)."
+            return
+        }
         launcherDownloading = true   // no installs start while the hand-over runs
-        defer { launcherDownloading = false }
+        handingOver = true
+        defer { launcherDownloading = false; handingOver = false }
         let current = Bundle.main.bundleURL.resolvingSymlinksInPath()
         launcherDownloadMessage = "Starting the new version…"
         AppLog.shared.log("self-update: starting \(tag)")
@@ -3654,7 +3987,7 @@ final class AppState: ObservableObject {
                 : "JB Theatre Tools \(tag) didn't start on this Mac, and the previous version couldn't be put back automatically — it's beside the app as \(old.lastPathComponent)."
             return
         }
-        NSApp.terminate(nil)   // the new launcher is up (or still starting after 45 s): this one steps aside
+        leavingForItself = true; NSApp.terminate(nil)   // the new launcher is up (or still starting after 45 s): this one steps aside
     }
 }
 
@@ -3853,8 +4186,8 @@ extension AppState {
 
     /// Settings → Save (and the on/off switch): checks the address, port and any new token, stores them, and starts,
     /// restarts or stops the listener at once. Switching OFF always works; a problem leaves what was in force as it was.
-    @discardableResult
-    func saveWebTrigger(enabled: Bool, bind rawBind: String, port: String, newToken: String) async -> String {
+    /// What was typed can be saved although the port can't be opened; the answer says both.
+    func saveWebTrigger(enabled: Bool, bind rawBind: String, port: String, newToken: String) async -> TriggerSave {
         var bind = rawBind.trimmingCharacters(in: .whitespaces)
         if bind.isEmpty { bind = WebTriggerContract.defaultBind }
         let word = newToken.trimmingCharacters(in: .whitespaces)
@@ -3870,20 +4203,20 @@ extension AppState {
             }
             webTriggerStatusText = problem
             webTriggerProblem = true
-            return problem
+            return TriggerSave(saved: false, problem: problem)
         }
         if !word.isEmpty && !WebTriggerStore.save(word) {
             webTriggerStatusText = "Couldn't save the token in the Keychain."
             webTriggerProblem = true
-            return webTriggerStatusText
+            return TriggerSave(saved: false, problem: webTriggerStatusText)
         }
         UserDefaults.standard.set(enabled, forKey: Self.webTriggerEnabledKey)
         UserDefaults.standard.set(bind, forKey: Self.webTriggerBindKey)
         UserDefaults.standard.set(Int(port.trimmingCharacters(in: .whitespaces)) ?? WebTriggerContract.defaultPort,
                                   forKey: Self.webTriggerPortKey)
-        let result = await applyWebTrigger()
+        problem = await applyWebTrigger()
         syncTriggerRegistration()
-        return result
+        return TriggerSave(saved: true, problem: problem)
     }
 
     /// Settings → Remove Token. Listening on any address but loopback needs a token, so that switches off too.

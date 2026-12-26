@@ -185,11 +185,11 @@ internal static class BackupResults
         {
             var (mark, color) = l.State switch
             {
-                LineState.Ok or LineState.Empty => ("✓", Theme.Ok),
-                LineState.Attention => ("!", Theme.Warn),
+                LineState.Ok or LineState.Empty => ("✓", Theme.OkText),
+                LineState.Attention => ("!", Theme.WarnText),
                 LineState.Unsupported or LineState.Skipped => ("–", Theme.Muted(dark)),
-                LineState.Retry => ("↻", Theme.Warn),
-                _ => ("×", Theme.Danger),
+                LineState.Retry => ("↻", Theme.WarnText),
+                _ => ("×", Theme.DangerText),
             };
             DialogKit.Append(reader, mark + "  ", bold, color);
             DialogKit.Append(reader, $"{l.Name} — {words(l)}\n", bold, Theme.Fg(dark));
@@ -244,7 +244,7 @@ internal sealed class BackupAllDialog : Form
         _settings = settings;
         _version = version;
         Text = "Back up all apps";
-        DialogKit.Style(this, dark, new Size(560, 540), sizable: true);
+        DialogKit.Style(this, dark, new Size(520, 540), sizable: true);
         var intro = new Label
         {
             Text = "Each app saves its own settings into one backup you can restore here or on a new show computer. Nothing is changed.",
@@ -275,12 +275,12 @@ internal sealed class BackupAllDialog : Form
             f.Placeholder = cue;
             f.Box.UseSystemPasswordChar = true;
             f.Box.AccessibleName = cue;
-            f.Size = new Size(240, 28);
+            f.Size = new Size(228, 28);
             f.Margin = new Padding(0, 6, 8, 0);
             f.ApplyTheme(dark);
             f.Box.TextChanged += (_, _) => { (_run.Passphrase, _run.Confirm) = (_pass.Box.Text, _confirm.Box.Text); UpdateState(); };
         }
-        _mismatch.ForeColor = Theme.Danger;
+        _mismatch.ForeColor = Theme.DangerText;
         var confirmCol = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty };
         confirmCol.Controls.Add(_confirm);
         confirmCol.Controls.Add(_mismatch);
@@ -349,13 +349,13 @@ internal sealed class BackupAllDialog : Form
             box.Enabled = row.CanTick;
             box.Checked = row.Wanted;
             detail.Text = row.Detail;
-            detail.ForeColor = row.CheckFailed && row.Wanted ? Theme.Danger : Theme.Sub(dark);
+            detail.ForeColor = row.CheckFailed && row.Wanted ? Theme.DangerText : Theme.Sub(dark);
         }
         _launcher.Enabled = true;
         _launcherDetail.Text = LauncherDetail;
         _list.Fit();
         _notice.Text = _run.CheckNotice ?? "";
-        _notice.ForeColor = Theme.Danger;
+        _notice.ForeColor = Theme.DangerText;
         _noticeRow.Visible = _run.CheckNotice != null;
         _secrets.Visible = _run.SecretCount > 0;
         _secrets.Text = $"Include saved passwords ({_run.SecretCount})";
@@ -364,7 +364,7 @@ internal sealed class BackupAllDialog : Form
         var note = _run.PassphraseNote;
         _note.Visible = _run.PasswordsAsked;
         _note.Text = note.Text;
-        _note.ForeColor = note.Warn ? Theme.Warn : Theme.Sub(dark);
+        _note.ForeColor = note.Warn ? Theme.WarnText : Theme.Sub(dark);
         _status.Visible = _run.Checking;
         _status.Text = "Checking which apps can back up…";
         _status.ForeColor = Theme.Sub(dark);
@@ -506,7 +506,7 @@ internal sealed class RestoreAllDialog : Form
         _install = install;
         _locked = locked;
         Text = "Restore all apps?";
-        DialogKit.Style(this, dark, new Size(560, 580), sizable: true);
+        DialogKit.Style(this, dark, new Size(520, 580), sizable: true);
         var m = opened.Manifest;
         var from = SuiteBackup.Str(m.Source["machine"]) ?? "another computer";
         if (SuiteBackup.Str(m.Source["os"]) is { } os) from += " · " + os;
@@ -566,7 +566,7 @@ internal sealed class RestoreAllDialog : Form
         _pass.Margin = new Padding(0, 6, 0, 0);
         _pass.ApplyTheme(dark);
         _pass.Box.TextChanged += (_, _) => UpdateState();
-        _error.ForeColor = Theme.Danger;
+        _error.ForeColor = Theme.DangerText;
         _note.ForeColor = Theme.Sub(dark);
         _note.Text = UndoNote;
         _options.Controls.Add(_restoreSecrets);
@@ -637,7 +637,7 @@ internal sealed class RestoreAllDialog : Form
         foreach (var r in _rows)
         {
             r.Detail.Text = Status(r.Part);
-            r.Detail.ForeColor = r.Part.Open ? Theme.Warn : Theme.Sub(dark);
+            r.Detail.ForeColor = r.Part.Open ? Theme.WarnText : Theme.Sub(dark);
             if (r.InstallChoice != null) r.InstallChoice.Visible = r.Box.Checked && r.Part.Target == null && !_done;
         }
         _list.Fit();

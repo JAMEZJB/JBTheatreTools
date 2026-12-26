@@ -88,7 +88,47 @@ public class SettingsSealTests
             ["nonce"] = "AAAA", ["ct"] = "", ["tag"] = "",
         };
         var e = Assert.Throws<SettingsSeal.SealException>(() => SettingsSeal.Unseal(box, "x", Array.Empty<byte>()));
-        Assert.Equal(SettingsSeal.Failure.Unsupported, e.Kind);
+        Assert.Equal(SettingsSeal.Failure.WontRun, e.Kind);
+    }
+
+    private static string Zeros(int n) => "\"" + Convert.ToBase64String(new byte[n]) + "\"";
+
+    public static TheoryData<string, string, SettingsSeal.Failure> Damage() => new()
+    {
+        { "alg", "1", SettingsSeal.Failure.Damaged }, { "alg", "null", SettingsSeal.Failure.Damaged }, { "alg", "\"later\"", SettingsSeal.Failure.Unsupported },
+        { "kdf", "[]", SettingsSeal.Failure.Damaged }, { "kdf", "null", SettingsSeal.Failure.Damaged },
+        { "kdf.name", "7", SettingsSeal.Failure.Damaged }, { "kdf.name", "\"scrypt\"", SettingsSeal.Failure.Unsupported },
+        { "kdf.iterations", "null", SettingsSeal.Failure.Damaged }, { "kdf.iterations", "\"100000\"", SettingsSeal.Failure.Damaged },
+        { "kdf.iterations", "true", SettingsSeal.Failure.Damaged }, { "kdf.iterations", "100000.5", SettingsSeal.Failure.Damaged },
+        { "kdf.iterations", "99999", SettingsSeal.Failure.WontRun }, { "kdf.iterations", "5000001", SettingsSeal.Failure.WontRun },
+        { "kdf.iterations", "-100000", SettingsSeal.Failure.WontRun }, { "kdf.iterations", "9000000000000000000", SettingsSeal.Failure.WontRun },
+        { "kdf.salt", Zeros(15), SettingsSeal.Failure.Damaged }, { "nonce", Zeros(17), SettingsSeal.Failure.Damaged },
+        { "tag", Zeros(31), SettingsSeal.Failure.Damaged }, { "nonce", "\"*" + Zeros(16)[1..], SettingsSeal.Failure.Damaged },
+        { "nonce", "\" " + Zeros(16)[1..], SettingsSeal.Failure.Damaged }, { "ct", "\"\"", SettingsSeal.Failure.Damaged },
+        { "ct", "3", SettingsSeal.Failure.Damaged },
+    };
+
+    /// <summary>Damage is named for what it is, before any passphrase is tried: a box that fails here never reaches the key
+    /// step.</summary>
+    [Theory, MemberData(nameof(Damage))]
+    public void ADamagedBoxIsNamedBeforeThePassphraseIsTried(string key, string value, SettingsSeal.Failure want)
+    {
+        var box = SettingsSeal.Seal(Encoding.UTF8.GetBytes("{}"), "pw", Array.Empty<byte>(), rounds: 100_000);
+        SettingsSeal.Check(box);
+        if (key.StartsWith("kdf.", StringComparison.Ordinal)) box["kdf"]![key[4..]] = JsonNode.Parse(value);
+        else box[key] = JsonNode.Parse(value);
+        Assert.Equal(want, Assert.Throws<SettingsSeal.SealException>(() => SettingsSeal.Check(box)).Kind);
+    }
+
+    [Fact]
+    public void AMissingPartIsDamage()
+    {
+        foreach (var key in new[] { "alg", "kdf", "nonce", "ct", "tag" })
+        {
+            var box = SettingsSeal.Seal(Encoding.UTF8.GetBytes("{}"), "pw", Array.Empty<byte>(), rounds: 100_000);
+            box.Remove(key);
+            Assert.Equal(SettingsSeal.Failure.Damaged, Assert.Throws<SettingsSeal.SealException>(() => SettingsSeal.Check(box)).Kind);
+        }
     }
 
     [Fact]

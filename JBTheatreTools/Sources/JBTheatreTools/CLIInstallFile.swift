@@ -77,7 +77,7 @@ extension CLI {
         guard let given = options.tag?.trimmingCharacters(in: .whitespaces), !given.isEmpty else {
             return refuse(ExitCode.usage, "--install-file needs --tag (the release the file came from, e.g. v1.16.2).")
         }
-        let tag = given.hasPrefix("v") ? given : "v" + given
+        let tag = VersionDisplay.display(given)   // "1.2.0" is v1.2.0; a dated "build-20261216" is itself
         let file = localURL(options.positional[1])
         guard isPlainFile(file) else { return refuse(ExitCode.notFound, "no file at \(file.path).") }
         guard let assetName = app.macAssetName(variantId: variant) else {

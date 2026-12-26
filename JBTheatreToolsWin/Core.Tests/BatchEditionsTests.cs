@@ -60,7 +60,18 @@ public class BatchEditionsTests
     public void TheHeaderUsesTheInclusiveListToShowTheMenu()
     {
         var win = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
-        var src = CSharpSource.Read(Path.Combine(win, "MainForm.cs"));
+        var src = CSharpSource.Window(win);
         Assert.True(src.Contains("BatchEditions.ShowsMenu(updates, HasAnyToDownload(false), HasFullVariants && HasAnyToDownload(true))"));
+    }
+
+    /// <summary>A refused passphrase or token puts every row back to what is installed: none is left at "Checking…".</summary>
+    [Fact]
+    public void ARefusedCredentialTakesTheRowsOutOfChecking()
+    {
+        var win = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
+        var src = CSharpSource.Window(win);
+        var refused = src.From(src.IndexOf("case FetchKind.Unauthorized:")).ToString();
+        refused = refused[..refused.IndexOf("break;", StringComparison.Ordinal)];
+        Assert.Contains("row.SetState(installed,null,null,installed!=null?RowStatus.Installed:RowStatus.Unknown);", refused);
     }
 }

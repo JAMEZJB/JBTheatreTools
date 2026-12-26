@@ -15,15 +15,13 @@ public class ButtonRowLayoutTests
         new Size((int)Math.Round(136 * scale), (int)Math.Round(32 * scale)),
     };
 
-    /// <summary>The panel's inner width as SettingsDialog lays it out: the window is held to the working area, the columns
-    /// split what is left after the padding and the scroll bar, and the panel takes 12 px each side.</summary>
-    private static int InnerWidth(int workWidth, double scale)
+    /// <summary>The panel's inner width in a window of this width: what the sidebar and a scroll bar leave, 16 either side of the
+    /// panel, which is never wider than 640 nor narrower than 200, and 14 inside it.</summary>
+    private static int InnerWidth(int windowWidth, double scale)
     {
         int S(int v) => (int)Math.Round(v * scale);
-        int width = SettingsWindow.Fit(S(2 * 430 + 16 + 2 * 20), workWidth, S(16), S(16), S(480));
-        int client = width - S(17);                                   // a vertical scroll bar takes room
-        int col = Math.Max(S(200), (client - 2 * S(20) - S(16)) / 2);
-        return col - 2 * S(12);
+        int page = Math.Max(windowWidth, S(640)) - S(196) - S(17);    // no window is narrower than 640
+        return Math.Max(S(200), Math.Min(S(640), page - 2 * S(16))) - 2 * S(14);
     }
 
     [Theory]
@@ -60,13 +58,12 @@ public class ButtonRowLayoutTests
     }
 
     [Fact]
-    public void TheOldSideBySidePlacementWasClippedWhereTheNewOneIsNot()
+    public void APairWiderThanItsPanelWraps()
     {
-        // 1024 px at 200 %: the pair needs 2*(150+136)+16 = 588 px of an inner width well under that.
-        int inner = InnerWidth(1024, 2.0);
+        // At 200 % the pair needs 2*(150+136)+16 = 588 px.
+        const int inner = 500;
         var sizes = Pair(2.0);
         Assert.True(sizes[0].Width + 16 + sizes[1].Width > inner);
-        Assert.True(sizes[0].Width + 16 + sizes[1].Width > inner && 2 * 150 + 16 + 2 * 136 > inner);   // the old row ran past it
         Assert.True(ButtonRowLayout.Place(sizes, inner, 16).Bounds.All(r => r.Right <= inner));
     }
 
@@ -93,9 +90,9 @@ public class ButtonRowLayoutTests
     [Fact]
     public void SettingsRowsUseIt()
     {
-        var dialog = File.ReadAllText(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!, "SettingsDialog.cs"));
-        Assert.Contains("ButtonRowLayout.Place(sizes, w, S(8))", dialog);
-        Assert.Contains("Row(null, _backUpAll, _restoreAll)", dialog);
+        var pages = CSharpSource.Pages(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!);
+        Assert.True(pages.Contains("ButtonRowLayout.Place(sizes, w, S(8))"));
+        Assert.True(pages.Contains("Row(null, _backUpAll, _restoreAll)"));
     }
 
     private static string ThisFile([CallerFilePath] string path = "") => path;
@@ -120,22 +117,24 @@ public class LauncherUpdateChoiceTests
         Assert.Equal("v1.43.0-dev.2", Pick("1.42.3", dev: true));
     }
 
+    private static string Folder([CallerFilePath] string here = "") => Path.GetDirectoryName(Path.GetDirectoryName(here))!;
     private static string Source(string name, [CallerFilePath] string here = "") =>
         File.ReadAllText(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(here))!, name));
 
     [Fact]
     public void SettingsChecksWithTheSwitchAsShownAndTheUpdateIsTiedToWhatWasShown()
     {
-        var dialog = Source("SettingsDialog.cs");
-        Assert.Contains("Versions.LauncherTargetAsync(client, _selfInfo, _currentVersion, dev)", dialog);
-        Assert.Contains("bool dev = _settings.DevChannel;", dialog);
-        Assert.Contains("if (IsDisposed || generation != _checkGeneration) return;", dialog);
-        Assert.Contains("_offer.ChannelChanged(_devChannel.Checked)", dialog);
-        Assert.Contains("RequestedLauncherTag = _offer.Tag;", dialog);
-        var form = Source("MainForm.cs");
-        Assert.Contains("_ = UpdateLauncherAsync(dlg.RequestedLauncherTag);", form);
-        Assert.Contains("CurrentVersion(), progress, expectedTag, _settings.DevChannel);", form);
-        Assert.Contains("catch (LauncherUpdate.TargetChangedException changed)", form);
+        var win = Folder();
+        var pages = CSharpSource.Pages(win);
+        Assert.True(pages.Contains("Versions.LauncherTargetAsync(client, _selfInfo, _currentVersion, dev)"));
+        Assert.True(pages.Contains("bool dev = _settings.DevChannel;"));
+        Assert.True(pages.Contains("if (IsDisposed || generation != _checkGeneration) return;"));
+        Assert.True(pages.Contains("_offer.ChannelChanged(_devChannel.Checked)"));
+        Assert.True(pages.Contains("_host.UpdateLauncher(_offer.Tag);"));
+        var form = CSharpSource.Window(win);
+        Assert.True(form.Contains("_ = UpdateLauncherAsync(tag);"));
+        Assert.True(form.Contains("CurrentVersion(), progress, expectedTag, _settings.DevChannel);"));
+        Assert.True(form.Contains("catch (LauncherUpdate.TargetChangedException changed)"));
         var update = Source("LauncherUpdate.cs");
         Assert.Contains("throw new TargetChangedException(info.TagName);", update);
         Assert.Contains("LauncherTargetAsync(client, self, currentVersion, devChannel)", update);
@@ -252,13 +251,13 @@ public class DiagnosticsPrivacyTests
     public void BothEntryPointsAskForTheSummaryByDefault()
     {
         var root = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
-        var form = File.ReadAllText(Path.Combine(root, "MainForm.cs"));
-        Assert.Contains("CopyDiagnostics(this, false)", form);
-        Assert.Contains("CopyDiagnostics(this, true)", form);
-        Assert.Contains("detailed ? Log.Tail(Diagnostics.LogLines) : new List<string>()", form);
-        var dialog = File.ReadAllText(Path.Combine(root, "SettingsDialog.cs"));
-        Assert.Contains("_extras?.CopyDiagnostics(this, false)", dialog);
-        Assert.Contains("_extras?.CopyDiagnostics(this, true)", dialog);
+        var form = CSharpSource.Window(root);
+        Assert.True(form.Contains("CopyDiagnostics: CopyDiagnostics,"));
+        Assert.True(form.Contains("private void CopyDiagnostics(IWin32Window owner, bool detailed = false)"));
+        Assert.True(form.Contains("detailed ? Log.Tail(Diagnostics.LogLines) : new List<string>()"));
+        var pages = CSharpSource.Pages(root);
+        Assert.True(pages.Contains("_diag.Click += (_, _) => _extras?.CopyDiagnostics(Window, false);"));
+        Assert.True(pages.Contains("_diagDetailed.Click += (_, _) => _extras?.CopyDiagnostics(Window, true);"));
     }
 
     private static string ThisFile([CallerFilePath] string path = "") => path;

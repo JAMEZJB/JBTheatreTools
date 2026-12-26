@@ -97,13 +97,12 @@ public sealed class OpenLogTests : IDisposable
         Assert.Equal(reason, LogFile.OpenFailureReason((Exception)Activator.CreateInstance(exception)!, step));
 
     [Fact]
-    public void BothButtonsUseTheSameOffThreadOpenerWithAMessage()
+    public void TheButtonUsesTheOffThreadOpenerWithAMessage()
     {
         string win = Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!;
-        var settings = CSharpSource.Read(Path.Combine(win, "SettingsDialog.cs"));
-        var form = CSharpSource.Read(Path.Combine(win, "MainForm.cs"));
+        var settings = CSharpSource.Pages(win);
+        var form = CSharpSource.Window(win);
         Assert.True(settings.Contains("_openLog.Click += (_, _) => OpenLogAction.Run(this, _openLog);"));
-        Assert.True(form.Contains("menu.Items.Add(\"Open Log\", null, (_, _) => OpenLogAction.Run(this));"));
         Assert.False(settings.Contains("Log.Open()") || form.Contains("Log.Open()"), "no silent Open Log left");
         var action = CSharpSource.Read(Path.Combine(win, "OpenLogAction.cs"));
         Assert.True(action.Contains("await Task.Run(() => Log.TryOpen());"));

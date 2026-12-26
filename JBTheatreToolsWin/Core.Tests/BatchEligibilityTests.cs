@@ -73,6 +73,8 @@ public sealed class BatchEligibilityTests
         Assert.Contains("SkipReason(i) is { } late", loop);                    // right before the install
         Assert.Contains("SkipReason(i) is { } afterWait", loop);               // after the retry's wait
         Assert.Contains("SkipReason(i) is { } lateRetry", loop);               // before the retry installs
+        Assert.Contains("_lastFailure.TryGetValue(nextKey, out var early)", loop);   // a look-ahead that failed before its turn is counted
+        Assert.Contains("else if (_offlineSlots.Contains(key)) { offline = true; break; }", loop);   // no internet, asked twice: nothing more starts
     }
 
     private static string ThisFile([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;

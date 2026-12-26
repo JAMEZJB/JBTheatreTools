@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace JBTheatreTools;
@@ -24,7 +25,7 @@ public static class SettingsSeal
     public const int MinRounds = 100_000, MaxRounds = 5_000_000;   // what a file may ask for (a hostile one can't hang us)
     private static readonly byte[] TagPrefix = Encoding.ASCII.GetBytes("jbtt-seal-v1");
 
-    public enum Failure { WrongPassphrase, Damaged, Unsupported }
+    public enum Failure { WrongPassphrase, Damaged, Unsupported, WontRun }
 
     public sealed class SealException : Exception
     {
@@ -33,6 +34,7 @@ public static class SettingsSeal
         {
             Failure.WrongPassphrase => "That passphrase doesn't open this backup.",
             Failure.Damaged => "The backup's password section is damaged.",
+            Failure.WontRun => "The backup's password section uses settings this app won't run.",
             _ => "The backup's password section was made by a newer app.",
         }) { Kind = kind; }
     }
@@ -100,19 +102,35 @@ public static class SettingsSeal
         };
     }
 
+    /// <summary>The parts of a sealed box, once its form has been checked.</summary>
+    public sealed record Parts(int Rounds, byte[] Salt, byte[] Nonce, byte[] Ct, byte[] Tag);
+
+    /// <summary>Everything about a sealed box that can be judged without the passphrase, in the order every app of the suite
+    /// uses, so a damaged file is called damaged and never "wrong passphrase". Call it before asking for a missing
+    /// passphrase.</summary>
+    public static Parts Check(JsonObject box)
+    {
+        var alg = Str(box["alg"]) ?? throw new SealException(Failure.Damaged);
+        if (alg != Algorithm) throw new SealException(Failure.Unsupported);
+        if (box["kdf"] is not JsonObject kdf || Str(kdf["name"]) is not { } name) throw new SealException(Failure.Damaged);
+        if (name != Pbkdf2Name) throw new SealException(Failure.Unsupported);
+        // A whole JSON number: not text, not true, not 600000.0.
+        if (kdf["iterations"] is not JsonValue given || given.GetValueKind() != JsonValueKind.Number
+            || given.ToJsonString() is not { } digits || !digits.TrimStart('-').All(char.IsAsciiDigit))
+            throw new SealException(Failure.Damaged);
+        if (!int.TryParse(digits, System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out var rounds)
+            || rounds < MinRounds || rounds > MaxRounds)
+            throw new SealException(Failure.WontRun);
+        return new Parts(rounds, B64(kdf["salt"], 16), B64(box["nonce"], 16), B64(box["ct"]), B64(box["tag"], 32));
+    }
+
     public static byte[] Unseal(JsonObject box, string passphrase, byte[] aad)
     {
-        if (Str(box["alg"]) != Algorithm || box["kdf"] is not JsonObject kdf) throw new SealException(Failure.Unsupported);
-        if (Str(kdf["name"]) != Pbkdf2Name) throw new SealException(Failure.Unsupported);
-        int rounds;
-        try { rounds = kdf["iterations"]?.GetValue<int>() ?? 0; }
-        catch (Exception) { throw new SealException(Failure.Unsupported); }
-        if (rounds < MinRounds || rounds > MaxRounds) throw new SealException(Failure.Unsupported);
-        byte[] salt = B64(kdf["salt"]), nonce = B64(box["nonce"]), ct = B64(box["ct"]), given = B64(box["tag"]);
-        var key = DeriveKey(passphrase ?? "", salt, rounds);
-        if (!CryptographicOperations.FixedTimeEquals(Tag(key[32..], aad, nonce, ct), given))
+        var p = Check(box);
+        var key = DeriveKey(passphrase ?? "", p.Salt, p.Rounds);
+        if (!CryptographicOperations.FixedTimeEquals(Tag(key[32..], aad, p.Nonce, p.Ct), p.Tag))
             throw new SealException(Failure.WrongPassphrase);
-        return Xor(ct, Stream(key[..32], nonce, ct.Length));
+        return Xor(p.Ct, Stream(key[..32], p.Nonce, p.Ct.Length));
     }
 
     private static string? Str(JsonNode? n)
@@ -120,10 +138,13 @@ public static class SettingsSeal
         try { return n?.GetValue<string>(); } catch (Exception) { return null; }
     }
 
-    private static byte[] B64(JsonNode? n)
+    private static byte[] B64(JsonNode? n, int? count = null)
     {
         var s = Str(n) ?? throw new SealException(Failure.Damaged);
-        try { return Convert.FromBase64String(s); }
+        if (s.Any(char.IsWhiteSpace)) throw new SealException(Failure.Damaged);   // .NET would skip it
+        byte[] d;
+        try { d = Convert.FromBase64String(s); }
         catch (FormatException) { throw new SealException(Failure.Damaged); }
+        return d.Length > 0 && (count == null || d.Length == count) ? d : throw new SealException(Failure.Damaged);
     }
 }

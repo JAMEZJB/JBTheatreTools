@@ -54,7 +54,7 @@ public class DownloadAccessTests
     {
         Assert.Equal("Full releases download without a passphrase. Enter the suite passphrase to also get development builds.",
                      DownloadAccess.ServerStatus(false));
-        Assert.Equal("Passphrase saved. Development builds are available: switch them on under Updates.",
+        Assert.Equal("Passphrase saved. Development builds are available: switch them on under Update checks.",
                      DownloadAccess.ServerStatus(true));
         Assert.Equal("Development builds need the suite passphrase. Enter it under Download access.",
                      DownloadAccess.DevBuildsNeedPassphrase);

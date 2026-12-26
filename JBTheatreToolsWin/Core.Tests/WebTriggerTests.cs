@@ -379,6 +379,56 @@ public sealed class WebTriggerTests : IDisposable
     }
 
     [Fact]
+    public void ARequestWithoutALengthRunsNothing()
+    {
+        Assert.Equal(400, Raw(Port, "POST /actions/show-lock-on HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n").Status);
+        Assert.False(_host.Lock);
+    }
+
+    /// <summary>One other computer can't take every place, and no number of them can take the ones kept for this one.</summary>
+    [Fact]
+    public void PlacesAreSharedOut()
+    {
+        var p = new WebTriggerPlaces();
+        int Take(string who, bool here) => Enumerable.Range(0, 20).Count(_ => p.Enter(who, here));
+        Assert.Equal(8, Take("10.0.0.2", false));
+        Assert.Equal(4, Take("10.0.0.3", false));
+        Assert.False(p.Enter("10.0.0.4", false));
+        Assert.Equal(4, Take("127.0.0.1", true));
+        Assert.Equal(16, p.Open);
+        p.Leave("127.0.0.1", true);
+        Assert.False(p.Enter("10.0.0.4", false));   // that place is this computer's
+        Assert.True(p.Enter("127.0.0.1", true));
+        p.Leave("10.0.0.2", false);
+        Assert.True(p.Enter("10.0.0.4", false));
+        for (int i = 0; i < 7; i++) p.Leave("10.0.0.2", false);
+        for (int i = 0; i < 4; i++) { p.Leave("10.0.0.3", false); p.Leave("127.0.0.1", true); }
+        p.Leave("10.0.0.4", false);
+        Assert.Equal(0, p.Open);
+        Assert.Equal(16, Take("127.0.0.1", true));
+    }
+
+    /// <summary>A client that sends a byte now and then is cut off; each byte used to buy it another five seconds.</summary>
+    [Fact]
+    public void ASlowRequestIsCutOff()
+    {
+        using var c = new TcpClient();
+        c.Connect(IPAddress.Loopback, Port);
+        var s = c.GetStream();
+        s.ReadTimeout = 1000;
+        var t = System.Diagnostics.Stopwatch.StartNew();
+        bool closed = false;
+        while (!closed && t.Elapsed < WebTriggerServer.RequestTime + TimeSpan.FromSeconds(10))
+        {
+            try { s.WriteByte((byte)'G'); closed = s.Read(new byte[1]) == 0; }
+            catch (IOException e) when (e.InnerException is SocketException { SocketErrorCode: SocketError.TimedOut or SocketError.WouldBlock }) { }
+            catch (IOException) { closed = true; }
+        }
+        Assert.True(closed);
+        Assert.InRange(t.Elapsed.TotalSeconds, 8, 18);
+    }
+
+    [Fact]
     public void ABugInAnActionNeverStopsTheListener()
     {
         var t = new LauncherTrigger(_host, _ => throw new InvalidOperationException("synthetic bug"), () => "");

@@ -567,6 +567,23 @@ public sealed class ReleaseDownloadTests : IDisposable
         InstallManager.VerifyLocalFile(r.Path, Asset, r.Sums, "Demo", "v1.2.0", PublicKey);
     }
 
+    /// <summary>A dated release (Convert Tools'), carried over on a stick: its name is read from the signature, and the files
+    /// pass the install check under exactly that name.</summary>
+    [Fact]
+    public void ADatedReleaseCarriedOverPassesTheInstallCheck()
+    {
+        Directory.CreateDirectory(dir);
+        foreach (var (name, bytes) in Release(comment: "Demo build-20261216")) File.WriteAllBytes(Path.Combine(dir, name), bytes);
+        string sums = Path.Combine(dir, "SHA256SUMS"), sig = File.ReadAllText(sums + ".minisig");
+        Minisign.Verify(File.ReadAllBytes(sums), sig, null, PublicKey);
+        var build = new InstallFromFile.Build("demo", "Demo", null, null, "Demo", Asset);
+        var (tag, refused) = InstallFromFile.SignedVersion(Minisign.Parse(sig).TrustedComment, build, allowDev: false);
+        Assert.Null(refused);
+        Assert.Equal("build-20261216", tag);
+        Assert.Equal(Hex(payload), InstallManager.VerifyLocalFile(Path.Combine(dir, Asset), Asset, sums, "Demo", VersionCompare.Display(tag!), PublicKey), ignoreCase: true);
+        Assert.Throws<InstallVerificationException>(() => InstallManager.VerifyLocalFile(Path.Combine(dir, Asset), Asset, sums, "Demo", "vbuild-20261216", PublicKey));
+    }
+
     [Fact]
     public Task SignatureForAnotherReleaseIsRefused() => AssertRejected(Release(comment: "Demo v1.1.0"));
 

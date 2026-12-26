@@ -227,7 +227,7 @@ public sealed class TriggerDispatchTests : IDisposable
     [Fact]
     public void TheWindowPostsItsActionsAndWaitsTenSeconds()
     {
-        var form = CSharpSource.Read(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!, "MainForm.cs"));
+        var form = CSharpSource.Window(Path.GetDirectoryName(Path.GetDirectoryName(ThisFile()))!);
         Assert.True(form.Contains("new LauncherTrigger(new TriggerHost(this), PostToWindow, TimeSpan.FromSeconds(10), () => _triggerToken, Log.Write)"));
         Assert.False(form.Contains("OnWindow("), "the old wait-and-hope form is gone");
         Assert.True(form.Member("private bool PostToWindow(Action callback)")!.Contains("BeginInvoke(callback); return true;"));
