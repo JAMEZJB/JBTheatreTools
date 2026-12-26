@@ -1,0 +1,1 @@
+matchMedia("(max-width: 839.98px), (pointer: coarse)").matches&&(document.documentElement.classList.add("android"),document.getElementById("touch_css").media="all",document.write('<script src="v/gmomdciapl/touch.js"><\/script>'));
