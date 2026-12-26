@@ -184,6 +184,22 @@ kbd, code { font: 400 0.88em/1 var(--mono); background: var(--sunken); border: 1
 .app img { flex: none; width: 44px; height: 44px; }
 .app b { display: block; font-size: 15px; font-weight: 600; }
 .app p { font-size: 14px; color: var(--text-2); margin-top: 2px; }
+.web { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.app .web p { margin: 0 0 8px; font-size: 13px; }
+.state { font-weight: 600; color: var(--text); }
+.go {
+  display: inline-flex; align-items: center; min-height: 36px; padding: 0 14px; border-radius: 8px;
+  border: 1px solid var(--line-strong); background: var(--raised); color: var(--text);
+  font-size: 14px; font-weight: 600; text-decoration: none;
+}
+.go:hover { border-color: var(--accent); }
+.hero .go { margin-top: 24px; min-height: 44px; padding: 0 18px; font-size: 15px; background: var(--surface); }
+.hero .go + p { margin-top: 8px; font-size: 13px; color: var(--text-3); }
+.tabs button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); }
+.tabs button span { font: 400 12px/1 var(--mono); color: var(--text-3); margin-left: 4px; }
+#webFilter { margin-bottom: 24px; }
+.app[hidden], .cat[hidden] { display: none; }
+@media (pointer: coarse) { .go, #webFilter button { min-height: 44px; } }
 .tag { display: inline-block; margin-top: 6px; font-size: 12px; color: var(--text-3); border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; }
 
 /* Questions */
@@ -214,6 +230,7 @@ footer a { color: var(--text-2); }
     <nav aria-label="Page">
       <a href="#start">Getting started</a>
       <a href="#apps">The apps</a>
+      <a href="#browser">In your browser</a>
       <a href="#questions">Questions</a>
       <a href="https://github.com/JAMEZJB/JBTheatreTools">GitHub</a>
     </nav>
@@ -231,6 +248,8 @@ footer a { color: var(--text-2); }
           <li>Works offline once installed</li>
           <li>Show lock for show time</li>
         </ul>
+        <a class="go" href="#browser">Try the apps in your browser</a>
+        <p>Nothing to install, and the files you open stay on your device.</p>
       </div>
 
       <div class="get" id="download">
@@ -321,14 +340,18 @@ footer a { color: var(--text-2); }
           <li>When Android asks, allow your browser to <span class="ui">install unknown apps</span>, then go back and tap <span class="ui">Install</span>.</li>
           <li>The launcher asks the same once for itself, so it can install the apps you choose.</li>
         </ol>
-        <p class="req">Needs Android 10 or later on an Arm phone or tablet (almost all of them). There's no iPhone or iPad version.</p>
+        <p class="req">Needs Android 10 or later on an Arm phone or tablet (almost all of them). There's no iPhone or iPad version, but you can try the browser apps on one.</p>
       </div>
     </section>
 
     <section id="apps" aria-labelledby="apps-title">
       <div class="head">
         <h2 id="apps-title">The apps</h2>
-        <p>Install only the ones you need, through the launcher. Every download is checked against a signed list before it's allowed to run.</p>
+        <p>Install only the ones you need, through the launcher. Every download is checked against a signed list before it's allowed to run. Some also open in your browser, with nothing to install.</p>
+      </div>
+      <div class="tabs" id="webFilter" role="group" aria-label="Which apps to show">
+        <button type="button" id="showAll" aria-pressed="true">All apps <span id="allCount"></span></button>
+        <button type="button" id="showWeb" aria-pressed="false">In your browser <span id="webCount"></span></button>
       </div>
       <div class="cats" id="cats"></div>
     </section>
@@ -338,6 +361,14 @@ footer a { color: var(--text-2); }
         <h2 id="q-title">Questions</h2>
       </div>
       <div class="faq">
+        <div>
+          <h3>What are the browser versions?</h3>
+          <p>The same apps, running inside a web page on your own device. Files you open in one aren't uploaded. The first one takes a few seconds to load, longer on a slow connection.</p>
+        </div>
+        <div>
+          <h3>Why are some only a demo?</h3>
+          <p>A web page can't reach projectors, switches, lighting networks or MIDI. Those apps run on made-up data so you can look around. To use them for real, install them with the launcher.</p>
+        </div>
         <div>
           <h3>Do I need a passphrase?</h3>
           <p>Not for full releases: they download for anyone. Development builds, for trying new features early, need the suite passphrase. Ask James Breedon for it. Capitals, spaces and punctuation don't matter.</p>
@@ -420,6 +451,9 @@ footer a { color: var(--text-2); }
     ]]
   ];
 
+  var WEB = {"powercalc": ["full", "Everything except the PDF. Word and spreadsheet files work."], "ciscobrotherlabels": ["full", "Open your switch configs and download the label files."], "surtitletools": ["full", "Every subtitle tool. Video and speech tools are in the installed app."], "imagetools": ["full", "The Light tools. Video, RAW and background removal are in the installed app."], "deskconvert": ["part", "Bring a blank file from your target desk. Some scene conversions need the installed app."], "showdashboard": ["part", "Design, check and download the dashboard. Sending it to Node-RED needs the installed app."], "networkportmap": ["part", "Maps from your backup files. Reading live switches needs the installed app."], "showhandbook": ["part", "Fill in, check and make the Word handbook. PDF and Google Drive need the installed app."], "timecodetools": ["part", "Conversions, the calculator, LTC audio files, an on-screen clock and cue list. No live timecode in or out."], "psntools": ["part", "Play back recordings and move test trackers in 2D and 3D. No live tracking data."], "driveatlas": ["part", "Opens a saved list or a folder you pick. Scanning a whole drive needs the installed app."], "machineinventory": ["part", "Reads reports you already have. Collecting them needs the installed app."], "renametools": ["part", "Try rules on your file names and download the renamed copies."], "showcontroltools": ["part", "Build messages, pads and rules. Nothing is sent to a network or a MIDI port."], "helocontrol": ["demo", "A pretend HELO to press buttons on."], "projectorcontrol": ["demo", "Pretend projectors to press buttons on."], "dmxtools": ["part", "Open a capture file and see its universes, levels and events. Generate and Translate are an on-screen demo."], "nditools": ["demo", "Made-up video sources."], "shownetscanner": ["demo", "A made-up show network."], "ciscoswitchtools": ["demo", "Made-up switches."], "netgearswitchtools": ["demo", "Made-up switches."], "mikrotikroutertools": ["demo", "Made-up routers."], "reporadar": ["demo", "Made-up repositories."], "stagehand": ["demo", "Made-up apps, computers and activity."]};
+  var STATE = { full: "Works in your browser.", part: "Part of it works in your browser.", demo: "Demo in your browser." };
+
   function el(tag, cls, text) {
     var n = document.createElement(tag);
     if (cls) n.className = cls;
@@ -448,6 +482,17 @@ footer a { color: var(--text-2); }
       d.appendChild(el("b", null, a[1]));
       d.appendChild(el("p", null, a[2]));
       if (a[3]) d.appendChild(el("span", "tag", a[3]));
+      var w = WEB[a[0]];
+      if (w) {
+        var web = el("div", "web");
+        var say = el("p");
+        say.appendChild(el("span", "state", STATE[w[0]]));
+        say.appendChild(document.createTextNode(" " + w[1]));
+        var go = el("a", "go", w[0] === "demo" ? "Open the demo" : "Open in browser");
+        go.href = a[0] + "/";
+        go.setAttribute("aria-label", go.textContent + ": " + a[1]);
+        web.appendChild(say); web.appendChild(go); d.appendChild(web);
+      } else li.setAttribute("data-noweb", "");
       li.appendChild(d);
       ul.appendChild(li);
     });
@@ -455,6 +500,29 @@ footer a { color: var(--text-2); }
     cats.appendChild(box);
   });
   document.getElementById("appCount").textContent = String(total);
+
+  function showApps(webOnly) {
+    document.querySelectorAll("#cats .cat").forEach(function (box) {
+      var shown = 0;
+      box.querySelectorAll(".app").forEach(function (li) {
+        li.hidden = webOnly && li.hasAttribute("data-noweb");
+        if (!li.hidden) shown++;
+      });
+      box.hidden = !shown;
+      box.querySelector("h3 span").textContent = String(shown);
+    });
+    document.getElementById("showAll").setAttribute("aria-pressed", String(!webOnly));
+    document.getElementById("showWeb").setAttribute("aria-pressed", String(webOnly));
+  }
+  document.getElementById("allCount").textContent = String(total);
+  document.getElementById("webCount").textContent = String(Object.keys(WEB).length);
+  document.getElementById("showAll").addEventListener("click", function () { showApps(false); });
+  document.getElementById("showWeb").addEventListener("click", function () { showApps(true); });
+  function toBrowserList() { showApps(true); document.getElementById("apps").scrollIntoView(); }
+  document.querySelectorAll('a[href="#browser"]').forEach(function (x) {
+    x.addEventListener("click", function (e) { e.preventDefault(); history.replaceState(null, "", "#browser"); toBrowserList(); });
+  });
+  if (location.hash === "#browser") toBrowserList();
 
   // Pick the right download for this device. The links work without this; it only reorders.
   var PLAT = {
