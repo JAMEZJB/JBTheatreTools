@@ -126,18 +126,24 @@ public sealed class WindowSafetyTests
 
     /// <summary>What a batch counts and whether it goes on, for each way the two tries can end.</summary>
     [Theory]
-    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.NotNeeded, SecondTry.End.Failed, true, false)]
-    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.NotNeeded, SecondTry.End.Offline, false, true)]
-    [InlineData(SecondTry.End.Other, SecondTry.Outcome.NotNeeded, SecondTry.End.Other, false, false)]
-    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.LeftOut, SecondTry.End.Failed, true, false)]     // stopped, but it did fail
-    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.LeftOut, SecondTry.End.Offline, false, false)]  // held meanwhile: the rest go on
-    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.Tried, SecondTry.End.Other, false, false)]       // put right
-    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.Tried, SecondTry.End.Other, false, false)]
-    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.Tried, SecondTry.End.Failed, true, false)]
-    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.Tried, SecondTry.End.Offline, false, true)]
-    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.Tried, SecondTry.End.Offline, true, true)]       // it dropped, then went altogether
-    public void ABatchCountsWhatReallyHappened(SecondTry.End first, SecondTry.Outcome outcome, SecondTry.End last, bool failed, bool offline) =>
-        Assert.Equal((failed, offline), SecondTry.Settle(first, outcome, last));
+    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.NotNeeded, SecondTry.End.Failed, false, true, false)]
+    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.NotNeeded, SecondTry.End.Offline, false, false, true)]
+    [InlineData(SecondTry.End.Settled, SecondTry.Outcome.NotNeeded, SecondTry.End.Settled, true, false, false)]
+    [InlineData(SecondTry.End.Nothing, SecondTry.Outcome.NotNeeded, SecondTry.End.Nothing, false, false, false)]
+    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.LeftOut, SecondTry.End.Failed, false, true, false)]   // stopped, but it did fail
+    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.LeftOut, SecondTry.End.Failed, true, false, false)]   // installed another way during the pause: once is enough
+    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.LeftOut, SecondTry.End.Offline, false, false, false)]   // held meanwhile: the rest go on
+    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.Tried, SecondTry.End.Settled, true, false, false)]   // put right
+    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.Tried, SecondTry.End.Settled, false, false, false)]   // open, so left for later; or the same version again
+    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.Tried, SecondTry.End.Nothing, false, true, false)]   // cancelled or locked: it still failed
+    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.Tried, SecondTry.End.Nothing, false, false, false)]
+    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.Tried, SecondTry.End.Settled, true, false, false)]
+    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.Tried, SecondTry.End.Failed, false, true, false)]
+    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.Tried, SecondTry.End.Offline, false, false, true)]
+    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.Tried, SecondTry.End.Offline, false, true, true)]   // it dropped, then went altogether
+    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.Tried, SecondTry.End.Failed, false, true, false)]
+    public void ABatchCountsWhatReallyHappened(SecondTry.End first, SecondTry.Outcome outcome, SecondTry.End last, bool installed, bool failed, bool offline) =>
+        Assert.Equal((failed, offline), SecondTry.Settle(first, outcome, last, installed));
 
     [Fact]
     public void ABatchAsksOnceMoreBeforeItSaysThereIsNoInternet()
@@ -151,8 +157,13 @@ public sealed class WindowSafetyTests
         Assert.Equal(2, run.Split("Task.Delay(2000)").Length - 1);   // no pause of its own anywhere else
         Assert.Contains("boolWanted(inti){if(token.IsCancellationRequested||Locked)returnfalse;if(SkipReason(i)isnot{}why)returntrue;", run);
         // Left out during the pause: it isn't "no internet". Something answered: the banner goes, whatever the answer was.
-        Assert.Contains("if(!triedAgain)_offlineSlots.Remove(key);elseif(_offlineSlots.Contains(key)){offline=true;break;}elseif(d!=null||_lastFailure.ContainsKey(key))SetOffline(false);", run);
-        Assert.Contains("var(failed,noInternet)=SecondTry.Settle(first,retry,last);err=!failed?null:last==SecondTry.End.Failed?err:firstErr;offline=noInternet;", run);
+        Assert.Contains("if(!triedAgain)_offlineSlots.Remove(key);elseif(_offlineSlots.Contains(key)){offline=true;break;}elseif(_lastFailure.ContainsKey(key))SetOffline(false);}if(d!=null&&_offline)SetOffline(false);", run);
+        Assert.Contains("if(busy!=null){", run);   // a busy server is asked nothing more, whatever became of this app
+        Assert.Contains("if(!_slotsInFlight.Add(key)){_lastFailure.Remove(key);_offlineSlots.Remove(key);_settledSlots.Add(key);", Window.ToString());
+        // Installed, or left open for later, is told from cancelled or locked.
+        Assert.Contains(":_settledSlots.Contains(key)?SecondTry.End.Settled:SecondTry.End.Nothing;", run);
+        Assert.Equal(3, Body("private async Task<Exception?> InstallDownloadedCoreAsync(").Split("_settledSlots.Add(slotKey);").Length - 1);
+        Assert.Contains("var(failed,noInternet)=SecondTry.Settle(first,retry,last,changed);varbusy=IsBusyAnswer(err)?err:null;err=!failed?null:last==SecondTry.End.Failed?err:firstErr;offline=noInternet;", run);
         Assert.Contains("if(!noInternet){_offlineSlots.Remove(key);if(answered)SetOffline(false);}", run);
         Assert.Contains("if(next!=null)StopDownload(work[i+1].row,nextKey);break;", run);
         // One left by an earlier try says nothing about a slot that something else is already installing.
@@ -161,6 +172,8 @@ public sealed class WindowSafetyTests
         var install = Body("private async Task<Exception?> InstallDownloadedCoreAsync(");
         int offline = install.IndexOf("catch(Exceptionex)when(OfflineBanner.IsOffline(ex))", StringComparison.Ordinal);
         Assert.True(offline > 0 && offline < install.IndexOf("FailSlot(", offline, StringComparison.Ordinal));
+        // Nothing of a build that couldn't be checked stays in the cache.
+        Assert.Contains("awaitTask.Run(()=>InstallManager.TryDelete(cache));FailSlot(", install);
     }
 
     /// <summary>A tooltip hangs over the next app: the mouse goes through it, and it goes when its app or page does.</summary>

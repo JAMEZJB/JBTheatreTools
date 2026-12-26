@@ -1881,6 +1881,7 @@ public sealed partial class MainForm : Form
             // A skip, not a failure: a batch reads _lastFailure after a null, so an older failure mustn't linger.
             _lastFailure.Remove(key);
             _offlineSlots.Remove(key);
+            _settledSlots.Add(key);   // the install that is running says how it goes, and it isn't a batch's failure
             Log.Write($"install {key}: already in progress — skipped");
             return null;
         }
@@ -1895,6 +1896,7 @@ public sealed partial class MainForm : Form
         var variantId = variantOverride ?? SelectedVariant(row.App);
         _lastFailure.Remove(row.App.InstallKey(variantId));
         _offlineSlots.Remove(row.App.InstallKey(variantId));
+        _settledSlots.Remove(row.App.InstallKey(variantId));
         if (BlockedByLock($"install {row.App.Id}")) return null;
         GitHubClient? client;
         try { client = AuthClient.Active(_settings, _catalog.DownloadServer); }
@@ -2124,12 +2126,14 @@ public sealed partial class MainForm : Form
                 case InstallSteps.Outcome.LeftForLater:
                     // An automatic update never interrupts an open app: leave it for the next check.
                     _leftOpen++;
+                    _settledSlots.Add(slotKey);
                     row.SetPhase(null);
                     _ = Task.Run(() => InstallManager.TryDelete(cache));
                     Log.Write($"{what}: left for later — it's open (automatic update)");
                     return null;
                 case InstallSteps.Outcome.Postponed:
                     _leftOpen++;
+                    _settledSlots.Add(slotKey);
                     row.SetPhase(null);
                     _ = Task.Run(() => InstallManager.TryDelete(cache));
                     Log.Write($"{what}: postponed — {name} is open");
@@ -2158,6 +2162,7 @@ public sealed partial class MainForm : Form
                 InstallManager.Shared.InstalledDisplayName(appRef.InstallKey(variantId));
                 InstallManager.Shared.InstalledPath(appRef.Id);
             });
+            _settledSlots.Add(slotKey);
             row.SetPhase(null);
             // Only reflect the install in the row when it's the variant currently shown — a Download All
             // that fetches a non-selected Full edition into its own slot mustn't hijack the row's display.
@@ -2204,6 +2209,7 @@ public sealed partial class MainForm : Form
         }
         catch (Exception ex)
         {
+            await Task.Run(() => InstallManager.TryDelete(cache));   // nothing of it stays; the next try downloads it again
             FailSlot(row, ex, interactive, variantId, rel.TagName, d.Unattended);
             return ex;
         }
@@ -2230,6 +2236,9 @@ public sealed partial class MainForm : Form
     /// <summary>Slots whose last download found no internet connection (cleared as one starts again), so a batch can tell, also
     /// for the one it fetched ahead.</summary>
     private readonly HashSet<string> _offlineSlots = new();
+    /// <summary>Slots whose last try installed, left an open app for later, or found it being installed already (cleared as one starts again). A cancel, a hold or
+    /// show lock isn't here: it says nothing about the slot.</summary>
+    private readonly HashSet<string> _settledSlots = new();
     /// <summary>Open apps left as they are, counted, so a batch can say how many.</summary>
     private int _leftOpen;
 
@@ -2345,8 +2354,10 @@ public sealed partial class MainForm : Form
                     triedAgain = second == SecondTry.Outcome.Tried;
                     if (!triedAgain) _offlineSlots.Remove(key);
                     else if (_offlineSlots.Contains(key)) { offline = true; break; }
-                    else if (d != null || _lastFailure.ContainsKey(key)) SetOffline(false);   // something answered, whatever it said
+                    else if (_lastFailure.ContainsKey(key)) SetOffline(false);   // something answered, whatever it said
                 }
+                // A download came: the banner goes, also one from an app that was left out since.
+                if (d != null && _offline) SetOffline(false);
                 // The download server said it's busy: start nothing more (see below).
                 bool busyNow = d == null && _lastFailure.TryGetValue(key, out var bf) && IsBusyAnswer(bf);
                 if (!busyNow && i + 1 >= work.Count) TopUp();   // the list ran out: anything new becomes N+1
@@ -2364,7 +2375,8 @@ public sealed partial class MainForm : Form
                 }
                 else if (d != null) err = await InstallDownloadedAsync(d, interactive: false);   // …verify + extract N meanwhile
                 else err = _lastFailure.TryGetValue(key, out var fe) ? fe : null;                  // a skip or cancel isn't a failure
-                SecondTry.End Ended() => _offlineSlots.Contains(key) ? SecondTry.End.Offline : err != null ? SecondTry.End.Failed : SecondTry.End.Other;
+                SecondTry.End Ended() => _offlineSlots.Contains(key) ? SecondTry.End.Offline : err != null ? SecondTry.End.Failed
+                                        : _settledSlots.Contains(key) ? SecondTry.End.Settled : SecondTry.End.Nothing;
                 var (first, firstErr, answered) = (Ended(), err, false);
                 var retry = await SecondTry.RunAsync(err != null && !triedAgain && !IsBusyAnswer(err) && IsTransient(err), () => Wanted(i), () =>
                 {
@@ -2384,7 +2396,11 @@ public sealed partial class MainForm : Form
                     answered = rd != null || err != null;
                 });
                 var last = Ended();
-                var (failed, noInternet) = SecondTry.Settle(first, retry, last);
+                var after = InstallManager.Shared.InstalledVersion(key);
+                bool changed = after != null && (before == null || !VersionCompare.Equal(after, before));
+                if (changed) done.Add((row.App.Name + row.App.VariantSuffix(vid), after!));
+                var (failed, noInternet) = SecondTry.Settle(first, retry, last, changed);
+                var busy = IsBusyAnswer(err) ? err : null;   // also when the app was installed another way meanwhile
                 err = !failed ? null : last == SecondTry.End.Failed ? err : firstErr;
                 offline = noInternet;   // nothing more can start
                 if (!noInternet)
@@ -2394,9 +2410,6 @@ public sealed partial class MainForm : Form
                 }
                 if (err != null)
                     failures.Add((row, row.App.Name + row.App.VariantSuffix(vid), err.Message));
-                var after = InstallManager.Shared.InstalledVersion(key);
-                if (after != null && (before == null || !VersionCompare.Equal(after, before)))
-                    done.Add((row.App.Name + row.App.VariantSuffix(vid), after));
                 if (offline)
                 {
                     if (next != null) StopDownload(work[i + 1].row, nextKey);   // nor the one already started
@@ -2404,7 +2417,7 @@ public sealed partial class MainForm : Form
                 }
                 // The download server is busy: start nothing more (asking again now only adds to its load). The look-ahead
                 // download, if one started, is stopped; every item left is reported as not started.
-                if (IsBusyAnswer(err))
+                if (busy != null)
                 {
                     if (next != null)
                     {
@@ -2421,7 +2434,7 @@ public sealed partial class MainForm : Form
                     foreach (var rrow in rest.Select(w => w.row).Distinct())
                         if (!rrow.IsBusy && !rrow.ErrorBusy)
                             rrow.SetError(rrow.Installed, rrow.Latest, rrow.LatestAssetId, ServerBusy.NotStarted, busy: true);
-                    Log.Write($"{title}: the download server is busy ({err!.Message}) — {rest.Count} item(s) not started: {string.Join(", ", rest.Select(w => w.row.App.InstallKey(w.vid)))}");
+                    Log.Write($"{title}: the download server is busy ({busy.Message}) — {rest.Count} item(s) not started: {string.Join(", ", rest.Select(w => w.row.App.InstallKey(w.vid)))}");
                     break;
                 }
             }

@@ -26,14 +26,22 @@ public static class SecondTry
     }
 
     /// <summary>How one try ended, as far as the batch's own count goes.</summary>
-    public enum End { Failed, Offline, Other }
-
-    /// <summary>What the batch makes of the two. A real failure counts, unless a second try put it right; "no internet" ends
-    /// the batch only when it is the last word on a slot that is still wanted.</summary>
-    public static (bool Failed, bool Offline) Settle(End first, Outcome outcome, End last) => outcome switch
+    public enum End
     {
-        Outcome.NotNeeded => (first == End.Failed, first == End.Offline),
-        Outcome.LeftOut => (first == End.Failed, false),
-        _ => (last == End.Failed || last == End.Offline && first == End.Failed, last == End.Offline),
-    };
+        Failed, Offline,
+        /// <summary>Installed, or an open app left for later.</summary>
+        Settled,
+        /// <summary>Cancelled, held or locked on the way: it says nothing about the slot, so the try before it still counts.</summary>
+        Nothing,
+    }
+
+    /// <summary>What the batch makes of the two. A real failure counts, unless a second try put it right or the app was
+    /// <paramref name="installed"/> all the same (from its row, or by another launcher, during the pause); "no internet" ends
+    /// the batch only when it is the last word on a slot that is still wanted.</summary>
+    public static (bool Failed, bool Offline) Settle(End first, Outcome outcome, End last, bool installed)
+    {
+        bool tried = outcome == Outcome.Tried;
+        bool failed = tried && last is (End.Failed or End.Settled) ? last == End.Failed : first == End.Failed;
+        return (failed && !installed, outcome != Outcome.LeftOut && (tried ? last : first) == End.Offline);
+    }
 }

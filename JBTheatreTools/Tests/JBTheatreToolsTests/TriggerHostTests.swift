@@ -218,6 +218,16 @@ final class TriggerHostTests: XCTestCase {
         runner.owner.stop()
     }
 
+    /// Another program on a busy Mac can hold the port for a moment; the copy asks again each time round, as it does for real.
+    @MainActor
+    private func untilServing(_ runner: TriggerHostRunner) async {
+        for _ in 0..<100 {
+            _ = await runner.tick()
+            if runner.owner.state == .owning { return }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
     /// The launcher is running → the hidden copy lets go of the port (the launcher's own Owner takes it); gone → it serves.
     @MainActor
     func testHostLetsTheRunningLauncherAnswer() async throws {
@@ -229,7 +239,7 @@ final class TriggerHostTests: XCTestCase {
         let runner = TriggerHostRunner(owner: WebTriggerOwner(server: plainServer(), retry: 0.1),
                                        settings: { TriggerSettings(enabled: true, bind: "127.0.0.1", port: port) },
                                        readToken: { "" }, stateDir: stateDir, windowOpen: { launcherUp }, log: { _ in })
-        _ = await runner.tick()
+        await untilServing(runner)
         XCTAssertEqual(runner.owner.state, .owning)
         XCTAssertTrue(TriggerRegistration.backgroundAnswering(stateDir: stateDir))
         launcherUp = true
@@ -237,7 +247,7 @@ final class TriggerHostTests: XCTestCase {
         XCTAssertFalse(runner.owner.server.running)
         XCTAssertFalse(TriggerRegistration.backgroundAnswering(stateDir: stateDir))
         launcherUp = false
-        _ = await runner.tick()
+        await untilServing(runner)
         XCTAssertEqual(runner.owner.state, .owning)
         runner.owner.stop()
     }

@@ -250,6 +250,12 @@ extension AppState {
     }
 
     private func installFile(at url: URL) async {
+        // Checking the file and waiting for the app to quit mark no app busy, and the launcher's own restart would cut them off.
+        guard beginLongWork(.installingFile) else {
+            if !updatingNotice() { notice("JB Theatre Tools Is Busy", "Nothing was installed. Try again when it has finished.") }
+            return
+        }
+        defer { endLongWork() }
         let apps = rows.map(\.app)
         announcer.say("Checking \(url.lastPathComponent)")
         let plan: InstallFromFile.Plan, dev = Self.devChannel

@@ -303,7 +303,24 @@ final class AppState: ObservableObject {
     /// A sheet, a question or a file panel is up (`WindowModel.somethingInFront`): the launcher doesn't restart itself under it.
     var somethingInFront: () -> Bool = { false }
     /// Work that marks no app busy but would be cut off by the launcher's own restart.
-    enum LongWork { case restoring, moving }
+    enum LongWork {
+        case restoring, moving, installingFile
+        var wait: RestartWait {
+            switch self {
+            case .restoring: return .restoring
+            case .moving: return .moving
+            case .installingFile: return .installs
+            }
+        }
+        /// Why the launcher's own update can't start yet.
+        var holdsUpdate: String {
+            switch self {
+            case .restoring: return "A restore is in progress. Updating restarts JB Theatre Tools, so let it finish first."
+            case .moving: return "Installed apps are being moved. Updating restarts JB Theatre Tools, so let that finish first."
+            case .installingFile: return "An app is being installed from a file. Updating restarts JB Theatre Tools, so let that finish first."
+            }
+        }
+    }
     @Published private(set) var longWork: LongWork?
     /// Claims it. False when the launcher is updating itself (it restarts at the end) or something else like it is going on.
     func beginLongWork(_ work: LongWork) -> Bool {
@@ -1754,6 +1771,7 @@ final class AppState: ObservableObject {
             if busyAnswer == nil, i + 1 >= work.count { _ = topUp() }   // the list ran out: anything new becomes N+1
             if busyAnswer == nil, i + 1 < work.count, !batchStopRequested, skipReason(i + 1) == nil {
                 let n = work[i + 1]                           // start download N+1 now…
+                forgetEnd(n)                                  // nothing left from an earlier batch
                 next = Task { await self.downloadPhase(n.id, tag: n.tag, variantOverride: n.variant, unattended: unattended) }
             }
             if let d {
@@ -1765,6 +1783,7 @@ final class AppState: ObservableObject {
             // A network hiccup, in the download or in fetching what it is checked against (never a verification failure, a
             // cancel or show lock): one more try after a pause.
             let hiccup = transientFailures.remove(slotKey(slot)) != nil, first = slotEnds[slotKey(slot)]
+            var elsewhere = false
             let second = await SecondTry.run(worthIt: hiccup && busyAnswer == nil, wanted: {
                 if batchStopRequested || showLock { return false }
                 guard let reason = skipReason(i) else { return true }
@@ -1774,6 +1793,9 @@ final class AppState: ObservableObject {
                 AppLog.shared.log("install \(slot.id): retrying once after a transient error")
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }, again: {
+                // Its row's Retry was pressed during the pause: that install says how it goes, and it isn't this batch's failure.
+                elsewhere = slotsInFlight.contains(slotKey(slot))
+                if elsewhere { return }
                 forgetEnd(slot)   // this try says how it went
                 guard let rd = await downloadPhase(slot.id, tag: slot.tag, variantOverride: slot.variant, unattended: unattended) else { return }
                 if let reason = skipReason(i) {
@@ -1782,12 +1804,12 @@ final class AppState: ObservableObject {
                 } else { await installPhase(rd, id: slot.id) }
             })
             transientFailures.remove(slotKey(slot))
-            if let after = installedVersion(slot), before.map({ !VersionDisplay.equal($0, after) }) ?? true,
-               let app = rows.first(where: { $0.id == slot.id })?.app {
+            let now = installedVersion(slot), changed = now.map { after in before.map { !VersionDisplay.equal($0, after) } ?? true } ?? false
+            if changed, let after = now, let app = rows.first(where: { $0.id == slot.id })?.app {
                 done.append((name: app.name + app.variantSuffix(slot.variant), version: after))
             }
             let last = slotEnds.removeValue(forKey: slotKey(slot))
-            let sum = SecondTry.settle(first: Self.tried(first), second, last: Self.tried(last))
+            let sum = SecondTry.settle(first: Self.tried(first), second, last: elsewhere ? .settled : Self.tried(last), installed: changed)
             if sum.failed {
                 failed.append((slot.id, slotName(slot)))
                 let reason = [last, first].compactMap { end -> String? in if case .failed(let why)? = end { return why } else { return nil } }.first
@@ -1861,12 +1883,17 @@ final class AppState: ObservableObject {
     /// How an install slot ended, for whoever started it: the row, a batch, and what is read out.
     private enum SlotEnd { case installed(String), failed(String), cancelled, leftOpen, offline }
     private var slotEnds: [String: SlotEnd] = [:]
-    private func forgetEnd(_ slot: Slot) { slotEnds[slotKey(slot)] = nil }
+    /// Clears what an earlier try left. Never while the slot is being installed from its row: that end is the row's to read.
+    private func forgetEnd(_ slot: Slot) {
+        let key = slotKey(slot)
+        if !slotsInFlight.contains(key) { slotEnds[key] = nil }
+    }
     private static func tried(_ end: SlotEnd?) -> SecondTry.End {
         switch end {
         case .failed?: return .failed
         case .offline?: return .offline
-        default: return .other
+        case .installed?, .leftOpen?: return .settled
+        case .cancelled?, nil: return .nothing
         }
     }
 
@@ -3779,9 +3806,8 @@ final class AppState: ObservableObject {
             launcherDownloadMessage = "Installs are in progress. Updating restarts JB Theatre Tools, so let them finish (or stop them) first."
             return
         }
-        if longWork != nil {
-            launcherDownloadMessage = longWork == .restoring ? "A restore is in progress. Updating restarts JB Theatre Tools, so let it finish first."
-                : "Installed apps are being moved. Updating restarts JB Theatre Tools, so let that finish first."
+        if let longWork {
+            launcherDownloadMessage = longWork.holdsUpdate
             return
         }
         launcherDownloading = true   // also holds off new installs until this is done (see downloadPhase / runSlots)
@@ -4001,8 +4027,9 @@ final class AppState: ObservableObject {
 
     /// What the restart into the launcher's own update waits for, or nil when nothing here would be cut off.
     func restartWait() -> RestartWait? {
-        if installLockReason() != nil || batchRunning || rows.contains(where: { $0.busy }) { return .installs }
-        if let longWork { return longWork == .restoring ? .restoring : .moving }
+        if batchRunning || rows.contains(where: { $0.busy }) { return .installs }
+        if let longWork { return longWork.wait }
+        if let reason = installLockReason() { return reason == .showLock ? .showLock : .damaged }
         if unsavedEdits() { return .edits }
         return activeSheet != nil || showKeychainExplainer || somethingInFront() ? .dialog : nil
     }

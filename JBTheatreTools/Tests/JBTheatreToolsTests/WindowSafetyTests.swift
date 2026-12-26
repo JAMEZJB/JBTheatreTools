@@ -38,6 +38,20 @@ import SwiftUI
         XCTAssertTrue(try SwiftSource.read("SettingsView.swift").contains(".disabled(state.handingOver)"))
     }
 
+    /// The whole of it counts, from checking the file to the end; and no backup starts while the new launcher takes over.
+    func testWhatTheRestartWouldCutOffIsClaimedFirst() throws {
+        let install = try SwiftSource.read("AppStateWindow.swift").body(of: "private func installFile(at url: URL) async {")
+        XCTAssertTrue(install.hasPrefix("guard beginLongWork(.installingFile) else {"))
+        XCTAssertLessThan(try XCTUnwrap(install.offset(of: "defer { endLongWork() }")), try XCTUnwrap(install.offset(of: "InstallFromFile.plan(")))
+        let settings = try SwiftSource.read("SettingsView.swift")
+        XCTAssertTrue(settings.contains("{ startBackup() } .tint(.selectorBlue) .disabled(state.handingOver)"))
+        XCTAssertTrue(try settings.body(of: "private func startBackup() {").contains("guard !state.handingOver else { return }"))
+        // Cancel lets go at once, also of a file that never answers; what comes later is thrown away and lets go of nothing.
+        XCTAssertTrue(try settings.body(of: "private func stopOpening() {").contains("openingBackup = false state.endLongWork()"))
+        let open = try settings.body(of: "private func openRestore(_ url: URL) {")
+        XCTAssertLessThan(try XCTUnwrap(open.offset(of: "guard !cancel.isCancelled else { if case .success")), try XCTUnwrap(open.offset(of: "state.endLongWork()")))
+    }
+
     // MARK: The restart into it
 
     func testTheLauncherDoesntRestartUnderSomethingElse() {
@@ -60,6 +74,12 @@ import SwiftUI
         XCTAssertEqual(state.restartWait(), .installs)
         state.endSlot("dmx", row: "dmx")
         state.endLongWork()
+        XCTAssertTrue(state.beginLongWork(.installingFile), "a file being checked marks no app busy")
+        XCTAssertEqual(state.restartWait(), .installs)
+        state.endLongWork()
+        state.preview(showLock: true)
+        XCTAssertEqual(state.restartWait(), .showLock, "nothing is installing")
+        state.preview(showLock: false)
         state.somethingInFront = { false }
         state.unsavedEdits = { false }
         XCTAssertNil(state.restartWait())
@@ -71,7 +91,7 @@ import SwiftUI
         let restart = try app.body(of: "func restartLauncher() async {")
         let asks = try XCTUnwrap(restart.offset(of: "if let wait = restartWait() {")), starts = try XCTUnwrap(restart.offset(of: "handingOver = true"))
         XCTAssertLessThan(asks, starts)
-        for wait in [RestartWait.installs, .restoring, .moving, .edits, .dialog] {
+        for wait in [RestartWait.installs, .showLock, .damaged, .restoring, .moving, .edits, .dialog] {
             XCTAssertTrue(wait.message("v1.2.0").hasPrefix("JB Theatre Tools v1.2.0 is installed"), "\(wait)")
             XCTAssertTrue(wait.message("v1.2.0").hasSuffix("(or it opens next time)."), "\(wait)")
         }
@@ -126,20 +146,26 @@ import SwiftUI
 
     /// What a batch counts and whether it goes on, for each way the two tries can end. The same table as Windows.
     func testABatchCountsWhatReallyHappened() {
-        let table: [(SecondTry.End, SecondTry.Outcome, SecondTry.End, Bool, Bool)] = [
-            (.failed, .notNeeded, .failed, true, false),
-            (.offline, .notNeeded, .offline, false, true),
-            (.other, .notNeeded, .other, false, false),
-            (.failed, .leftOut, .failed, true, false),      // stopped, but it did fail
-            (.offline, .leftOut, .offline, false, false),   // held meanwhile: the rest go on
-            (.failed, .tried, .other, false, false),        // put right
-            (.offline, .tried, .other, false, false),
-            (.offline, .tried, .failed, true, false),
-            (.offline, .tried, .offline, false, true),
-            (.failed, .tried, .offline, true, true),        // it dropped, then went altogether
+        let table: [(SecondTry.End, SecondTry.Outcome, SecondTry.End, Bool, Bool, Bool)] = [
+            (.failed, .notNeeded, .failed, false, true, false),
+            (.offline, .notNeeded, .offline, false, false, true),
+            (.settled, .notNeeded, .settled, true, false, false),
+            (.nothing, .notNeeded, .nothing, false, false, false),
+            (.failed, .leftOut, .failed, false, true, false),   // stopped, but it did fail
+            (.failed, .leftOut, .failed, true, false, false),   // installed another way during the pause: once is enough
+            (.offline, .leftOut, .offline, false, false, false),   // held meanwhile: the rest go on
+            (.failed, .tried, .settled, true, false, false),   // put right
+            (.failed, .tried, .settled, false, false, false),   // open, so left for later; or the same version again
+            (.failed, .tried, .nothing, false, true, false),   // cancelled or locked: it still failed
+            (.offline, .tried, .nothing, false, false, false),
+            (.offline, .tried, .settled, true, false, false),
+            (.offline, .tried, .failed, false, true, false),
+            (.offline, .tried, .offline, false, false, true),
+            (.failed, .tried, .offline, false, true, true),   // it dropped, then went altogether
+            (.failed, .tried, .failed, false, true, false),
         ]
-        for (first, outcome, last, failed, offline) in table {
-            let sum = SecondTry.settle(first: first, outcome, last: last)
+        for (first, outcome, last, installed, failed, offline) in table {
+            let sum = SecondTry.settle(first: first, outcome, last: last, installed: installed)
             XCTAssertEqual(sum.failed, failed, "\(first) \(outcome) \(last)")
             XCTAssertEqual(sum.offline, offline, "\(first) \(outcome) \(last)")
         }
@@ -148,8 +174,11 @@ import SwiftUI
     /// A slot left out isn't "no internet"; one whose checksums couldn't be fetched is tried again like its download.
     func testABatchUsesTheSecondTry() throws {
         let app = try SwiftSource.read("AppState.swift")
-        XCTAssertTrue(app.contains("again: { forgetEnd(slot)"), "nothing is left over from the first try")
-        XCTAssertTrue(app.contains("let sum = SecondTry.settle(first: Self.tried(first), second, last: Self.tried(last))"))
+        XCTAssertTrue(app.contains("again: { elsewhere = slotsInFlight.contains(slotKey(slot)) if elsewhere { return } forgetEnd(slot)"), "nothing is left over from the first try")
+        XCTAssertTrue(app.contains("let sum = SecondTry.settle(first: Self.tried(first), second, last: elsewhere ? .settled : Self.tried(last), installed: changed)"))
+        XCTAssertTrue(app.contains("let n = work[i + 1] forgetEnd(n) next = Task {"))
+        XCTAssertTrue(app.contains("wanted: { if batchStopRequested || showLock { return false } guard let reason = skipReason(i) else { return true }"), "Stop and show lock end it there")
+        XCTAssertTrue(app.contains("case .installed?, .leftOpen?: return .settled case .cancelled?, nil: return .nothing"))
         XCTAssertTrue(app.contains("if Self.isTransient(error) { transientFailures.insert(app.installKey(variantId: variantId)) } if !OfflineBanner.stopsInstalls(error) { HistoryStore.add("))
         XCTAssertTrue(app.contains("if unattended, done == 0, failed.isEmpty { return }"))
         XCTAssertTrue(app.contains("button: failed.first.map { .show($0.id) }, urgent: true"))

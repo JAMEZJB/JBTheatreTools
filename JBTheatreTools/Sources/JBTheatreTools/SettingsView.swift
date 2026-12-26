@@ -530,6 +530,7 @@ struct SettingsBackupPanel: View {
             HStack(spacing: 10) {
                 Button("Back up all apps\u{2026}") { startBackup() }
                     .tint(.selectorBlue)
+                    .disabled(state.handingOver)   // the new launcher takes over in a moment, and would cut it off
                 Button(openingBackup ? "Opening\u{2026}" : "Restore all apps\u{2026}") { startRestore() }
                     .tint(.selectorBlue)
                     .disabled(state.fileInstallsWait || openingBackup)
@@ -539,12 +540,8 @@ struct SettingsBackupPanel: View {
                     ProgressView().controlSize(.small)
                     Text(openProgress).font(JBFont.small).foregroundStyle(Color.jbText2)
                         .lineLimit(1).truncationMode(.middle)
-                    Button("Cancel") {
-                        openCancel?.cancel()
-                        openProgress = "Stopping\u{2026}"
-                    }
-                    .controlSize(.small)
-                    .disabled(openCancel?.isCancelled ?? true)
+                    Button("Cancel") { stopOpening() }
+                        .controlSize(.small)
                 }
             }
             PageNote("Save every app's settings, and this launcher's, in one backup \u{2014} then restore them here or on a new show computer.")
@@ -560,7 +557,7 @@ struct SettingsBackupPanel: View {
             if let file = env["JBTT_OPEN_RESTORE"], !file.isEmpty { openRestore(URL(fileURLWithPath: file)) }
         }
         // Leaving the page while a backup is being opened is Cancel: nothing is kept.
-        .onDisappear { openCancel?.cancel() }
+        .onDisappear { stopOpening() }
         // A restored install location is asked about once the sheet is out of the way.
         .sheet(item: $backupSheet, onDismiss: { state.settleInstallLocation() }) { sheet in
             switch sheet {
@@ -578,6 +575,7 @@ struct SettingsBackupPanel: View {
 
     private func startBackup() {
         restoreError = nil
+        guard !state.handingOver else { return }
         backupSheet = .backup(BackupAllModel(targets: backupTargets()))
     }
 
@@ -592,6 +590,16 @@ struct SettingsBackupPanel: View {
         panel.directoryURL = SuiteBackup.documentsFolder
         guard panel.runModal() == .OK, let url = panel.url else { return }
         openRestore(url)
+    }
+
+    /// Cancel counts at once: a file on a drive that has gone away may never answer, and must not hold the launcher's own update.
+    /// Whatever the opening still brings is thrown away.
+    private func stopOpening() {
+        guard let opening = openCancel else { return }
+        opening.cancel()
+        openCancel = nil
+        openingBackup = false
+        state.endLongWork()
     }
 
     /// Opens the backup off the main thread — the archive checked, then only the files its list names unpacked — with
@@ -619,23 +627,21 @@ struct SettingsBackupPanel: View {
                     }
                 }
             }.value
+            // Cancelled, even if only after the unpacking had finished: nothing is kept, and another may be opening by now.
+            guard !cancel.isCancelled else {
+                if case .success(let (opened, _)) = result { try? FileManager.default.removeItem(at: opened.folder) }
+                return
+            }
             openingBackup = false
             state.endLongWork()
             openCancel = nil
             switch result {
             case .success(let (opened, infos)):
-                // Cancel pressed after the unpacking finished but before this ran: still cancelled, nothing kept.
-                guard !cancel.isCancelled else {
-                    try? FileManager.default.removeItem(at: opened.folder)
-                    break
-                }
                 backupSheet = .restore(RestoreAllModel(opened: opened, apps: state.rows.map(\.app), targets: backupTargets(),
                                                        infos: infos))
             case .failure(let error as SuiteBackup.Failure):
                 // The backup file itself (its format, size, or room to unpack it) \u{2014} not an app's restore answer.
                 restoreError = "Backup not opened: " + (error.errorDescription ?? "")
-            case .failure(is CancellationError):
-                break   // cancelled: nothing was kept
             case .failure(let error):
                 restoreError = "Backup not opened: " + error.localizedDescription
             }
