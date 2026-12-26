@@ -86,7 +86,7 @@ struct FindIndex {
         page("Export Setup", .backup, "new computer move machine layout"),
         page("Import Setup", .backup, "new computer move machine layout", anchor: "Export Setup"),
         page("Install from a file", .backup, "usb stick offline no internet"),
-        page("Download for another computer", .backup, "usb stick offline no internet windows mac", anchor: "Install from a file"),
+        page("Download for another computer", .backup, "usb stick offline no internet windows mac"),
         page("Appearance", .general, "dark mode light theme colour"),
         page("When I close the window", .general, "quit keep running dock tray background"),
         page("Show in the menu bar", .general, "quick launch icon tray menu bar"),

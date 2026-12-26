@@ -496,9 +496,14 @@ final class RestoreAllModelTests: XCTestCase {
         XCTAssertTrue(views.contains("""
             func run(state: AppState) async {
                 guard !state.blockedByLock("restore all") else { return }
+                guard state.beginLongWork(.restoring) else {
+                    state.inform("JB Theatre Tools Is Busy", "Nothing was restored. Try again when it has finished.")
+                    return
+                }
+                defer { state.endLongWork() }
                 await run(.live(state))
             }
-        """), "the restore isn't guarded by show lock and a damaged claude.json")
+        """), "the restore isn't guarded by show lock, a damaged claude.json and the launcher's own update")
         // A hookup that is only commented out is gone.
         XCTAssertFalse(BackupInterruptTests.code("a() // if screen.action {").contains("if screen.action {"))
     }

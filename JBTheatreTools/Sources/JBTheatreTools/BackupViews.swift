@@ -708,6 +708,11 @@ final class RestoreAllModel: ObservableObject {
     /// Show lock, or a damaged claude.json read afresh: nothing is restored (the sheet's note and button follow).
     func run(state: AppState) async {
         guard !state.blockedByLock("restore all") else { return }
+        guard state.beginLongWork(.restoring) else {
+            state.inform("JB Theatre Tools Is Busy", "Nothing was restored. Try again when it has finished.")
+            return
+        }
+        defer { state.endLongWork() }
         await run(.live(state))
     }
 

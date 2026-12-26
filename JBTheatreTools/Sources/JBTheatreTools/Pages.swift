@@ -351,6 +351,7 @@ private struct ActivityPage: View {
 
 private struct BackupPage: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var win: WindowModel
 
     var body: some View {
         SettingsBackupPanel()
@@ -363,11 +364,12 @@ private struct BackupPage: View {
             PageNote("A setup file lists which apps are installed, their editions and holds, and how the list is arranged. Import it on the other computer to install the same apps.")
             if let note = state.installsLockedNote(showLock: "Importing waits until show lock is off.") { PageNote(note, .jbWarnText) }
         }
-        PagePanel(title: "A computer with no internet", also: ["Install from a file"]) {
+        PagePanel(title: "A computer with no internet", also: ["Download for another computer", "Install from a file"], elsewhere: ["Install from a file"]) {
             HStack(spacing: 10) {
                 Button("Download for Another Computer…") { Task { await state.openOtherComputer() } }.tint(.selectorBlue)
                 Button("Install from a File…") { state.installFromFile() }.tint(.selectorBlue)
                     .disabled(state.fileInstallsWait)
+                    .foundHere("Install from a file", win)
             }
             PageNote("Save an app to a USB stick here, then install it from the stick there. It is checked the same way as a download.")
             if let note = state.installsLockedNote(showLock: "Installing waits until show lock is off.") { PageNote(note, .jbWarnText) }

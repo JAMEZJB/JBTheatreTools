@@ -127,6 +127,27 @@ public class DownloadWireTests
         Assert.Equal(300_000, await DownloadLimits.CopyAsync(new MemoryStream(new byte[300_000]), written, "x", 0, default, default));
     }
 
+    /// <summary>A connection that drops half-way is said in plain words, with the reason kept for the log. A disk that can't be
+    /// written to isn't that.</summary>
+    [Fact]
+    public async Task ADroppedConnectionIsSaidInPlainWords()
+    {
+        var why = new HttpIOException(HttpRequestError.Unknown, "Received an unexpected EOF or 0 bytes from the transport stream.");
+        var ex = await Assert.ThrowsAsync<IOException>(() => DownloadLimits.CopyAsync(new BrokenStream(why), new MemoryStream(), "x", 0, default, default));
+        Assert.Equal("The connection dropped before the download finished.", ex.Message);
+        Assert.Same(why, ex.InnerException);
+        Assert.Contains("transport stream", LogFile.Explain(ex));
+        var full = new IOException("There is not enough space on the disk.");
+        var disk = await Assert.ThrowsAsync<IOException>(() => DownloadLimits.CopyAsync(new MemoryStream(new byte[10]), new BrokenStream(full), "x", 0, default, default));
+        Assert.Same(full, disk);
+    }
+
+    private sealed class BrokenStream(Exception why) : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) => throw why;
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default) => throw why;
+    }
+
     [Fact]
     public async Task AStalledReadIsCancelledByTheReadTokenOnly()
     {

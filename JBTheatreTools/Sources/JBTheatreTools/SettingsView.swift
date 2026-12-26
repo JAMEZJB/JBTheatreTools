@@ -345,7 +345,7 @@ private struct StoragePage: View {
     var body: some View {
         PagePanel(title: "Install location") {
             Toggle("Install apps to the Applications folder", isOn: $installToApplications)
-                .disabled(state.installsLocked)   // moving installed apps is paused under show lock
+                .disabled(state.installsLocked || state.launcherDownloading || state.longWork != nil)   // moving installed apps waits for these
                 // When the setting changes, offer to move already-installed apps so they don't end up split
                 // across both locations. (single-param onChange for macOS 13 compatibility)
                 .onChange(of: installToApplications) { state.installLocationChanged(toApplications: $0) }
@@ -532,7 +532,7 @@ struct SettingsBackupPanel: View {
                     .tint(.selectorBlue)
                 Button(openingBackup ? "Opening\u{2026}" : "Restore all apps\u{2026}") { startRestore() }
                     .tint(.selectorBlue)
-                    .disabled(state.installsLocked || state.batchRunning || openingBackup)
+                    .disabled(state.fileInstallsWait || openingBackup)
             }
             if openingBackup {
                 HStack(spacing: 8) {
@@ -584,6 +584,7 @@ struct SettingsBackupPanel: View {
     private func startRestore() {
         restoreError = nil
         guard !state.blockedByLock("restore all") else { return }   // show lock, or claude.json damaged (read afresh)
+        guard !state.updatingNotice() else { return }
         let panel = NSOpenPanel()
         panel.title = "Restore All Apps"
         panel.allowedContentTypes = [SuiteBackup.bundleType]
@@ -596,6 +597,7 @@ struct SettingsBackupPanel: View {
     /// Opens the backup off the main thread — the archive checked, then only the files its list names unpacked — with
     /// one progress line and Cancel. A refused or cancelled backup leaves nothing behind and changes nothing installed.
     private func openRestore(_ url: URL) {
+        guard state.beginLongWork(.restoring) else { state.inform("JB Theatre Tools Is Busy", "Nothing was restored. Try again when it has finished."); return }
         let cancel = CancelFlag()
         openCancel = cancel
         openProgress = "Opening \(url.lastPathComponent)\u{2026}"
@@ -618,6 +620,7 @@ struct SettingsBackupPanel: View {
                 }
             }.value
             openingBackup = false
+            state.endLongWork()
             openCancel = nil
             switch result {
             case .success(let (opened, infos)):

@@ -47,6 +47,8 @@ public static class DownloadLimits
         };
     }
 
+    public const string Dropped = "The connection dropped before the download finished.";
+
     /// <summary>Copies a download as it arrives from <paramref name="source"/> to <paramref name="destination"/>, refusing
     /// it (a <see cref="DownloadTooLargeException"/>) as soon as it would pass <paramref name="max"/> (0 = no limit): the
     /// bytes past the limit are never written. <paramref name="beforeRead"/> runs before every read (the stall watchdog
@@ -61,7 +63,10 @@ public static class DownloadLimits
         while (true)
         {
             beforeRead?.Invoke();
-            int n = await source.ReadAsync(buffer, readToken).ConfigureAwait(false);
+            int n;
+            try { n = await source.ReadAsync(buffer, readToken).ConfigureAwait(false); }
+            // In plain words: what Windows says is about bytes and transport streams. A disk that is full is said as it is, below.
+            catch (Exception ex) when (ex is IOException or HttpRequestException) { throw new IOException(Dropped, ex); }
             if (n == 0) return total;
             if (max > 0) Check(name, total + n, max);   // a server that lied about the length
             await destination.WriteAsync(buffer.AsMemory(0, n), writeToken).ConfigureAwait(false);

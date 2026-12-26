@@ -67,6 +67,7 @@ public sealed partial class SettingsPages
         _goals["Back up all apps"] = _backUpAll;
         _goals["Export Setup"] = _exportSetup;
         _goals["Install from a file"] = _installFromFile;
+        _goals["Download for another computer"] = _downloadElsewhere;
         if (_trigApps.Count > 0) _goals["Apps a button may open"] = _trigApps[0];
     }
 

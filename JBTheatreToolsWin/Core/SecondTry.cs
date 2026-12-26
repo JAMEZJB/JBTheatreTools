@@ -1,0 +1,39 @@
+namespace JBTheatreTools;
+
+/// <summary>One more go for a slot of a batch whose download failed on the way (never one that failed its check, or was
+/// cancelled). Asked before the pause and again after it, whether the slot is still wanted: Stop, show lock, a hold, an app's
+/// own show lock, a removal or an update made meanwhile all end it there. The same on the Mac (SecondTry.swift).</summary>
+public static class SecondTry
+{
+    public enum Outcome
+    {
+        /// <summary>The first try stands, whatever it came to.</summary>
+        NotNeeded,
+        /// <summary>Nobody wants the slot any more, so it isn't tried again.</summary>
+        LeftOut,
+        /// <summary>It was tried again, and that try says how it went.</summary>
+        Tried,
+    }
+
+    public static async Task<Outcome> RunAsync(bool worthIt, Func<bool> wanted, Func<Task> pause, Func<Task> again)
+    {
+        if (!worthIt) return Outcome.NotNeeded;
+        if (!wanted()) return Outcome.LeftOut;
+        await pause();
+        if (!wanted()) return Outcome.LeftOut;
+        await again();
+        return Outcome.Tried;
+    }
+
+    /// <summary>How one try ended, as far as the batch's own count goes.</summary>
+    public enum End { Failed, Offline, Other }
+
+    /// <summary>What the batch makes of the two. A real failure counts, unless a second try put it right; "no internet" ends
+    /// the batch only when it is the last word on a slot that is still wanted.</summary>
+    public static (bool Failed, bool Offline) Settle(End first, Outcome outcome, End last) => outcome switch
+    {
+        Outcome.NotNeeded => (first == End.Failed, first == End.Offline),
+        Outcome.LeftOut => (first == End.Failed, false),
+        _ => (last == End.Failed || last == End.Offline && first == End.Failed, last == End.Offline),
+    };
+}

@@ -471,6 +471,7 @@ public sealed partial class MainForm
         _fromSettings = fromSettings;
         _settingsByHand = null;
         _over = false;
+        HouseTip.Away();
         _presses.Forget();
         Choose(null);
         if (page == LauncherPage.Apps)

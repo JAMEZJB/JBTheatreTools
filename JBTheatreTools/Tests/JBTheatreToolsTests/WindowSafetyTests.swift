@@ -38,6 +38,123 @@ import SwiftUI
         XCTAssertTrue(try SwiftSource.read("SettingsView.swift").contains(".disabled(state.handingOver)"))
     }
 
+    // MARK: The restart into it
+
+    func testTheLauncherDoesntRestartUnderSomethingElse() {
+        let state = state([row("dmx", installed: "v1.0.0", latest: "v1.0.0", .upToDate)])
+        guard state.restartWait() == nil else { return XCTFail("nothing is going on") }
+        state.activeSheet = .details("dmx")
+        XCTAssertEqual(state.restartWait(), .dialog)
+        state.activeSheet = nil
+        // A page's own sheet (Back Up All, Restore All), a question or a file panel: the window says so.
+        state.somethingInFront = { true }
+        XCTAssertEqual(state.restartWait(), .dialog)
+        state.unsavedEdits = { true }
+        XCTAssertEqual(state.restartWait(), .edits)
+        XCTAssertTrue(state.beginLongWork(.restoring))
+        XCTAssertEqual(state.restartWait(), .restoring)
+        state.endLongWork()
+        XCTAssertTrue(state.beginLongWork(.moving))
+        XCTAssertEqual(state.restartWait(), .moving)
+        XCTAssertTrue(state.beginSlot("dmx", row: "dmx"))
+        XCTAssertEqual(state.restartWait(), .installs)
+        state.endSlot("dmx", row: "dmx")
+        state.endLongWork()
+        state.somethingInFront = { false }
+        state.unsavedEdits = { false }
+        XCTAssertNil(state.restartWait())
+    }
+
+    /// The restart asks before it does anything, and the message says what to do first.
+    func testTheRestartAsksFirst() throws {
+        let app = try SwiftSource.read("AppState.swift")
+        let restart = try app.body(of: "func restartLauncher() async {")
+        let asks = try XCTUnwrap(restart.offset(of: "if let wait = restartWait() {")), starts = try XCTUnwrap(restart.offset(of: "handingOver = true"))
+        XCTAssertLessThan(asks, starts)
+        for wait in [RestartWait.installs, .restoring, .moving, .edits, .dialog] {
+            XCTAssertTrue(wait.message("v1.2.0").hasPrefix("JB Theatre Tools v1.2.0 is installed"), "\(wait)")
+            XCTAssertTrue(wait.message("v1.2.0").hasSuffix("(or it opens next time)."), "\(wait)")
+        }
+    }
+
+    /// The window's own answer: a sheet that isn't one of `activeSheet`.
+    func testAPagesOwnSheetCounts() {
+        let state = state(), win = WindowModel(state, defaults: nil)
+        let window = SheetWindow(contentRect: .zero, styleMask: .titled, backing: .buffered, defer: true)
+        win.window = window
+        XCTAssertNil(state.restartWait())
+        window.up = NSWindow(contentRect: .zero, styleMask: .titled, backing: .buffered, defer: true)
+        XCTAssertTrue(win.somethingInFront)
+        XCTAssertEqual(state.restartWait(), .dialog)
+    }
+    private final class SheetWindow: NSWindow {
+        var up: NSWindow?
+        override var attachedSheet: NSWindow? { up }
+    }
+
+    func testNothingIsRestoredOrMovedWhileTheLauncherUpdates() {
+        let state = state()
+        state.launcherDownloading = true
+        XCTAssertFalse(state.beginLongWork(.restoring))
+        XCTAssertFalse(state.beginLongWork(.moving))
+        XCTAssertNil(state.longWork)
+        state.launcherDownloading = false
+        XCTAssertTrue(state.beginLongWork(.restoring))
+        XCTAssertFalse(state.beginLongWork(.moving), "one at a time")
+        XCTAssertEqual(state.longWork, .restoring)
+    }
+
+    // MARK: One more try
+
+    private func secondTry(_ worthIt: Bool, wanted: [Bool]) async -> (SecondTry.Outcome, [String]) {
+        var steps: [String] = [], answers = wanted
+        let outcome = await SecondTry.run(worthIt: worthIt, wanted: { steps.append("asked"); return answers.removeFirst() },
+                                          pause: { steps.append("waited") }, again: { steps.append("tried") })
+        return (outcome, steps)
+    }
+
+    func testASecondTryIsAskedForBeforeThePauseAndAfterIt() async {
+        var got = await secondTry(false, wanted: [])
+        XCTAssertEqual(got.0, .notNeeded); XCTAssertEqual(got.1, [])
+        got = await secondTry(true, wanted: [true, true])
+        XCTAssertEqual(got.0, .tried); XCTAssertEqual(got.1, ["asked", "waited", "asked", "tried"])
+        got = await secondTry(true, wanted: [false])
+        XCTAssertEqual(got.0, .leftOut); XCTAssertEqual(got.1, ["asked"])
+        got = await secondTry(true, wanted: [true, false])
+        XCTAssertEqual(got.0, .leftOut, "Stop, show lock or a hold during the pause"); XCTAssertEqual(got.1, ["asked", "waited", "asked"])
+    }
+
+    /// What a batch counts and whether it goes on, for each way the two tries can end. The same table as Windows.
+    func testABatchCountsWhatReallyHappened() {
+        let table: [(SecondTry.End, SecondTry.Outcome, SecondTry.End, Bool, Bool)] = [
+            (.failed, .notNeeded, .failed, true, false),
+            (.offline, .notNeeded, .offline, false, true),
+            (.other, .notNeeded, .other, false, false),
+            (.failed, .leftOut, .failed, true, false),      // stopped, but it did fail
+            (.offline, .leftOut, .offline, false, false),   // held meanwhile: the rest go on
+            (.failed, .tried, .other, false, false),        // put right
+            (.offline, .tried, .other, false, false),
+            (.offline, .tried, .failed, true, false),
+            (.offline, .tried, .offline, false, true),
+            (.failed, .tried, .offline, true, true),        // it dropped, then went altogether
+        ]
+        for (first, outcome, last, failed, offline) in table {
+            let sum = SecondTry.settle(first: first, outcome, last: last)
+            XCTAssertEqual(sum.failed, failed, "\(first) \(outcome) \(last)")
+            XCTAssertEqual(sum.offline, offline, "\(first) \(outcome) \(last)")
+        }
+    }
+
+    /// A slot left out isn't "no internet"; one whose checksums couldn't be fetched is tried again like its download.
+    func testABatchUsesTheSecondTry() throws {
+        let app = try SwiftSource.read("AppState.swift")
+        XCTAssertTrue(app.contains("again: { forgetEnd(slot)"), "nothing is left over from the first try")
+        XCTAssertTrue(app.contains("let sum = SecondTry.settle(first: Self.tried(first), second, last: Self.tried(last))"))
+        XCTAssertTrue(app.contains("if Self.isTransient(error) { transientFailures.insert(app.installKey(variantId: variantId)) } if !OfflineBanner.stopsInstalls(error) { HistoryStore.add("))
+        XCTAssertTrue(app.contains("if unattended, done == 0, failed.isEmpty { return }"))
+        XCTAssertTrue(app.contains("button: failed.first.map { .show($0.id) }, urgent: true"))
+    }
+
     func testNoInternetStopsTheDownloadAlreadyStarted() throws {
         XCTAssertTrue(try SwiftSource.read("AppState.swift").contains("if next != nil, i + 1 < work.count { downloadTasks[work[i + 1].id]?.cancel() }"))
     }
@@ -101,6 +218,26 @@ import SwiftUI
         state.preview(accessRefused: AccessWords.refused(.server))
         state.authModeChanged()
         XCTAssertNil(state.accessRefused)
+    }
+
+    /// Saving another token is enough; with no internet no check comes along to take the banner away.
+    func testANewTokenTakesTheRefusedBannerAway() throws {
+        let save = try SwiftSource.read("AppState.swift").body(of: "func setToken(_ token: String) {")
+        XCTAssertTrue(save.contains("accessRefused = nil"))
+    }
+
+    // MARK: Find
+
+    func testFindLeadsToTheRightButton() throws {
+        func anchor(_ title: String) -> String? {
+            for entry in FindIndex.places where entry.title == title { if case .page(_, let anchor) = entry.target { return anchor } }
+            return nil
+        }
+        XCTAssertEqual(anchor("Download for another computer"), "Download for another computer")
+        XCTAssertEqual(anchor("Install from a file"), "Install from a file")
+        let pages = try SwiftSource.read("Pages.swift")
+        XCTAssertTrue(pages.contains("also: [\"Download for another computer\", \"Install from a file\"], elsewhere: [\"Install from a file\"]"))
+        XCTAssertTrue(pages.contains(".disabled(state.fileInstallsWait) .foundHere(\"Install from a file\", win)"))
     }
 
     // MARK: The web trigger

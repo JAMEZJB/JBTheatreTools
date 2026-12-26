@@ -145,7 +145,7 @@ The same features on every launcher (the few that don't apply to Android are mar
   Settings has a short guide.
   Not on Android: the dashboard and Node-RED run on a show computer, not a phone or tablet.
 - **Set up a computer that has no internet** *(desktop)* — on a computer with internet, Download for Another Computer
-  (Backup & setup, or an app's ⋯ menu) saves an app's newest release for Windows or macOS, in a folder of its own, with
+  (in Backup & setup) saves an app's newest release for Windows or macOS, in a folder of its own, with
   the two files that vouch for it. Copy that folder to the other computer and choose Install from a File there: the
   launcher works out the app, edition and version from the signed files, and refuses anything that was changed, renamed
   or made for another kind of computer.

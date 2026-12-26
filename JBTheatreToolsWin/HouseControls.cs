@@ -1624,6 +1624,7 @@ internal static class HouseTip
             int dpi = DpiOf(e.AssociatedControl, e.AssociatedWindow);
             var size = TextRenderer.MeasureText(text, FontFor(dpi), new Size(Theme.Px(360, dpi), int.MaxValue), Flags);
             e.ToolTipSize = new Size(size.Width + 2 * Theme.Px(8, dpi), size.Height + 2 * Theme.Px(5, dpi));
+            if (e.AssociatedControl is { } about && !string.IsNullOrEmpty(tip.GetToolTip(about))) Rises(tip, about);
         };
         tip.Draw += (_, e) =>
         {
@@ -1634,15 +1635,77 @@ internal static class HouseTip
             using (var pen = new Pen(Theme.Line(dark))) g.DrawRectangle(pen, 0, 0, e.Bounds.Width - 1, e.Bounds.Height - 1);
             var text = Rectangle.Inflate(e.Bounds, -Theme.Px(8, dpi), -Theme.Px(5, dpi));
             TextRenderer.DrawText(g, e.ToolTipText, FontFor(dpi), text, Theme.Fg(dark), Theme.Raised(dark), Flags);
-            RoundOnce(g, dark);
+            Finish(g, dark);
         };
+    }
+
+    // The tooltip that is up, and what it is about. Left to itself one stays for five seconds after the pointer has gone, or
+    // after its page has, with the next one's beside it.
+    private static (ToolTip Tip, Control About)? _up;
+    private static readonly System.Windows.Forms.Timer Look = LookAgain();
+
+    private static System.Windows.Forms.Timer LookAgain()
+    {
+        var timer = new System.Windows.Forms.Timer { Interval = 100 };
+        timer.Tick += (_, _) => { if (_up is not { } up || !PointerOn(up.About)) Away(); };
+        return timer;
+    }
+
+    private static void Rises(ToolTip tip, Control about)
+    {
+        if (_up is { } other && other.Tip != tip) Away();
+        _up = (tip, about);
+        Look.Enabled = PointerOn(about);   // one the keyboard brought up has nothing to do with the pointer
+    }
+
+    /// <summary>Takes away the tooltip that is showing, if one is.</summary>
+    public static void Away()
+    {
+        Look.Stop();
+        if (_up is not { } up) return;
+        _up = null;
+        up.Tip.Active = false;   // hides it
+        up.Tip.Active = true;
+    }
+
+    private static bool PointerOn(Control c)
+    {
+        if (c.IsDisposed || !c.Visible) return false;
+        for (var under = Control.FromChildHandle(WindowFromPoint(Cursor.Position)); under != null; under = under.Parent)
+            if (under == c) return true;
+        return false;
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point p);
+
+    /// <summary>A tooltip hangs under what it is about, so it can lie over the next row's button: the mouse goes through it,
+    /// to whatever is underneath. (Windows' own flag for this only reaches the control the tooltip belongs to.)</summary>
+    private sealed class LetsClicksThrough : NativeWindow
+    {
+        private const int WM_NCHITTEST = 0x0084, WM_NCDESTROY = 0x0082, HTTRANSPARENT = -1;
+        private static readonly Dictionary<IntPtr, LetsClicksThrough> All = new();
+
+        public static void Add(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || All.ContainsKey(hwnd)) return;
+            var one = new LetsClicksThrough();
+            one.AssignHandle(hwnd);
+            All[hwnd] = one;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_NCHITTEST) { m.Result = HTTRANSPARENT; return; }
+            if (m.Msg == WM_NCDESTROY) All.Remove(m.HWnd);
+            base.WndProc(ref m);
+        }
     }
 
     [DllImport("user32.dll")] private static extern IntPtr WindowFromDC(IntPtr hdc);
 
     /// <summary>Windows 11's small rounded corners + a Line-coloured DWM border on the tooltip window (found from the
-    /// DC it paints into). Cheap to repeat; the border colour follows the theme.</summary>
-    private static void RoundOnce(Graphics g, bool dark)
+    /// DC it paints into), and the mouse let through it. Cheap to repeat; the border colour follows the theme.</summary>
+    private static void Finish(Graphics g, bool dark)
     {
         IntPtr hwnd = IntPtr.Zero;
         try
@@ -1651,6 +1714,7 @@ internal static class HouseTip
             try { hwnd = WindowFromDC(hdc); } finally { g.ReleaseHdc(hdc); }
         }
         catch { return; }
+        LetsClicksThrough.Add(hwnd);
         HouseDraw.RoundPopup(hwnd, Theme.Line(dark));
     }
 }

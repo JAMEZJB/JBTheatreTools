@@ -241,10 +241,13 @@ struct PagePanel<Content: View>: View {
     let title: String
     /// Other lines on it Find can lead to.
     var also: [String] = []
+    /// Of those, the ones whose own control isn't the panel's first: it takes the keyboard itself (`foundHere`).
+    var elsewhere: [String] = []
     var heading = true
     @ViewBuilder let content: Content
 
     private var found: Bool { win.outlined.map { $0 == title || also.contains($0) } ?? false }
+    private var takesKeyboard: Bool { win.outlined.map { found && !elsewhere.contains($0) } ?? false }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -262,9 +265,14 @@ struct PagePanel<Content: View>: View {
         .background(RoundedRectangle(cornerRadius: JBRadius.panel, style: .continuous).fill(Color.jbSurface))
         .overlay(RoundedRectangle(cornerRadius: JBRadius.panel, style: .continuous).strokeBorder(Color.jbLine))
         .focusRing(found, radius: JBRadius.panel)
-        .background(FirstControl(take: found))
+        .background(FirstControl(take: takesKeyboard))
         .id(title)
     }
+}
+
+extension View {
+    /// The control Find leads to for `line`, on a panel that names it in `elsewhere`.
+    @MainActor func foundHere(_ line: String, _ win: WindowModel) -> some View { background(FirstControl(take: win.outlined == line)) }
 }
 
 /// Puts the keyboard on the first control inside the panel it lies behind, once, when `take` turns on.

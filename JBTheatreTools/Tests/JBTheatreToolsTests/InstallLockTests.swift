@@ -313,7 +313,7 @@ final class InstallLockTests: XCTestCase {
             XCTAssertTrue(state.contains("blockedByLock(\(path))"), path)
         }
         let restore = try SwiftSource.read("SettingsView.swift").body(of: "private func startRestore() {")
-        try XCTAssertInOrder(restore, ["guard !state.blockedByLock(\"restore all\") else { return }", "NSOpenPanel()"])
+        try XCTAssertInOrder(restore, ["guard !state.blockedByLock(\"restore all\") else { return }", "guard !state.updatingNotice() else { return }", "NSOpenPanel()"])
     }
 
     /// Rows, the row menu, Update All / Download All, Import Setup and Restore are off while installs are locked (show lock
@@ -329,7 +329,7 @@ final class InstallLockTests: XCTestCase {
         XCTAssertTrue(try SwiftSource.read("TopBar.swift").contains("state.hasVisibleRows, state.hasCredentials, !state.installsLocked,"))
         XCTAssertEqual(try SwiftSource.read("Pages.swift").count(of: ".disabled(state.fileInstallsWait)"), 2, "Import Setup, Install from a File")
         XCTAssertTrue(try SwiftSource.read("AppStateWindow.swift").contains("var fileInstallsWait: Bool { installsLocked || batchRunning || launcherDownloading }"))
-        XCTAssertTrue(try SwiftSource.read("SettingsView.swift").contains(".disabled(state.installsLocked || state.batchRunning || openingBackup)"))
+        XCTAssertTrue(try SwiftSource.read("SettingsView.swift").contains(".disabled(state.fileInstallsWait || openingBackup)"))
     }
 
     /// The reader the wiring tests use: a call that is only commented out is gone; spacing doesn't matter; text in a

@@ -117,6 +117,7 @@ struct TriggerFields: Equatable {
         sectionsOpen = on(Self.sectionsKey)
         settingsOpen = on(Self.settingsKey)
         state.unsavedEdits = { [weak self] in self?.mustAsk ?? false }
+        state.somethingInFront = { [weak self] in self?.somethingInFront ?? false }
     }
 
     // MARK: Remembered
@@ -370,9 +371,10 @@ struct TriggerFields: Equatable {
     // MARK: The keys the menus own
 
     /// A dialog, a sheet or an open menu is up: nothing behind it answers a shortcut.
-    var dialogUp: Bool {
-        state.activeSheet != nil || state.showKeychainExplainer || NSApp?.modalWindow != nil || window?.attachedSheet != nil
-            || appsHandle.window?.attachedSheet != nil || sidebarHandle.window?.attachedSheet != nil || RunLoop.main.currentMode == .eventTracking
+    var dialogUp: Bool { state.activeSheet != nil || state.showKeychainExplainer || somethingInFront || RunLoop.main.currentMode == .eventTracking }
+    /// A sheet of any page, a question or a file panel.
+    var somethingInFront: Bool {
+        NSApp?.modalWindow != nil || [window, appsHandle.window, sidebarHandle.window].contains { $0?.attachedSheet != nil }
     }
     var free: Bool { !dialogUp && !findOpen }
     private var typing: Bool { (window ?? appsHandle.window)?.firstResponder is NSText }

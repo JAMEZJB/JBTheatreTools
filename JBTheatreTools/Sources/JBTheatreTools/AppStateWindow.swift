@@ -229,7 +229,7 @@ extension AppState {
     var fileInstallsWait: Bool { installsLocked || batchRunning || launcherDownloading }
 
     /// The launcher is updating itself and restarts at the end, which would cut an install off.
-    private func updatingNotice() -> Bool {
+    func updatingNotice() -> Bool {
         guard launcherDownloading else { return false }
         notice("JB Theatre Tools Is Updating", "It restarts when that is done. Choose the file again after that.")
         return true

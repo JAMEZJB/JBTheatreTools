@@ -39,6 +39,22 @@ public sealed class WindowSafetyTests
         Assert.True(Window.Contains("h.DragLost += CancelDrag;"));
     }
 
+    /// <summary>Giving a drag up puts the apps back in the order they were in, and takes the card away.</summary>
+    [Fact]
+    public void AGivenUpDragChangesNothing()
+    {
+        var cancel = Member(Window, "private void CancelDrag()");
+        int half = cancel.IndexOf("elseif(_dragSectionis{}heading)", StringComparison.Ordinal);
+        Assert.True(half > 0);
+        string app = cancel[..half], section = cancel[half..];
+        int back = app.IndexOf("if(_orderBefore!=null){_rows.Clear();_rows.AddRange(_orderBefore);}", StringComparison.Ordinal);
+        int listed = app.IndexOf("ReindexList();", StringComparison.Ordinal);
+        Assert.True(back > 0 && listed > back, "the order goes back before the list is drawn again");
+        Assert.True(app.IndexOf("_dragRow=null;", StringComparison.Ordinal) < app.IndexOf("row.ForgetDrag();", StringComparison.Ordinal));
+        foreach (var part in new[] { app, section }) Assert.Contains("EndCard();", part);
+        Assert.DoesNotContain("_settings.Save()", cancel);
+    }
+
     [Fact]
     public void ShowLockAnswersBehindFindAndDuringADrag()
     {
@@ -50,7 +66,7 @@ public sealed class WindowSafetyTests
     [Fact]
     public void NothingStartsWhileTheNewLauncherTakesOver()
     {
-        Assert.StartsWith("if(_handingOver)", Member(Window, "private bool BlockedByLock(string what)").TrimStart('{'));
+        Assert.Matches(@"^\{?if\(_handingOver\)\{Log\.Write\([^;]*\);returntrue;\}", Member(Window, "private bool BlockedByLock(string what)"));
         var update = Member(Window, "private async Task UpdateLauncherAsync(string? expectedTag = null)");
         int on = update.IndexOf("SetHandingOver(true);", StringComparison.Ordinal);
         Assert.True(on >= 0 && on < update.IndexOf("LauncherUpdate.StartNewAsync(", StringComparison.Ordinal));
@@ -61,17 +77,111 @@ public sealed class WindowSafetyTests
         Assert.Contains("if(_launcherUpdating){Refuse(updating", Member(Window, "private async Task InstallFromFileAsync()"));
     }
 
+    /// <summary>Every place in the window that puts an app in or takes one out asks first; a new one that doesn't fails here.</summary>
+    [Fact]
+    public void EveryInstallAndRemovalAsksWhetherItMay()
+    {
+        foreach (var (call, places) in new[] { ("InstallManager.Shared.Install(", 2), ("InstallManager.Shared.Uninstall(", 1) })
+            Assert.Equal(places, Window.All(call).Count());
+        foreach (var (method, call) in new[]
+        {
+            ("private async Task InstallFromFileAsync()", "InstallManager.Shared.Install("),
+            ("private async Task<Exception?> InstallDownloadedCoreAsync(", "InstallManager.Shared.Install("),
+            ("private async void Uninstall(AppRowControl row)", "InstallManager.Shared.Uninstall("),
+        })
+        {
+            var body = Body(method);
+            int asks = body.IndexOf("BlockedByLock(", StringComparison.Ordinal), does = body.IndexOf(call, StringComparison.Ordinal);
+            Assert.True(asks >= 0 && does > asks, method);
+        }
+    }
+
+    /// <summary>A method's body, from as much of its declaration as is needed to find it.</summary>
+    private static string Body(string start)
+    {
+        int at = Window.IndexOf(start);
+        Assert.True(at >= 0, $"no longer declared: {start}");
+        var from = Window.From(at);
+        return from.Block(from.IndexOf("{")).ToString();
+    }
+
+    private static async Task<(SecondTry.Outcome Outcome, string Steps)> Try(bool worthIt, params bool[] wanted)
+    {
+        var steps = new List<string>();
+        var answers = new Queue<bool>(wanted);
+        var outcome = await SecondTry.RunAsync(worthIt, () => { steps.Add("asked"); return answers.Dequeue(); },
+            () => { steps.Add("waited"); return Task.CompletedTask; }, () => { steps.Add("tried"); return Task.CompletedTask; });
+        return (outcome, string.Join(" ", steps));
+    }
+
+    /// <summary>Stop, show lock, a hold or a removal: asked about before the pause and again after it.</summary>
+    [Fact]
+    public async Task ASecondTryIsAskedForBeforeThePauseAndAfterIt()
+    {
+        Assert.Equal((SecondTry.Outcome.NotNeeded, ""), await Try(false));
+        Assert.Equal((SecondTry.Outcome.Tried, "asked waited asked tried"), await Try(true, true, true));
+        Assert.Equal((SecondTry.Outcome.LeftOut, "asked"), await Try(true, false));
+        Assert.Equal((SecondTry.Outcome.LeftOut, "asked waited asked"), await Try(true, true, false));
+    }
+
+    /// <summary>What a batch counts and whether it goes on, for each way the two tries can end.</summary>
+    [Theory]
+    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.NotNeeded, SecondTry.End.Failed, true, false)]
+    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.NotNeeded, SecondTry.End.Offline, false, true)]
+    [InlineData(SecondTry.End.Other, SecondTry.Outcome.NotNeeded, SecondTry.End.Other, false, false)]
+    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.LeftOut, SecondTry.End.Failed, true, false)]     // stopped, but it did fail
+    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.LeftOut, SecondTry.End.Offline, false, false)]  // held meanwhile: the rest go on
+    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.Tried, SecondTry.End.Other, false, false)]       // put right
+    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.Tried, SecondTry.End.Other, false, false)]
+    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.Tried, SecondTry.End.Failed, true, false)]
+    [InlineData(SecondTry.End.Offline, SecondTry.Outcome.Tried, SecondTry.End.Offline, false, true)]
+    [InlineData(SecondTry.End.Failed, SecondTry.Outcome.Tried, SecondTry.End.Offline, true, true)]       // it dropped, then went altogether
+    public void ABatchCountsWhatReallyHappened(SecondTry.End first, SecondTry.Outcome outcome, SecondTry.End last, bool failed, bool offline) =>
+        Assert.Equal((failed, offline), SecondTry.Settle(first, outcome, last));
+
     [Fact]
     public void ABatchAsksOnceMoreBeforeItSaysThereIsNoInternet()
     {
         var run = Window.From(Window.IndexOf("private async Task<List<(string Name, string Version)>> RunSlotsAsync(")).ToString();
-        int first = run.IndexOf("if(d==null&&_offlineSlots.Contains(key)){awaitTask.Delay(2000);", StringComparison.Ordinal);
+        int first = run.IndexOf("if(d==null&&_offlineSlots.Contains(key)){varsecond=awaitSecondTry.RunAsync(true,()=>Wanted(i),", StringComparison.Ordinal);
         Assert.True(first >= 0);
         int again = run.IndexOf("d=awaitDownloadSlotAsync(", first, StringComparison.Ordinal), end = run.IndexOf("offline=true;break;", first, StringComparison.Ordinal);
         Assert.True(again > first && end > again);
+        Assert.Equal(2, run.Split("SecondTry.RunAsync(").Length - 1);
+        Assert.Equal(2, run.Split("Task.Delay(2000)").Length - 1);   // no pause of its own anywhere else
+        Assert.Contains("boolWanted(inti){if(token.IsCancellationRequested||Locked)returnfalse;if(SkipReason(i)isnot{}why)returntrue;", run);
+        // Left out during the pause: it isn't "no internet". Something answered: the banner goes, whatever the answer was.
+        Assert.Contains("if(!triedAgain)_offlineSlots.Remove(key);elseif(_offlineSlots.Contains(key)){offline=true;break;}elseif(d!=null||_lastFailure.ContainsKey(key))SetOffline(false);", run);
+        Assert.Contains("var(failed,noInternet)=SecondTry.Settle(first,retry,last);err=!failed?null:last==SecondTry.End.Failed?err:firstErr;offline=noInternet;", run);
+        Assert.Contains("if(!noInternet){_offlineSlots.Remove(key);if(answered)SetOffline(false);}", run);
         Assert.Contains("if(next!=null)StopDownload(work[i+1].row,nextKey);break;", run);
         // One left by an earlier try says nothing about a slot that something else is already installing.
         Assert.Contains("_lastFailure.Remove(key);_offlineSlots.Remove(key);", Window.ToString());
+        // Nor is it the app's own failure when the connection goes before its checksums are fetched.
+        var install = Body("private async Task<Exception?> InstallDownloadedCoreAsync(");
+        int offline = install.IndexOf("catch(Exceptionex)when(OfflineBanner.IsOffline(ex))", StringComparison.Ordinal);
+        Assert.True(offline > 0 && offline < install.IndexOf("FailSlot(", offline, StringComparison.Ordinal));
+    }
+
+    /// <summary>A tooltip hangs over the next app: the mouse goes through it, and it goes when its app or page does.</summary>
+    [Fact]
+    public void ATooltipIsNeverInTheWay()
+    {
+        var tips = CSharpSource.Read(Path.Combine(Folder(), "HouseControls.cs")).ToString();
+        Assert.Contains("if(m.Msg==WM_NCHITTEST){m.Result=HTTRANSPARENT;return;}", tips);
+        Assert.Contains("LetsClicksThrough.Add(hwnd);", tips);
+        Assert.Contains("HouseTip.Away();", Body("private bool Go(LauncherPage page,"));
+        Assert.Contains("HouseTip.Away();", Member(Window, "private void ApplyViewMode()"));
+        foreach (var file in Directory.GetFiles(Folder(), "*.cs"))   // none made any other way
+            if (!file.EndsWith("HouseControls.cs", StringComparison.Ordinal)) Assert.False(CSharpSource.Read(file).Contains("new ToolTip()"), Path.GetFileName(file));
+    }
+
+    [Fact]
+    public void FindLeadsToTheRightButton()
+    {
+        var place = FindIndex.Places.Single(p => p.Title == "Download for another computer");
+        Assert.Equal(place.Title, place.Goal);
+        Assert.True(CSharpSource.Pages(Folder()).Contains("_goals[\"Download for another computer\"] = _downloadElsewhere;"));
     }
 
     [Fact]

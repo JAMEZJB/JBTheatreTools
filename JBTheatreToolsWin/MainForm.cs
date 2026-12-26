@@ -2191,6 +2191,17 @@ public sealed partial class MainForm : Form
             if (interactive) Say(SpokenWords.Cancelled(row.App.Name + row.App.VariantSuffix(variantId), fromVersion));
             return null;
         }
+        catch (Exception ex) when (OfflineBanner.IsOffline(ex))
+        {
+            // The connection went before the checksums were fetched: nothing was installed, so the row goes back to what it said.
+            row.SetPhase(null);
+            await Task.Run(() => InstallManager.TryDelete(cache));   // before the next try, which downloads to the same place
+            _offlineSlots.Add(slotKey);
+            SetOffline(true);
+            Log.Write($"install {row.App.Id} {rel.TagName}: no internet connection for its checksums; nothing was installed");
+            if (interactive) Message(OfflineBanner.NothingStarted, now: true);
+            return ex;
+        }
         catch (Exception ex)
         {
             FailSlot(row, ex, interactive, variantId, rel.TagName, d.Unattended);
@@ -2290,6 +2301,14 @@ public sealed partial class MainForm : Form
             var skip = BatchEligibility.Check(tag == null, installedAtStart[i], now, IsHeld(row.App.Id), AppLockedNow(row.App.Id), target);
             return BatchEligibility.Words(skip, target);
         }
+        // Still to be tried again: asked before the pause and after it.
+        bool Wanted(int i)
+        {
+            if (token.IsCancellationRequested || Locked) return false;
+            if (SkipReason(i) is not { } why) return true;
+            Log.Write($"{title}: {work[i].row.App.Id} {why} — retry skipped");
+            return false;
+        }
         Task<Downloaded?>? next = null;
         var nextKey = "";
         bool stopped = false;
@@ -2318,13 +2337,15 @@ public sealed partial class MainForm : Form
                 var d = await current;                                   // download N done (or failed + recorded)
                 next = null;
                 // No internet connection: asked once more after a pause (one name lookup can fail by itself), then nothing more can start.
+                bool triedAgain = false;
                 if (d == null && _offlineSlots.Contains(key))
                 {
-                    await Task.Delay(2000);
-                    if (!token.IsCancellationRequested && !Locked && SkipReason(i) == null)
-                        d = await DownloadSlotAsync(row, tag, vid, interactive: false, unattended, token);
-                    if (d != null) SetOffline(false);
+                    var second = await SecondTry.RunAsync(true, () => Wanted(i), () => Task.Delay(2000),
+                                                          async () => d = await DownloadSlotAsync(row, tag, vid, interactive: false, unattended, token));
+                    triedAgain = second == SecondTry.Outcome.Tried;
+                    if (!triedAgain) _offlineSlots.Remove(key);
                     else if (_offlineSlots.Contains(key)) { offline = true; break; }
+                    else if (d != null || _lastFailure.ContainsKey(key)) SetOffline(false);   // something answered, whatever it said
                 }
                 // The download server said it's busy: start nothing more (see below).
                 bool busyNow = d == null && _lastFailure.TryGetValue(key, out var bf) && IsBusyAnswer(bf);
@@ -2343,30 +2364,33 @@ public sealed partial class MainForm : Form
                 }
                 else if (d != null) err = await InstallDownloadedAsync(d, interactive: false);   // …verify + extract N meanwhile
                 else err = _lastFailure.TryGetValue(key, out var fe) ? fe : null;                  // a skip or cancel isn't a failure
-                if (err != null && !IsBusyAnswer(err) && IsTransient(err) && !token.IsCancellationRequested && !Locked && SkipReason(i) == null)
+                SecondTry.End Ended() => _offlineSlots.Contains(key) ? SecondTry.End.Offline : err != null ? SecondTry.End.Failed : SecondTry.End.Other;
+                var (first, firstErr, answered) = (Ended(), err, false);
+                var retry = await SecondTry.RunAsync(err != null && !triedAgain && !IsBusyAnswer(err) && IsTransient(err), () => Wanted(i), () =>
                 {
-                    Log.Write($"install {row.App.Id}: retrying once after a transient error: {err.Message}");
-                    await Task.Delay(2000);
-                    // Asked again after the wait: a hold, an app's own show lock, a removal or an update made meanwhile.
-                    if (token.IsCancellationRequested || Locked) err = null;
-                    else if (SkipReason(i) is { } afterWait)
+                    Log.Write($"install {row.App.Id}: retrying once after a transient error: {err!.Message}");
+                    return Task.Delay(2000);
+                }, async () =>
+                {
+                    err = null;   // this try says how it went
+                    var rd = await DownloadSlotAsync(row, tag, vid, interactive: false, unattended, token);
+                    if (rd != null && SkipReason(i) is { } lateRetry)
                     {
-                        Log.Write($"{title}: {row.App.Id} {afterWait} — retry skipped");
-                        err = null;
+                        DiscardDownloaded(rd);
+                        Log.Write($"{title}: {row.App.Id} {lateRetry} — retry skipped");
                     }
-                    else
-                    {
-                        var rd = await DownloadSlotAsync(row, tag, vid, interactive: false, unattended, token);
-                        if (rd != null && SkipReason(i) is { } lateRetry)
-                        {
-                            DiscardDownloaded(rd);
-                            Log.Write($"{title}: {row.App.Id} {lateRetry} — retry skipped");
-                            err = null;
-                        }
-                        else if (rd == null && _offlineSlots.Contains(key)) offline = true;   // it still failed, and nothing more can start
-                        else err = rd != null ? await InstallDownloadedAsync(rd, interactive: false)
-                                              : (_lastFailure.TryGetValue(key, out var re) ? re : null);
-                    }
+                    else if (rd != null) err = await InstallDownloadedAsync(rd, interactive: false);
+                    else if (_lastFailure.TryGetValue(key, out var re)) err = re;
+                    answered = rd != null || err != null;
+                });
+                var last = Ended();
+                var (failed, noInternet) = SecondTry.Settle(first, retry, last);
+                err = !failed ? null : last == SecondTry.End.Failed ? err : firstErr;
+                offline = noInternet;   // nothing more can start
+                if (!noInternet)
+                {
+                    _offlineSlots.Remove(key);
+                    if (answered) SetOffline(false);
                 }
                 if (err != null)
                     failures.Add((row, row.App.Name + row.App.VariantSuffix(vid), err.Message));

@@ -344,6 +344,7 @@ public sealed class LogFile : IDisposable
             System.Net.Http.HttpRequestException { InnerException: System.Net.Sockets.SocketException s } => Socket(s),
             System.Net.Http.HttpRequestException h => h.Message,
             System.Net.Sockets.SocketException s => Socket(s),
+            IOException { InnerException: { } cause } => $"{e.Message} {cause.Message}",
             _ => e.Message,
         };
         return $"{why} ({e.GetType().Name})";

@@ -38,7 +38,7 @@ public static class FindIndex
         new("Export Setup", "backup", "new computer move machine layout"),
         new("Import Setup", "backup", "new computer move machine layout", "Export Setup"),
         new("Install from a file", "backup", "usb stick offline no internet"),
-        new("Download for another computer", "backup", "usb stick offline no internet windows mac", "Install from a file"),
+        new("Download for another computer", "backup", "usb stick offline no internet windows mac"),
         new("Appearance", "general", "dark mode light theme colour"),
         new("When I close the window", "general", "quit keep running dock tray background"),
         new("Show in the tray", "general", "quick launch icon tray menu bar"),

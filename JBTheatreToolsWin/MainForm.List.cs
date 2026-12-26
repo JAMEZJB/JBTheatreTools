@@ -83,6 +83,7 @@ public sealed partial class MainForm
     {
         bool grid = Grid;
         _viewPick.SelectedIndex = grid ? 1 : 0;
+        HouseTip.Away();
         _presses.Forget();
         Choose(null);
         _list.SuspendLayout();
