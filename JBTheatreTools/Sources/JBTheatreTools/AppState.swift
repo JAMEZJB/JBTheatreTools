@@ -383,6 +383,9 @@ final class AppState: ObservableObject {
     private var batchIds: Set<String> = []
     /// In-flight downloads by row id — cancelled by the row's Cancel button or a batch Stop.
     private var downloadTasks: [String: Task<Void, Error>] = [:]
+    /// The transfer a batch's look-ahead started. The batch cancels this one and never the row's: that may be the person's own
+    /// Retry, once the look-ahead has ended.
+    private var aheadTransfer: Task<Void, Error>?
     /// The check after each download (SHA256SUMS, its signature, the hash), by install slot, with the row it shows on:
     /// the row's Cancel and show lock stop it, up to the moment the install itself starts. Stop batch doesn't (a slot
     /// that has finished downloading still installs).
@@ -539,8 +542,9 @@ final class AppState: ObservableObject {
 
     /// Sets what a preview shows; only on a preview.
     func preview(checking: Bool = false, showLock: Bool? = nil, held: Set<String>? = nil, lockedApps: Set<String>? = nil, lastWorked: Date?? = nil,
-                 batch: BatchProgress? = nil, offline: Bool = false, accessRefused: String? = nil) {
+                 batch: BatchProgress? = nil, offline: Bool = false, accessRefused: String? = nil, server: String? = nil) {
         guard isPreview else { return }
+        if let server { (serverBase, keychainExplained) = (server, true) }   // a stand-in server: downloads never ask the Keychain
         self.checking = checking
         self.offline = offline
         self.accessRefused = accessRefused
@@ -1754,7 +1758,7 @@ final class AppState: ObservableObject {
             endedBusy = true
             batchStopRequested = true
             if let n = next {
-                if i + 1 < work.count { downloadTasks[work[i + 1].id]?.cancel() }
+                aheadTransfer?.cancel()
                 if let nd = await n.value { discard(nd) }
                 next = nil
             }
@@ -1780,7 +1784,7 @@ final class AppState: ObservableObject {
             // Its look-ahead download may have failed already: that reason is this batch's, and stays.
             if next == nil { forgetEnd(slot) }
             if let reason = skipReason(i) {
-                if next != nil { downloadTasks[slot.id]?.cancel() }   // its look-ahead download: no point finishing it
+                if next != nil { aheadTransfer?.cancel() }   // its look-ahead download: no point finishing it
                 if let n = next, let d = await n.value { discard(d) }
                 next = nil
                 forgetEnd(slot)
@@ -1800,7 +1804,8 @@ final class AppState: ObservableObject {
             if busyAnswer == nil, i + 1 < work.count, !batchStopRequested, skipReason(i + 1) == nil {
                 let n = work[i + 1]                           // start download N+1 now…
                 forgetEnd(n)                                  // nothing left from an earlier batch
-                next = Task { await self.downloadPhase(n.id, tag: n.tag, variantOverride: n.variant, unattended: unattended) }
+                aheadTransfer = nil
+                next = Task { await self.downloadPhase(n.id, tag: n.tag, variantOverride: n.variant, unattended: unattended, ahead: true) }
             }
             if let d {
                 if let reason = skipReason(i) {
@@ -1848,7 +1853,7 @@ final class AppState: ObservableObject {
                 // No internet: the rest would only fail one by one.
                 wentOffline = true
                 batchStopRequested = true
-                if next != nil, i + 1 < work.count { downloadTasks[work[i + 1].id]?.cancel() }   // nor the one already started
+                if next != nil { aheadTransfer?.cancel() }   // nor the one already started
             }
             // Stopped by the person already: that is what ended it, and nothing more was going to start.
             if let busy = busyAnswer, !batchStopRequested {
@@ -2323,7 +2328,7 @@ final class AppState: ObservableObject {
     /// slot; on failure it records the error, ends busy and returns nil. Nothing here touches the disk beyond
     /// the download itself.
     private func downloadPhase(_ id: String, tag: String?, variantOverride: String?, unattended: Bool = false,
-                               lenient: Bool = false) async -> Downloaded? {
+                               lenient: Bool = false, ahead: Bool = false) async -> Downloaded? {
         guard let app = rows.first(where: { $0.id == id })?.app else { return nil }
         guard !blockedByLock("install \(id)") else { return nil }
         // The launcher is updating itself (it restarts at the end): nothing new starts meanwhile.
@@ -2424,6 +2429,7 @@ final class AppState: ObservableObject {
             }
         }
         downloadTasks[id] = download
+        if ahead { aheadTransfer = download }
         update(id) { $0.cancellable = true }
         do {
             try await download.value

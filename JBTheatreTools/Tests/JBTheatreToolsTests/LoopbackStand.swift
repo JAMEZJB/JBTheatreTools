@@ -9,6 +9,8 @@ final class LoopbackStand {
         var status: Int
         var headers: [String] = []
         var body: Data
+        /// The answer waits for this (the others don't).
+        var held: DispatchSemaphore?
         init(_ status: Int, headers: [String] = [], body: Data) { self.status = status; self.headers = headers; self.body = body }
         init(_ status: Int, headers: [String] = [], text: String) { self.init(status, headers: headers, body: Data(text.utf8)) }
     }
@@ -40,7 +42,11 @@ final class LoopbackStand {
                 let extra = r.headers.map { "\($0)\r\n" }.joined()
                 var out = Data("HTTP/1.1 \(r.status) X\r\nContent-Type: application/octet-stream\r\n\(extra)Content-Length: \(r.body.count)\r\nConnection: close\r\n\r\n".utf8)
                 out.append(r.body)
-                c.send(content: out, completion: .contentProcessed { _ in c.cancel() })
+                guard let held = r.held else { return c.send(content: out, completion: .contentProcessed { _ in c.cancel() }) }
+                DispatchQueue.global().async {
+                    _ = held.wait(timeout: .now() + 30)
+                    c.send(content: out, completion: .contentProcessed { _ in c.cancel() })
+                }
             }
         }
         let ready = DispatchSemaphore(value: 0)

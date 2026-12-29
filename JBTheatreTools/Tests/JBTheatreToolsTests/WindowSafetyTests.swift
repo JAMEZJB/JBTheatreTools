@@ -198,7 +198,7 @@ import SwiftUI
         XCTAssertTrue(app.contains("guard slotsInFlight.insert(key).inserted else { return false } slotEnds[key] = nil return true"))
         XCTAssertEqual(app.count(of: "slotsInFlight.insert("), 1)
         XCTAssertEqual(app.count(of: "takeSlot("), 4)
-        XCTAssertTrue(app.contains("let n = work[i + 1] forgetEnd(n) next = Task {"))
+        XCTAssertTrue(app.contains("let n = work[i + 1] forgetEnd(n) aheadTransfer = nil next = Task {"))
         XCTAssertTrue(app.contains("wanted: { if batchStopRequested || showLock { return false } guard let reason = skipReason(i) else { return true }"), "Stop and show lock end it there")
         XCTAssertTrue(app.contains("case .installed?, .leftOpen?: return .settled case .cancelled?, nil: return .nothing"))
         XCTAssertTrue(app.contains("if Self.isTransient(error) { transientFailures.insert(app.installKey(variantId: variantId)) } if !OfflineBanner.stopsInstalls(error) { HistoryStore.add("))
@@ -220,7 +220,9 @@ import SwiftUI
     }
 
     func testNoInternetStopsTheDownloadAlreadyStarted() throws {
-        XCTAssertTrue(try SwiftSource.read("AppState.swift").contains("if next != nil, i + 1 < work.count { downloadTasks[work[i + 1].id]?.cancel() }"))
+        XCTAssertTrue(try SwiftSource.read("AppState.swift").contains("if next != nil { aheadTransfer?.cancel() }"))
+        // The batch never cancels by row: once its look-ahead has ended, a download of that app is its row's Retry.
+        XCTAssertFalse(try SwiftSource.read("AppState.swift").body(of: "private func runSlots(_ initial: [Slot], label: String, verb: BatchSummary.Verb = .installed, unattended: Bool = false, refill: (() -> [Slot])? = nil) async -> [(name: String, version: String)] {").contains("downloadTasks["))
     }
 
     func testTheLauncherKnowsOfAnUnsavedEdit() {

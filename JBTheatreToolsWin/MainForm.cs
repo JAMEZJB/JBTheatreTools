@@ -2329,8 +2329,10 @@ public sealed partial class MainForm : Form
         var nextKey = "";
         // The download server is busy: start nothing more (asking again now only adds to its load). The look-ahead download, if one
         // started, is stopped; every item left is reported as not started.
+        bool endedBusy = false;
         async Task LeaveTheRestAsync(int i, Exception busy)
         {
+            endedBusy = true;
             if (next != null)
             {
                 _batchCts?.Cancel();   // the look-ahead download is linked to the batch: it stops, nothing installs
@@ -2362,7 +2364,9 @@ public sealed partial class MainForm : Form
                     Exception? told = null;
                     if (next != null)
                     {
-                        StopDownload(row, key);   // this skipped slot only; another edition may still be downloading
+                        // This skipped slot only (another edition may still be downloading), and only the look-ahead: once that has
+                        // ended, a download of it is the person's own.
+                        if (!next.IsCompleted) StopDownload(row, key);
                         var skipped = await next;
                         if (skipped != null) DiscardDownloaded(skipped);
                         else if (_lastFailure.TryGetValue(key, out var ahead) && IsBusyAnswer(ahead)) told = ahead;
@@ -2446,7 +2450,7 @@ public sealed partial class MainForm : Form
                     failures.Add((row, row.App.Name + row.App.VariantSuffix(vid), err.Message));
                 if (offline)
                 {
-                    if (next != null) StopDownload(work[i + 1].row, nextKey);   // nor the one already started
+                    if (next is { IsCompleted: false }) StopDownload(work[i + 1].row, nextKey);   // nor the one already started
                     break;
                 }
                 // Stopped by the person already: that is what ended it, and nothing more was going to start.
@@ -2464,13 +2468,13 @@ public sealed partial class MainForm : Form
                     var d = await next;
                     if (d != null) DiscardDownloaded(d);
                     // It failed before its own turn came: that counts, and is said, like any other.
-                    else if (_lastFailure.TryGetValue(nextKey, out var early)
+                    else if (!_slotsInFlight.Contains(nextKey) && _lastFailure.TryGetValue(nextKey, out var early)
                              && work.FirstOrDefault(w => w.row.App.InstallKey(w.vid) == nextKey) is { row: { } erow } e)
                         failures.Add((erow, erow.App.Name + erow.App.VariantSuffix(e.vid), early.Message));
                 }
                 catch (Exception ex) { Log.Write($"{title}: look-ahead download ended with {ex.Message}"); }
             }
-            stopped = token.IsCancellationRequested;
+            stopped = token.IsCancellationRequested && !endedBusy;   // said only when somebody stopped it
             _batchCts?.Dispose();
             _batchCts = null;
             _batchRunning = false;

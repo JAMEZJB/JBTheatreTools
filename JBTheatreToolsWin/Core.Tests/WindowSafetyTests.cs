@@ -202,7 +202,11 @@ public sealed class WindowSafetyTests
         Assert.Equal(3, Body("private async Task<Exception?> InstallDownloadedCoreAsync(").Split("_settledSlots.Add(slotKey);").Length - 1);
         Assert.Contains("var(failed,noInternet)=SecondTry.Settle(first,retry,last,changed,elsewhere);varbusy=IsBusyAnswer(err)?err:null;err=!failed?null:last==SecondTry.End.Failed?err:firstErr;offline=noInternet;", run);
         Assert.Contains("if(!noInternet){_offlineSlots.Remove(key);if(answered)SetOffline(false);}", run);
-        Assert.Contains("if(next!=null)StopDownload(work[i+1].row,nextKey);break;", run);
+        Assert.Contains("if(nextis{IsCompleted:false})StopDownload(work[i+1].row,nextKey);break;", run);
+        // Only the batch's own look-ahead is ever stopped: once it has ended, a download of that app is its row's Retry.
+        Assert.Contains("if(!next.IsCompleted)StopDownload(row,key);", run);
+        Assert.Contains("elseif(!_slotsInFlight.Contains(nextKey)&&_lastFailure.TryGetValue(nextKey,outvarearly)", run);
+        Assert.Contains("stopped=token.IsCancellationRequested&&!endedBusy;", run);   // a busy server isn't somebody pressing Stop
         // One left by an earlier try says nothing about a slot that something else is already installing.
         Assert.Contains("_lastFailure.Remove(key);_offlineSlots.Remove(key);", Window.ToString());
         // Nor is it the app's own failure when the connection goes before its checksums are fetched.
