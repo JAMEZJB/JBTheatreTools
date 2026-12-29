@@ -37,9 +37,12 @@ public static class SecondTry
 
     /// <summary>What the batch makes of the two. A real failure counts, unless a second try put it right or the app was
     /// <paramref name="installed"/> all the same (from its row, or by another launcher, during the pause); "no internet" ends
-    /// the batch only when it is the last word on a slot that is still wanted.</summary>
-    public static (bool Failed, bool Offline) Settle(End first, Outcome outcome, End last, bool installed)
+    /// the batch only when it is the last word on a slot that is still wanted. <paramref name="elsewhere"/>: its row's Retry was
+    /// pressed during the pause and that install is still going. It says how it ends, whether or not the batch still wanted the
+    /// slot, so the batch counts nothing.</summary>
+    public static (bool Failed, bool Offline) Settle(End first, Outcome outcome, End last, bool installed, bool elsewhere = false)
     {
+        if (elsewhere) return (false, false);
         bool tried = outcome == Outcome.Tried;
         bool failed = tried && last is (End.Failed or End.Settled) ? last == End.Failed : first == End.Failed;
         return (failed && !installed, outcome != Outcome.LeftOut && (tried ? last : first) == End.Offline);

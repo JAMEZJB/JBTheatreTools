@@ -45,21 +45,6 @@ public sealed class BatchEligibilityTests
         Assert.Null(BatchEligibility.Words(BatchEligibility.Skip.None, null));
     }
 
-    /// <summary>What a busy download server leaves "not started" leaves out what a hold or an app's lock keeps in place.</summary>
-    [Fact]
-    public void KeptWhereItIsMatchesTheSkip()
-    {
-        foreach (bool latest in new[] { true, false })
-        foreach (string? now in new string?[] { null, "1.0.0" })
-        foreach (bool held in new[] { false, true })
-        foreach (bool locked in new[] { false, true })
-        {
-            bool kept = BatchEligibility.KeptWhereItIs(latest, now, held, locked);
-            var skip = BatchEligibility.Check(latest, now, now, held, locked, "9.9.9");
-            Assert.Equal(kept, skip is BatchEligibility.Skip.ShowLock or BatchEligibility.Skip.Hold);
-        }
-    }
-
     /// <summary>The batch loop asks the same rule at every step, in the window.</summary>
     [Fact]
     public void TheWindowAsksTheRuleAtEveryStep()

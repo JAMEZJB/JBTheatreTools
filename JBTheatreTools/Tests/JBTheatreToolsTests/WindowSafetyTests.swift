@@ -171,17 +171,52 @@ import SwiftUI
         }
     }
 
+    /// Retry pressed on its row during the pause, and that install is still going: the batch neither counts the app nor gives up,
+    /// also when Stop or a hold came before its second try.
+    func testAnAppItsRowIsInstallingIsntTheBatchsFailure() {
+        let ends: [SecondTry.End] = [.failed, .offline, .settled, .nothing]
+        for first in ends {
+            for outcome in [SecondTry.Outcome.notNeeded, .leftOut, .tried] {
+                for last in ends {
+                    let sum = SecondTry.settle(first: first, outcome, last: last, installed: false, elsewhere: true)
+                    XCTAssertFalse(sum.failed || sum.offline, "\(first) \(outcome) \(last)")
+                }
+            }
+        }
+    }
+
     /// A slot left out isn't "no internet"; one whose checksums couldn't be fetched is tried again like its download.
     func testABatchUsesTheSecondTry() throws {
         let app = try SwiftSource.read("AppState.swift")
-        XCTAssertTrue(app.contains("again: { elsewhere = slotsInFlight.contains(slotKey(slot)) if elsewhere { return } forgetEnd(slot)"), "nothing is left over from the first try")
-        XCTAssertTrue(app.contains("let sum = SecondTry.settle(first: Self.tried(first), second, last: elsewhere ? .settled : Self.tried(last), installed: changed)"))
+        XCTAssertTrue(app.contains("again: { if isInstallingElsewhere(slot) { return } forgetEnd(slot)"), "nothing is left over from the first try")
+        XCTAssertTrue(app.contains("}) let elsewhere = isInstallingElsewhere(slot)"), "asked after the pause whatever came of it, Stop and a hold too")
+        XCTAssertTrue(app.contains("let last = elsewhere ? nil : slotEnds.removeValue(forKey: slotKey(slot)) let sum = SecondTry.settle(first: Self.tried(first), second, last: Self.tried(last), installed: changed, elsewhere: elsewhere)"))
+        // A row's install counts from the press: it may still be reading the release list.
+        XCTAssertTrue(app.contains("return slotsInFlight.contains(key) || rowInstalls.contains(key)"))
+        XCTAssertTrue(app.contains("let mine = rowInstalls.insert(key).inserted defer { if mine { rowInstalls.remove(key) } } if var d = await downloadPhase("))
+        // Whatever takes a slot (an install, a file, a removal) starts without what an earlier try left.
+        XCTAssertTrue(app.contains("guard slotsInFlight.insert(key).inserted else { return false } slotEnds[key] = nil return true"))
+        XCTAssertEqual(app.count(of: "slotsInFlight.insert("), 1)
+        XCTAssertEqual(app.count(of: "takeSlot("), 4)
         XCTAssertTrue(app.contains("let n = work[i + 1] forgetEnd(n) next = Task {"))
         XCTAssertTrue(app.contains("wanted: { if batchStopRequested || showLock { return false } guard let reason = skipReason(i) else { return true }"), "Stop and show lock end it there")
         XCTAssertTrue(app.contains("case .installed?, .leftOpen?: return .settled case .cancelled?, nil: return .nothing"))
         XCTAssertTrue(app.contains("if Self.isTransient(error) { transientFailures.insert(app.installKey(variantId: variantId)) } if !OfflineBanner.stopsInstalls(error) { HistoryStore.add("))
         XCTAssertTrue(app.contains("if unattended, done == 0, failed.isEmpty { return }"))
         XCTAssertTrue(app.contains("button: failed.first.map { .show($0.id) }, urgent: true"))
+    }
+
+    /// The next app's download can end before its turn comes, and then be left out or stopped: what it was told still counts.
+    func testADownloadThatEndsBeforeItsTurnIsHeard() throws {
+        let app = try SwiftSource.read("AppState.swift")
+        XCTAssertTrue(app.contains("if let busy = busyAnswer, !batchStopRequested { await leaveTheRest(after: i, busy) break } continue"), "left out at its turn, but the server is busy for the rest too")
+        XCTAssertEqual(app.count(of: "await leaveTheRest(after: i, busy)"), 2)
+        XCTAssertTrue(app.contains("if let next { if let d = await next.value { discard(d) } else if i < work.count, !isInstallingElsewhere(work[i]) {"))
+        XCTAssertTrue(app.contains("if case .failed(let why)? = slotEnds.removeValue(forKey: slotKey(work[i])) { failed.append((work[i].id, slotName(work[i])))"), "a failure after Stop is counted, as on Windows")
+        // What a busy server leaves is counted, the one that got the answer too; not an app that is done, or that its row is installing.
+        XCTAssertTrue(app.contains("let rest = work.indices.filter { $0 > i && skipReason($0) == nil && !isInstallingElsewhere(work[$0]) }.map { work[$0] } for s in rest { forgetEnd(s) failed.append((s.id, slotName(s)))"))
+        XCTAssertTrue(app.contains("stopped: stopped && !endedBusy,"), "Stopped is said only when somebody stopped it")
+        XCTAssertEqual(app.count(of: "if let busy = busyAnswer, !batchStopRequested {"), 2, "after Stop, the rest were stopped: they didn't fail")
     }
 
     func testNoInternetStopsTheDownloadAlreadyStarted() throws {

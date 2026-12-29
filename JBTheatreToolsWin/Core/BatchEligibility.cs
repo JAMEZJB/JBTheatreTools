@@ -52,9 +52,4 @@ public static class BatchEligibility
         Skip.Current => $"is already at {VersionCompare.Display(target ?? "")}",
         _ => null,
     };
-
-    /// <summary>The slot is one a hold or an app's own show lock now keeps where it is (an installed app's latest slot):
-    /// left out of what a busy download server leaves "not started".</summary>
-    public static bool KeptWhereItIs(bool latestSlot, string? installedNow, bool held, bool appLocked) =>
-        latestSlot && installedNow != null && (held || appLocked);
 }

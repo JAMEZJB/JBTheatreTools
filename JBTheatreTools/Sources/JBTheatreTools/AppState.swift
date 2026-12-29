@@ -1747,6 +1747,29 @@ final class AppState: ObservableObject {
                                           appLocked: appLockedNow(slot.id), target: target).map(BatchEligibility.words)
         }
         var next: Task<Downloaded?, Never>? = nil
+        // The download server is busy: start nothing more (asking again now only adds to its load). The look-ahead download, if
+        // one started, is stopped; every slot left says it wasn't started, as a row error.
+        var endedBusy = false
+        func leaveTheRest(after i: Int, _ busy: String) async {
+            endedBusy = true
+            batchStopRequested = true
+            if let n = next {
+                if i + 1 < work.count { downloadTasks[work[i + 1].id]?.cancel() }
+                if let nd = await n.value { discard(nd) }
+                next = nil
+            }
+            // Not the ones left out by now (held, removed, already updated from their row) or being installed from their row.
+            let rest = work.indices.filter { $0 > i && skipReason($0) == nil && !isInstallingElsewhere(work[$0]) }.map { work[$0] }
+            for s in rest {
+                forgetEnd(s)
+                failed.append((s.id, slotName(s)))
+                // The look-ahead download may have had the busy answer itself: its row keeps that line.
+                if !busyAnswerRows.contains(s.id), rows.first(where: { $0.id == s.id })?.busy != true {
+                    update(s.id) { $0.status = .error(ServerBusy.notStarted) }
+                }
+            }
+            AppLog.shared.log("\(label): the download server is busy (\(busy)) — \(rest.count) slot(s) not started: \(rest.map(\.id).joined(separator: ", "))")
+        }
         var i = -1
         while true {
             i += 1
@@ -1755,13 +1778,18 @@ final class AppState: ObservableObject {
             if batchStopRequested { break }
             batchProgress = BatchProgress(at: i + 1, total: work.count, name: slotName(slot), verb: verb)
             // Its look-ahead download may have failed already: that reason is this batch's, and stays.
-            if next == nil { slotEnds[slotKey(slot)] = nil }
+            if next == nil { forgetEnd(slot) }
             if let reason = skipReason(i) {
                 if next != nil { downloadTasks[slot.id]?.cancel() }   // its look-ahead download: no point finishing it
                 if let n = next, let d = await n.value { discard(d) }
                 next = nil
-                slotEnds[slotKey(slot)] = nil
+                forgetEnd(slot)
                 AppLog.shared.log("\(label): \(slot.id) \(reason) — skipped")
+                // That download may have been told the server is busy: it holds for the rest too.
+                if let busy = busyAnswer, !batchStopRequested {
+                    await leaveTheRest(after: i, busy)
+                    break
+                }
                 continue
             }
             let before = installedVersion(slot)
@@ -1783,7 +1811,6 @@ final class AppState: ObservableObject {
             // A network hiccup, in the download or in fetching what it is checked against (never a verification failure, a
             // cancel or show lock): one more try after a pause.
             let hiccup = transientFailures.remove(slotKey(slot)) != nil, first = slotEnds[slotKey(slot)]
-            var elsewhere = false
             let second = await SecondTry.run(worthIt: hiccup && busyAnswer == nil, wanted: {
                 if batchStopRequested || showLock { return false }
                 guard let reason = skipReason(i) else { return true }
@@ -1793,9 +1820,7 @@ final class AppState: ObservableObject {
                 AppLog.shared.log("install \(slot.id): retrying once after a transient error")
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }, again: {
-                // Its row's Retry was pressed during the pause: that install says how it goes, and it isn't this batch's failure.
-                elsewhere = slotsInFlight.contains(slotKey(slot))
-                if elsewhere { return }
+                if isInstallingElsewhere(slot) { return }
                 forgetEnd(slot)   // this try says how it went
                 guard let rd = await downloadPhase(slot.id, tag: slot.tag, variantOverride: slot.variant, unattended: unattended) else { return }
                 if let reason = skipReason(i) {
@@ -1803,13 +1828,16 @@ final class AppState: ObservableObject {
                     AppLog.shared.log("\(label): \(slot.id) \(reason) — retry skipped")
                 } else { await installPhase(rd, id: slot.id) }
             })
+            // Its row's Retry was pressed during the pause: that install says how it goes, and it isn't this batch's failure, also
+            // when Stop or a hold came before the second try.
+            let elsewhere = isInstallingElsewhere(slot)
             transientFailures.remove(slotKey(slot))
             let now = installedVersion(slot), changed = now.map { after in before.map { !VersionDisplay.equal($0, after) } ?? true } ?? false
             if changed, let after = now, let app = rows.first(where: { $0.id == slot.id })?.app {
                 done.append((name: app.name + app.variantSuffix(slot.variant), version: after))
             }
-            let last = slotEnds.removeValue(forKey: slotKey(slot))
-            let sum = SecondTry.settle(first: Self.tried(first), second, last: elsewhere ? .settled : Self.tried(last), installed: changed)
+            let last = elsewhere ? nil : slotEnds.removeValue(forKey: slotKey(slot))
+            let sum = SecondTry.settle(first: Self.tried(first), second, last: Self.tried(last), installed: changed, elsewhere: elsewhere)
             if sum.failed {
                 failed.append((slot.id, slotName(slot)))
                 let reason = [last, first].compactMap { end -> String? in if case .failed(let why)? = end { return why } else { return nil } }.first
@@ -1822,33 +1850,30 @@ final class AppState: ObservableObject {
                 batchStopRequested = true
                 if next != nil, i + 1 < work.count { downloadTasks[work[i + 1].id]?.cancel() }   // nor the one already started
             }
-            // The download server is busy: start nothing more (asking again now only adds to its load). The look-ahead
-            // download, if one started, is stopped; every slot left says it wasn't started, as a row error.
-            if let busy = busyAnswer {
-                batchStopRequested = true
-                if let n = next {
-                    if i + 1 < work.count { downloadTasks[work[i + 1].id]?.cancel() }
-                    if let nd = await n.value { discard(nd) }
-                    next = nil
-                }
-                // The look-ahead download may have had the busy answer itself: its row keeps that line.
-                let rest = (i + 1 < work.count ? Array(work[(i + 1)...]) : []).filter {
-                    !BatchEligibility.keptWhereItIs(latestSlot: $0.tag == nil, installedNow: installedVersion($0), held: isHeld($0.id),
-                                                    appLocked: appLocks.contains($0.id)) && !busyAnswerRows.contains($0.id)
-                }
-                for s in rest { update(s.id) { $0.status = .error(ServerBusy.notStarted) } }
-                AppLog.shared.log("\(label): the download server is busy (\(busy)) — \(rest.count) slot(s) not started: \(rest.map(\.id).joined(separator: ", "))")
+            // Stopped by the person already: that is what ended it, and nothing more was going to start.
+            if let busy = busyAnswer, !batchStopRequested {
+                await leaveTheRest(after: i, busy)
                 break
             }
         }
         // A stopped batch may leave the look-ahead download running or finished: wait for it and drop it.
-        if let next, let d = await next.value { discard(d) }
+        if let next {
+            if let d = await next.value { discard(d) }
+            // It failed before its own turn came: that counts, and is said, like any other.
+            else if i < work.count, !isInstallingElsewhere(work[i]) {
+                transientFailures.remove(slotKey(work[i]))
+                if case .failed(let why)? = slotEnds.removeValue(forKey: slotKey(work[i])) {
+                    failed.append((work[i].id, slotName(work[i])))
+                    announcer.say(SpokenWords.failed(slotName(work[i]), why), .interrupts)
+                }
+            }
+        }
         let stopped = batchStopRequested
         batchIds = []
         batchProgress = nil
         batchRunning = false
         batchStopRequested = false
-        finishBatch(done: done.count, failed: failed, leftOpen: leftOpen, verb: verb, stopped: stopped && busyAnswer == nil,
+        finishBatch(done: done.count, failed: failed, leftOpen: leftOpen, verb: verb, stopped: stopped && !endedBusy,
                     offline: wentOffline, unattended: unattended)
         AppLog.shared.log("\(label) \(stopped ? "stopped" : "complete") (\(done.count) installed)")
         bumpRows()
@@ -1885,8 +1910,20 @@ final class AppState: ObservableObject {
     private var slotEnds: [String: SlotEnd] = [:]
     /// Clears what an earlier try left. Never while the slot is being installed from its row: that end is the row's to read.
     private func forgetEnd(_ slot: Slot) {
+        if !isInstallingElsewhere(slot) { slotEnds[slotKey(slot)] = nil }
+    }
+    /// Slots a row's own install has, from the press to its end: it reads the release list before it takes the slot.
+    private var rowInstalls: Set<String> = []
+    /// Asked by a batch while it isn't working on the slot itself.
+    private func isInstallingElsewhere(_ slot: Slot) -> Bool {
         let key = slotKey(slot)
-        if !slotsInFlight.contains(key) { slotEnds[key] = nil }
+        return slotsInFlight.contains(key) || rowInstalls.contains(key)
+    }
+    /// Takes a slot for an install or a removal, one at a time. What an earlier try left says nothing about this one.
+    private func takeSlot(_ key: String) -> Bool {
+        guard slotsInFlight.insert(key).inserted else { return false }
+        slotEnds[key] = nil
+        return true
     }
     private static func tried(_ end: SlotEnd?) -> SecondTry.End {
         switch end {
@@ -1932,7 +1969,7 @@ final class AppState: ObservableObject {
     /// Registers an install slot worked on outside a download (Install from a File), like an install: a batch can't start it
     /// and Launch waits. False when something already has it, or the launcher is updating itself (it restarts at the end).
     func beginSlot(_ slot: String, row id: String) -> Bool {
-        guard !launcherDownloading, slotsInFlight.insert(slot).inserted else { return false }
+        guard !launcherDownloading, takeSlot(slot) else { return false }
         beginBusy(id)
         update(id) { $0.installingCount += 1; $0.installing = true }
         return true
@@ -2265,6 +2302,8 @@ final class AppState: ObservableObject {
         let variant = variantOverride ?? selectedVariantId(app)
         let key = app.installKey(variantId: variant), name = app.name + app.variantSuffix(variant)
         if !slotsInFlight.contains(key) { slotEnds[key] = nil }
+        let mine = rowInstalls.insert(key).inserted
+        defer { if mine { rowInstalls.remove(key) } }
         if var d = await downloadPhase(id, tag: tag, variantOverride: variantOverride, lenient: lenient && tag != nil) {
             d.lenient = lenient && tag != nil
             await installPhase(d, id: id)
@@ -2331,7 +2370,7 @@ final class AppState: ObservableObject {
         let slotName = app.name + app.variantSuffix(variantId)
         let slotKey = app.installKey(variantId: variantId)
         transientFailures.remove(slotKey)   // only THIS attempt's failure may earn a batch retry
-        guard slotsInFlight.insert(slotKey).inserted else {
+        guard takeSlot(slotKey) else {
             AppLog.shared.log("install \(slotKey): already downloading or installing — not started again")
             endBusy(id)
             return nil
@@ -2614,7 +2653,7 @@ final class AppState: ObservableObject {
         let fromVersion = InstallManager.shared.installedVersion(key)
         let name = row.displayName
         // Registered like an install: a batch can't start downloading this slot, and Launch waits while it's removed.
-        guard slotsInFlight.insert(key).inserted else {
+        guard takeSlot(key) else {
             AppLog.shared.log("uninstall \(key): an install of it is in progress — not started")
             return
         }

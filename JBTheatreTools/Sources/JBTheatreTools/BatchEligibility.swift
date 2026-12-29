@@ -43,10 +43,4 @@ enum BatchEligibility {
         case .current(let target): return "is already at \(VersionDisplay.display(target))"
         }
     }
-
-    /// An installed app's latest slot that a hold or an app's own show lock now keeps where it is: left out of what a busy
-    /// download server leaves "not started".
-    static func keptWhereItIs(latestSlot: Bool, installedNow: String?, held: Bool, appLocked: Bool) -> Bool {
-        latestSlot && installedNow != nil && (held || appLocked)
-    }
 }

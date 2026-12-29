@@ -34,14 +34,6 @@ final class BatchEligibilityTests: XCTestCase {
         XCTAssertEqual(BatchEligibility.words(.current("1.1.0")), "is already at \(VersionDisplay.display("1.1.0"))")
     }
 
-    func testKeptWhereItIsMatchesTheSkip() {
-        for latest in [true, false] { for now in [nil, "1.0.0"] as [String?] { for held in [false, true] { for locked in [false, true] {
-            let kept = BatchEligibility.keptWhereItIs(latestSlot: latest, installedNow: now, held: held, appLocked: locked)
-            let skip = BatchEligibility.check(latestSlot: latest, installedAtStart: now, installedNow: now, held: held, appLocked: locked, target: "9.9.9")
-            XCTAssertEqual(kept, skip == .showLock || skip == .hold)
-        } } } }
-    }
-
     /// The batch loop asks the same rule at every step, in the window.
     func testTheWindowAsksTheRuleAtEveryStep() throws {
         let loop = try SwiftSource.read("AppState.swift").body(of: "func skipReason(_ i: Int) -> String? {")

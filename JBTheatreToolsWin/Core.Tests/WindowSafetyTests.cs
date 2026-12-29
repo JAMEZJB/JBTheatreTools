@@ -145,6 +145,39 @@ public sealed class WindowSafetyTests
     public void ABatchCountsWhatReallyHappened(SecondTry.End first, SecondTry.Outcome outcome, SecondTry.End last, bool installed, bool failed, bool offline) =>
         Assert.Equal((failed, offline), SecondTry.Settle(first, outcome, last, installed));
 
+    /// <summary>Retry pressed on its row during the pause, and that install is still going: the batch neither counts the app nor
+    /// gives up, also when Stop or a hold came before its second try.</summary>
+    [Fact]
+    public void AnAppItsRowIsInstallingIsntTheBatchsFailure()
+    {
+        foreach (var first in Enum.GetValues<SecondTry.End>())
+            foreach (var outcome in Enum.GetValues<SecondTry.Outcome>())
+                foreach (var last in Enum.GetValues<SecondTry.End>())
+                    Assert.Equal((false, false), SecondTry.Settle(first, outcome, last, installed: false, elsewhere: true));
+        var run = Window.From(Window.IndexOf("private async Task<List<(string Name, string Version)>> RunSlotsAsync(")).ToString();
+        Assert.Contains("varlast=Ended();boolelsewhere=_slotsInFlight.Contains(key);", run);   // whatever came of the pause
+    }
+
+    /// <summary>The "Install failed" box waits until the install has let go of its slot, so a batch can still try the app again.</summary>
+    [Fact]
+    public void AFailureIsShownOnceItsInstallIsOver()
+    {
+        var fail = Member(Window, "private void FailSlot(");
+        Assert.Contains("if(interactive&&IsHandleCreated)BeginInvoke(()=>{if(!IsDisposed)HouseMessage.Show(this,ex.Message,", fail);
+        Assert.Equal(1, fail.Split("HouseMessage.Show(").Length - 1);
+    }
+
+    /// <summary>The next app's download can end before its turn comes, and then be left out: a busy server is busy for the rest too.</summary>
+    [Fact]
+    public void ADownloadThatEndsBeforeItsTurnIsHeard()
+    {
+        var run = Window.From(Window.IndexOf("private async Task<List<(string Name, string Version)>> RunSlotsAsync(")).ToString();
+        Assert.Contains("elseif(_lastFailure.TryGetValue(key,outvarahead)&&IsBusyAnswer(ahead))told=ahead;", run);
+        Assert.Contains("if(told!=null&&!token.IsCancellationRequested){awaitLeaveTheRestAsync(i,told);break;}continue;", run);
+        // What a busy server leaves is counted; not an app that is done, or that its row is installing.
+        Assert.Contains("Enumerable.Range(i+1,work.Count-i-1).Where(j=>SkipReason(j)==null&&!_slotsInFlight.Contains(work[j].row.App.InstallKey(work[j].vid)))", run);
+    }
+
     [Fact]
     public void ABatchAsksOnceMoreBeforeItSaysThereIsNoInternet()
     {
@@ -157,13 +190,17 @@ public sealed class WindowSafetyTests
         Assert.Equal(2, run.Split("Task.Delay(2000)").Length - 1);   // no pause of its own anywhere else
         Assert.Contains("boolWanted(inti){if(token.IsCancellationRequested||Locked)returnfalse;if(SkipReason(i)isnot{}why)returntrue;", run);
         // Left out during the pause: it isn't "no internet". Something answered: the banner goes, whatever the answer was.
-        Assert.Contains("if(!triedAgain)_offlineSlots.Remove(key);elseif(_offlineSlots.Contains(key)){offline=true;break;}elseif(_lastFailure.ContainsKey(key))SetOffline(false);}if(d!=null&&_offline)SetOffline(false);", run);
-        Assert.Contains("if(busy!=null){", run);   // a busy server is asked nothing more, whatever became of this app
+        Assert.Contains("if(!triedAgain)_offlineSlots.Remove(key);elseif(_offlineSlots.Contains(key)){offline=true;break;}elseif(_lastFailure.ContainsKey(key))SetOffline(false);}boolbusyNow=", run);
+        // A download that comes takes the banner down as it comes, not at its turn: it may have come before the connection went.
+        Assert.Contains("asset.Name);if(_offline)SetOffline(false);returnnewDownloaded(", Body("private async Task<Downloaded?> DownloadSlotCoreAsync("));
+        // Nor does it stay up over an app that was checked and installed after the connection came back.
+        Assert.Contains("cancellationToken:verifyCts.Token);if(_offline)SetOffline(false);", Body("private async Task<Exception?> InstallDownloadedCoreAsync("));
+        Assert.Contains("if(busy!=null&&!token.IsCancellationRequested){awaitLeaveTheRestAsync(i,busy);break;}", run);   // a busy server is asked nothing more, whatever became of this app
         Assert.Contains("if(!_slotsInFlight.Add(key)){_lastFailure.Remove(key);_offlineSlots.Remove(key);_settledSlots.Add(key);", Window.ToString());
         // Installed, or left open for later, is told from cancelled or locked.
         Assert.Contains(":_settledSlots.Contains(key)?SecondTry.End.Settled:SecondTry.End.Nothing;", run);
         Assert.Equal(3, Body("private async Task<Exception?> InstallDownloadedCoreAsync(").Split("_settledSlots.Add(slotKey);").Length - 1);
-        Assert.Contains("var(failed,noInternet)=SecondTry.Settle(first,retry,last,changed);varbusy=IsBusyAnswer(err)?err:null;err=!failed?null:last==SecondTry.End.Failed?err:firstErr;offline=noInternet;", run);
+        Assert.Contains("var(failed,noInternet)=SecondTry.Settle(first,retry,last,changed,elsewhere);varbusy=IsBusyAnswer(err)?err:null;err=!failed?null:last==SecondTry.End.Failed?err:firstErr;offline=noInternet;", run);
         Assert.Contains("if(!noInternet){_offlineSlots.Remove(key);if(answered)SetOffline(false);}", run);
         Assert.Contains("if(next!=null)StopDownload(work[i+1].row,nextKey);break;", run);
         // One left by an earlier try says nothing about a slot that something else is already installing.

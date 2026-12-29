@@ -33,8 +33,10 @@ enum SecondTry {
 
     /// What the batch makes of the two. A real failure counts, unless a second try put it right or the app was `installed`
     /// all the same (from its row, or by another launcher, during the pause); "no internet" ends the batch only when it is the
-    /// last word on a slot that is still wanted.
-    static func settle(first: End, _ outcome: Outcome, last: End, installed: Bool) -> (failed: Bool, offline: Bool) {
+    /// last word on a slot that is still wanted. `elsewhere`: its row's Retry was pressed during the pause and that install is
+    /// still going. It says how it ends, whether or not the batch still wanted the slot, so the batch counts nothing.
+    static func settle(first: End, _ outcome: Outcome, last: End, installed: Bool, elsewhere: Bool = false) -> (failed: Bool, offline: Bool) {
+        if elsewhere { return (false, false) }
         let failed = outcome == .tried && (last == .failed || last == .settled) ? last == .failed : first == .failed
         return (failed && !installed, outcome != .leftOut && (outcome == .tried ? last : first) == .offline)
     }

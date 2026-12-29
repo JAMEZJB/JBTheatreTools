@@ -1950,6 +1950,7 @@ public sealed partial class MainForm : Form
             var progress = new Progress<double>(p => { row.SetProgress(p); ShowBatchShare(downloadKey, p); });
             await client.DownloadAssetAsync(row.App.Owner, row.App.Repo, asset.Id, cache, progress, cts.Token,
                                             DownloadLimits.MaxFor(asset.Name, asset.Size), asset.Name);
+            if (_offline) SetOffline(false);   // it came, so there is a connection
             return new Downloaded(row, client, rel, asset, cache, assetName, variantId, tag, unattended);
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
@@ -2051,6 +2052,7 @@ public sealed partial class MainForm : Form
             var verification = await InstallManager.VerifyDownloadAsync(cache, asset, rel, row.App.Owner, row.App.Repo, client,
                                                                         onVerifiedHash: h => signedHash = h,
                                                                         cancellationToken: verifyCts.Token);
+            if (_offline) SetOffline(false);   // its checksums came, so there is a connection
             // Strict unless the user hand-picked an older version from the ⋯ list (which may predate the signed
             // manifest): latest, roll back, back to release and setup-file installs MUST verify against the signed
             // SHA256SUMS. A hash MISMATCH always aborts (it throws from VerifyDownloadAsync).
@@ -2229,7 +2231,12 @@ public sealed partial class MainForm : Form
         row.SetPhase(null);   // never leave a stale "Installing…" over the Error badge
         row.SetError(row.Installed, row.Latest, row.LatestAssetId, ex.Message, IsBusyAnswer(ex));
         Log.Write($"install {row.App.Id} FAILED: {ex.Message}");
-        if (interactive) HouseMessage.Show(this, ex.Message, "Install failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        // Shown once this install has let go of its slot: with the box still open, a batch that wants the app would take it for one
+        // that is still being installed.
+        if (interactive && IsHandleCreated) BeginInvoke(() =>
+        {
+            if (!IsDisposed) HouseMessage.Show(this, ex.Message, "Install failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        });
         else if (!unattended) Say(SpokenWords.Failed(row.App.Name + row.App.VariantSuffix(variantId), ex.Message), now: true);
     }
 
@@ -2320,6 +2327,28 @@ public sealed partial class MainForm : Form
         }
         Task<Downloaded?>? next = null;
         var nextKey = "";
+        // The download server is busy: start nothing more (asking again now only adds to its load). The look-ahead download, if one
+        // started, is stopped; every item left is reported as not started.
+        async Task LeaveTheRestAsync(int i, Exception busy)
+        {
+            if (next != null)
+            {
+                _batchCts?.Cancel();   // the look-ahead download is linked to the batch: it stops, nothing installs
+                var dropped = await next;
+                if (dropped != null) DiscardDownloaded(dropped);
+                next = null;
+            }
+            // Not the ones left out by now (held, removed, already updated from their row) or being installed from their row.
+            var rest = Enumerable.Range(i + 1, work.Count - i - 1)
+                .Where(j => SkipReason(j) == null && !_slotsInFlight.Contains(work[j].row.App.InstallKey(work[j].vid))).Select(j => work[j]).ToList();
+            foreach (var (rrow, rvid, _) in rest)
+                failures.Add((rrow, rrow.App.Name + rrow.App.VariantSuffix(rvid), ServerBusy.NotStarted));
+            // Each row left out says so ("Server busy"), unless it is at work or already shows its own busy answer.
+            foreach (var rrow in rest.Select(w => w.row).Distinct())
+                if (!rrow.IsBusy && !rrow.ErrorBusy)
+                    rrow.SetError(rrow.Installed, rrow.Latest, rrow.LatestAssetId, ServerBusy.NotStarted, busy: true);
+            Log.Write($"{title}: the download server is busy ({busy.Message}) — {rest.Count} item(s) not started: {string.Join(", ", rest.Select(w => w.row.App.InstallKey(w.vid)))}");
+        }
         bool stopped = false;
         try
         {
@@ -2330,14 +2359,18 @@ public sealed partial class MainForm : Form
                 var key = row.App.InstallKey(vid);
                 if (SkipReason(i) is { } reason)
                 {
+                    Exception? told = null;
                     if (next != null)
                     {
                         StopDownload(row, key);   // this skipped slot only; another edition may still be downloading
                         var skipped = await next;
                         if (skipped != null) DiscardDownloaded(skipped);
+                        else if (_lastFailure.TryGetValue(key, out var ahead) && IsBusyAnswer(ahead)) told = ahead;
                     }
                     next = null;
                     Log.Write($"{title}: {row.App.Id} {reason} — skipped");
+                    // That download was told the server is busy: it holds for the rest too.
+                    if (told != null && !token.IsCancellationRequested) { await LeaveTheRestAsync(i, told); break; }
                     continue;
                 }
                 ShowBatchAt(i + 1, work.Count, row.App.Name + row.App.VariantSuffix(vid), key);
@@ -2356,8 +2389,6 @@ public sealed partial class MainForm : Form
                     else if (_offlineSlots.Contains(key)) { offline = true; break; }
                     else if (_lastFailure.ContainsKey(key)) SetOffline(false);   // something answered, whatever it said
                 }
-                // A download came: the banner goes, also one from an app that was left out since.
-                if (d != null && _offline) SetOffline(false);
                 // The download server said it's busy: start nothing more (see below).
                 bool busyNow = d == null && _lastFailure.TryGetValue(key, out var bf) && IsBusyAnswer(bf);
                 if (!busyNow && i + 1 >= work.Count) TopUp();   // the list ran out: anything new becomes N+1
@@ -2396,10 +2427,13 @@ public sealed partial class MainForm : Form
                     answered = rd != null || err != null;
                 });
                 var last = Ended();
+                // Its row's Retry was pressed during the pause: that install says how it goes, and it isn't this batch's failure,
+                // also when Stop or a hold came before the second try.
+                bool elsewhere = _slotsInFlight.Contains(key);
                 var after = InstallManager.Shared.InstalledVersion(key);
                 bool changed = after != null && (before == null || !VersionCompare.Equal(after, before));
                 if (changed) done.Add((row.App.Name + row.App.VariantSuffix(vid), after!));
-                var (failed, noInternet) = SecondTry.Settle(first, retry, last, changed);
+                var (failed, noInternet) = SecondTry.Settle(first, retry, last, changed, elsewhere);
                 var busy = IsBusyAnswer(err) ? err : null;   // also when the app was installed another way meanwhile
                 err = !failed ? null : last == SecondTry.End.Failed ? err : firstErr;
                 offline = noInternet;   // nothing more can start
@@ -2415,28 +2449,8 @@ public sealed partial class MainForm : Form
                     if (next != null) StopDownload(work[i + 1].row, nextKey);   // nor the one already started
                     break;
                 }
-                // The download server is busy: start nothing more (asking again now only adds to its load). The look-ahead
-                // download, if one started, is stopped; every item left is reported as not started.
-                if (busy != null)
-                {
-                    if (next != null)
-                    {
-                        _batchCts?.Cancel();   // the look-ahead download is linked to the batch: it stops, nothing installs
-                        var dropped = await next;
-                        if (dropped != null) DiscardDownloaded(dropped);
-                        next = null;
-                    }
-                    var rest = work.Skip(i + 1).Where(w => !BatchEligibility.KeptWhereItIs(w.tag == null, InstallManager.Shared.InstalledVersion(w.row.App.InstallKey(w.vid)),
-                                                                                       IsHeld(w.row.App.Id), AppLocked(w.row.App.Id))).ToList();
-                    foreach (var (rrow, rvid, _) in rest)
-                        failures.Add((rrow, rrow.App.Name + rrow.App.VariantSuffix(rvid), ServerBusy.NotStarted));
-                    // Each row left out says so ("Server busy"), unless it is at work or already shows its own busy answer.
-                    foreach (var rrow in rest.Select(w => w.row).Distinct())
-                        if (!rrow.IsBusy && !rrow.ErrorBusy)
-                            rrow.SetError(rrow.Installed, rrow.Latest, rrow.LatestAssetId, ServerBusy.NotStarted, busy: true);
-                    Log.Write($"{title}: the download server is busy ({busy.Message}) — {rest.Count} item(s) not started: {string.Join(", ", rest.Select(w => w.row.App.InstallKey(w.vid)))}");
-                    break;
-                }
+                // Stopped by the person already: that is what ended it, and nothing more was going to start.
+                if (busy != null && !token.IsCancellationRequested) { await LeaveTheRestAsync(i, busy); break; }
             }
         }
         finally
