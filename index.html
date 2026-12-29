@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- id="webFilter": this is the made page, not the plain one it replaced -->
 <html lang="en-GB">
 <head>
 <meta charset="utf-8">
@@ -94,22 +95,36 @@ p { margin: 0; }
 
 .wrap { max-width: 1040px; margin: 0 auto; padding: 0 24px; }
 
+/* Four short pages, one at a time. Without the script they simply follow one another. */
+.js .page { display: none; }
+.js .page.on { display: block; }
+.page > section:first-child { border-top: 0; }
+.sr { position: fixed; left: 0; top: 0; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
 /* Top bar */
-.bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 20px 0; }
+.bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 0; }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; color: var(--text); text-decoration: none; }
 .brand img { width: 32px; height: 32px; }
-.bar nav { display: flex; gap: 20px; font-size: 14px; }
-.bar nav a { color: var(--text-2); text-decoration: none; }
+.bar nav { display: flex; gap: 4px; font-size: 14px; font-weight: 500; }
+.bar nav a { color: var(--text-2); text-decoration: none; padding: 7px 12px; border-radius: 8px; white-space: nowrap; }
 .bar nav a:hover { color: var(--text); }
+.bar nav a[aria-current] { color: var(--accent-text); background: var(--accent-wash); }
 
 /* Hero */
-.hero { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 48px; align-items: center; padding: 40px 0 56px; }
+.hero { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 48px; align-items: center; padding: 28px 0 32px; }
 .eyebrow { font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); margin-bottom: 14px; }
 .hero h1 { font-size: clamp(34px, 5vw, 50px); line-height: 1.08; letter-spacing: -0.022em; font-weight: 600; }
 .hero h1 em { font-style: normal; color: var(--accent); }
 .lede { margin-top: 18px; font-size: 18px; color: var(--text-2); max-width: 34em; }
 .facts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; padding: 0; list-style: none; }
 .facts li { font-size: 13px; color: var(--text-2); background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 4px 11px; }
+
+.go {
+  display: inline-flex; align-items: center; min-height: 44px; margin-top: 24px; padding: 0 18px; border-radius: 8px;
+  border: 1px solid var(--line-strong); background: var(--surface); color: var(--text); font-size: 15px; font-weight: 600; text-decoration: none;
+}
+.go:hover { border-color: var(--accent); }
+.go + p { margin-top: 8px; font-size: 13px; color: var(--text-3); }
 
 /* Download card */
 .get { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); padding: 24px; }
@@ -125,6 +140,7 @@ p { margin: 0; }
 .btn:hover { filter: brightness(1.07); }
 .btn:active { transform: translateY(1px); }
 .btn svg { flex: none; width: 20px; height: 20px; }
+.btn[hidden], .btn svg[hidden] { display: none; }
 .btn .sub { margin-left: auto; font: 400 12px/1 var(--mono); opacity: 0.85; }
 .others { margin-top: 14px; display: grid; gap: 6px; }
 .alt {
@@ -139,104 +155,133 @@ p { margin: 0; }
 .note { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); font-size: 13px; color: var(--text-2); }
 
 /* Sections */
-section { padding: 56px 0; border-top: 1px solid var(--line); }
-.head { margin-bottom: 28px; }
+section { padding: 24px 0; border-top: 1px solid var(--line); }
+.head { margin-bottom: 18px; }
 .head h2 { font-size: 26px; font-weight: 600; letter-spacing: -0.012em; }
-.head p { margin-top: 8px; color: var(--text-2); max-width: 40em; }
+.head p { margin-top: 6px; color: var(--text-2); max-width: 40em; }
 
 /* Steps: a real order, so they are numbered */
 .steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; list-style: none; padding: 0; margin: 0; counter-reset: step; }
-.steps > li { counter-increment: step; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+.steps > li { counter-increment: step; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
 .steps > li::before {
   content: counter(step); display: inline-grid; place-items: center;
   width: 26px; height: 26px; border-radius: 50%;
   background: var(--accent-wash); color: var(--accent-text);
-  font: 600 13px/1 var(--font); margin-bottom: 12px;
+  font: 600 13px/1 var(--font); float: left; margin: -1px 10px 0 0;
 }
-.steps h3 { font-size: 16px; font-weight: 600; margin-bottom: 6px; }
+.steps h3 { font-size: 16px; font-weight: 600; margin-bottom: 8px; }
 .steps p { font-size: 14px; color: var(--text-2); }
 
 /* First open, per platform */
-.tabs { display: inline-flex; gap: 2px; padding: 3px; background: var(--sunken); border: 1px solid var(--line); border-radius: 9px; margin-bottom: 16px; }
+.first { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; margin: 22px 0 12px; }
+.first h3 { font-size: 18px; font-weight: 600; }
+.first p { font-size: 14px; color: var(--text-2); }
+.tabs { display: inline-flex; gap: 2px; padding: 3px; background: var(--sunken); border: 1px solid var(--line); border-radius: 9px; }
 .tabs button {
   appearance: none; border: 0; background: transparent; color: var(--text-2);
   font: 500 14px/1 var(--font); padding: 8px 16px; border-radius: 7px; cursor: pointer;
 }
 .tabs button[aria-selected="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); }
-.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 22px 24px; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px 20px; font-size: 15px; }
 .panel[hidden] { display: none; }
-.panel ol { margin: 0; padding-left: 20px; display: grid; gap: 10px; }
-.panel li { padding-left: 4px; max-width: 62ch; }
+.panel ol { margin: 0; padding-left: 20px; display: grid; gap: 7px; }
+.panel li { padding-left: 4px; max-width: 92ch; }
 .panel li::marker { color: var(--text-3); font-variant-numeric: tabular-nums; }
-.panel .req { margin-top: 16px; font-size: 13px; color: var(--text-3); }
+.panel .req { margin-top: 12px; font-size: 13px; color: var(--text-3); }
 .ui { font-weight: 600; white-space: nowrap; }
 kbd, code { font: 400 0.88em/1 var(--mono); background: var(--sunken); border: 1px solid var(--line); border-radius: 5px; padding: 2px 5px; }
 
-/* App catalogue */
-.cats { display: grid; gap: 36px; }
-.cat h3 {
-  font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3);
-  display: flex; align-items: baseline; gap: 8px; margin-bottom: 12px;
-}
-.cat h3 span { font-family: var(--mono); letter-spacing: 0; font-weight: 400; }
-.apps { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; list-style: none; padding: 0; margin: 0; }
-.app { display: flex; gap: 14px; align-items: flex-start; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
-.app img { flex: none; width: 44px; height: 44px; }
-.app b { display: block; font-size: 15px; font-weight: 600; }
-.app p { font-size: 14px; color: var(--text-2); margin-top: 2px; }
-.web { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
-.app .web p { margin: 0 0 8px; font-size: 13px; }
-.state { font-weight: 600; color: var(--text); }
-.go {
-  display: inline-flex; align-items: center; min-height: 36px; padding: 0 14px; border-radius: 8px;
-  border: 1px solid var(--line-strong); background: var(--raised); color: var(--text);
-  font-size: 14px; font-weight: 600; text-decoration: none;
-}
-.go:hover { border-color: var(--accent); }
-.hero .go { margin-top: 24px; min-height: 44px; padding: 0 18px; font-size: 15px; background: var(--surface); }
-.hero .go + p { margin-top: 8px; font-size: 13px; color: var(--text-3); }
-.tabs button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); }
-.tabs button span { font: 400 12px/1 var(--mono); color: var(--text-3); margin-left: 4px; }
-#webFilter { margin-bottom: 24px; }
-.app[hidden], .cat[hidden] { display: none; }
-@media (pointer: coarse) { .go, #webFilter button { min-height: 44px; } }
-.tag { display: inline-block; margin-top: 6px; font-size: 12px; color: var(--text-3); border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; }
+/* The apps: names only, all on one screen. What each one does is in the launcher page they open. */
+.cats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 24px 16px; }
+.cat h3 { font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); margin: 0 0 8px 6px; }
+.apps { list-style: none; padding: 0; margin: 0; }
+.app { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 4px 6px; border-radius: 8px; color: var(--text); font-size: 14px; line-height: 1.25; font-weight: 500; text-decoration: none; }
+.app:hover { background: var(--surface); box-shadow: 0 0 0 1px var(--line); }
+.app img { flex: none; width: 34px; height: 34px; }
 
-/* Questions */
-.faq { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 32px; }
-.faq h3 { font-size: 16px; font-weight: 600; margin-bottom: 6px; }
-.faq p { font-size: 15px; color: var(--text-2); }
+/* Questions: open the one you want */
+.faq { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.faq details { border-top: 1px solid var(--line); }
+.faq details:first-child { border-top: 0; }
+.faq summary { display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 8px 18px; font-size: 15px; font-weight: 600; cursor: pointer; list-style: none; border-radius: 12px; }
+.faq summary::-webkit-details-marker { display: none; }
+.faq summary::before { content: ""; flex: none; width: 7px; height: 7px; border: solid var(--text-3); border-width: 0 1.6px 1.6px 0; transform: rotate(-45deg); transition: transform 0.15s ease; }
+.faq details[open] summary::before { transform: rotate(45deg); }
+.faq summary:hover { color: var(--accent-text); }
+.faq p { font-size: 15px; color: var(--text-2); max-width: 76ch; padding: 0 18px 14px 35px; }
 
-footer { border-top: 1px solid var(--line); padding: 28px 0 40px; font-size: 13px; color: var(--text-3); }
+footer { border-top: 1px solid var(--line); padding: 16px 0 20px; font-size: 13px; color: var(--text-3); }
 footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; }
 footer a { color: var(--text-2); }
 
+@media (max-width: 1000px) { .cats { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 860px) {
-  .hero { grid-template-columns: 1fr; gap: 32px; padding-top: 16px; }
-  .steps { grid-template-columns: 1fr; }
-  .faq { grid-template-columns: 1fr; }
-  .bar nav { display: none; }
+  .hero { grid-template-columns: 1fr; gap: 24px; padding-top: 8px; }
+  .steps { grid-template-columns: 1fr; gap: 8px; }
 }
+@media (max-width: 700px) {
+  .wrap { padding: 0 16px; }
+  .bar { flex-wrap: wrap; gap: 6px; padding: 10px 0 8px; }
+  .bar nav { width: 100%; gap: 0; justify-content: space-between; margin: 0 -4px; }
+  .bar nav a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 9px; }
+  .bar nav a.out { display: none; }                 /* it is in the foot of every page */
+  .eyebrow, .facts { display: none; }
+  .hero { padding: 10px 0 18px; gap: 20px; }
+  .hero h1 { font-size: 30px; }
+  .lede { margin-top: 10px; font-size: 16px; }
+  .hero .go { margin-top: 14px; }
+  .get { padding: 16px; }
+  .alt { min-height: 44px; }
+  .others { gap: 6px; margin-top: 10px; }
+  .note { margin-top: 12px; padding-top: 10px; }
+  section { padding: 12px 0 16px; }
+  .head { margin-bottom: 12px; }
+  .head h2 { font-size: 22px; }
+  .head p { font-size: 14px; margin-top: 2px; }
+  .steps { gap: 6px; }
+  .steps > li { padding: 9px 14px; }
+  .steps h3 { font-size: 15px; margin-bottom: 3px; }
+  .steps p { line-height: 1.45; }
+  .first { margin: 14px 0 10px; }
+  .tabs { width: 100%; }
+  .tabs button { flex: 1; min-height: 44px; padding: 0 6px; }
+  .panel { padding: 12px 14px; font-size: 14px; line-height: 1.45; }
+  .panel .req { margin-top: 9px; }
+  .cats { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .cat h3 { margin-bottom: 0; }
+  .apps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .app { min-height: 44px; padding: 2px 6px; }
+  .app img { width: 30px; height: 30px; }
+  #start .head p { display: none; }
+  .faq summary { min-height: 46px; padding: 8px 14px; }
+  footer { padding: 10px 0 14px; }
+  footer .wrap { gap: 2px 24px; }
+  .faq p { padding: 0 14px 12px 31px; font-size: 14px; }
+}
+@media (max-width: 370px) { .bar nav a { padding: 0 6px; font-size: 13px; } }
+@media (max-width: 340px) { .bar nav a { padding: 0 4px; font-size: 12px; } }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
 }
 </style>
+<script>document.documentElement.className = "js";</script>
 </head>
 <body>
 
 <div class="wrap">
   <header class="bar">
-    <a class="brand" href="./"><img src="icons/jbtt-256.png" alt="" width="32" height="32">JB Theatre Tools</a>
+    <a class="brand" href="#home"><img src="icons/jbtt-256.png" alt="" width="32" height="32">JB Theatre Tools</a>
     <nav aria-label="Page">
+      <a href="#home">Home</a>
       <a href="#start">Getting started</a>
       <a href="#apps">The apps</a>
-      <a href="#browser">In your browser</a>
       <a href="#questions">Questions</a>
-      <a href="https://github.com/JAMEZJB/JBTheatreTools">GitHub</a>
+      <a class="out" href="https://github.com/JAMEZJB/JBTheatreTools">GitHub</a>
     </nav>
   </header>
 
   <main>
+    <div class="page on" id="home">
     <div class="hero">
       <div>
         <p class="eyebrow">For show video, lighting, sound and networks</p>
@@ -248,8 +293,8 @@ footer a { color: var(--text-2); }
           <li>Works offline once installed</li>
           <li>Show lock for show time</li>
         </ul>
-        <a class="go" href="#browser">Try the apps in your browser</a>
-        <p>Nothing to install, and the files you open stay on your device.</p>
+        <a class="go" href="launcher/" target="_blank" rel="noopener">Try the apps</a>
+        <p>Opens the launcher in your browser. Nothing to install, and the files you open stay on your device.</p>
       </div>
 
       <div class="get" id="download">
@@ -271,7 +316,7 @@ footer a { color: var(--text-2); }
             Windows<span class="sub">most PCs (x64)</span></a>
           <a class="alt" data-os="winarm" href="https://github.com/JAMEZJB/JBTheatreTools/releases/latest/download/JBTheatreTools-Windows-arm64.exe">
             <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M1.5 3.2 7 2.4v5.1H1.5V3.2Zm6.5-.9 6.5-.9v6.1H8V2.3ZM1.5 8.5H7v5.1l-5.5-.8V8.5Zm6.5 0h6.5v6.1L8 13.7V8.5Z"/></svg>
-            Windows on Arm<span class="sub">Snapdragon, Surface Pro X</span></a>
+            Windows on Arm<span class="sub">Snapdragon, Surface</span></a>
           <a class="alt" data-os="android" id="androidLink" href="https://github.com/JAMEZJB/JBTheatreTools/releases/latest">
             <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M7 12.4h2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
             Android<span class="sub">Android 10 or later</span></a>
@@ -280,8 +325,10 @@ footer a { color: var(--text-2); }
         <p class="note">No passphrase needed: full releases download for anyone. Development builds need the <strong>suite passphrase</strong> from James Breedon.</p>
       </div>
     </div>
+    </div>
 
-    <section id="start" aria-labelledby="start-title">
+    <div class="page" id="start">
+    <section aria-labelledby="start-title">
       <div class="head">
         <h2 id="start-title">Getting started</h2>
         <p>About five minutes from download to your first app.</p>
@@ -289,29 +336,25 @@ footer a { color: var(--text-2); }
       <ol class="steps">
         <li>
           <h3>Download the launcher</h3>
-          <p>Pick your computer above. The launcher is the only thing you download from this page: it fetches every app for you.</p>
+          <p>Pick your computer on <a href="#home">Home</a>. The launcher fetches every app for you.</p>
         </li>
         <li>
           <h3>Open it the first time</h3>
-          <p>The launcher isn't from an app store, so your computer may ask you to confirm the first time you open it. The steps for each platform are below.</p>
+          <p>Your computer may ask you to confirm, once. The steps are below.</p>
         </li>
         <li>
           <h3>Pick your apps</h3>
-          <p>Press <span class="ui">Install</span> on the apps you want, or <span class="ui">Download All</span>. Testing development builds? Enter the suite passphrase in Settings first.</p>
+          <p>Press <span class="ui">Install</span> on the apps you want, or <span class="ui">Download All</span>. The launcher keeps them up to date.</p>
         </li>
       </ol>
-    </section>
 
-    <section id="first-open" aria-labelledby="first-title">
-      <div class="head">
-        <h2 id="first-title">Opening it for the first time</h2>
-        <p>You only do this once. After that the launcher opens normally and keeps itself and every app up to date.</p>
-      </div>
-
-      <div class="tabs" role="tablist" aria-label="Platform">
-        <button role="tab" id="tab-mac" aria-controls="p-mac" aria-selected="true">Mac</button>
-        <button role="tab" id="tab-win" aria-controls="p-win" aria-selected="false" tabindex="-1">Windows</button>
-        <button role="tab" id="tab-android" aria-controls="p-android" aria-selected="false" tabindex="-1">Android</button>
+      <div class="first" id="first-open">
+        <h3>Opening it for the first time</h3>
+        <div class="tabs" role="tablist" aria-label="Platform">
+          <button role="tab" id="tab-mac" aria-controls="p-mac" aria-selected="true">Mac</button>
+          <button role="tab" id="tab-win" aria-controls="p-win" aria-selected="false" tabindex="-1">Windows</button>
+          <button role="tab" id="tab-android" aria-controls="p-android" aria-selected="false" tabindex="-1">Android</button>
+        </div>
       </div>
 
       <div class="panel" role="tabpanel" id="p-mac" aria-labelledby="tab-mac">
@@ -335,66 +378,44 @@ footer a { color: var(--text-2); }
 
       <div class="panel" role="tabpanel" id="p-android" aria-labelledby="tab-android" hidden>
         <ol>
-          <li>On the phone or tablet, tap <span class="ui">Android</span> in the download box above. The <code>.apk</code> file downloads.</li>
+          <li>On the phone or tablet, tap <span class="ui">Android</span> in the download box on <a href="#home">Home</a>. The <code>.apk</code> file downloads.</li>
           <li>Open it from your notifications or the Downloads app.</li>
           <li>When Android asks, allow your browser to <span class="ui">install unknown apps</span>, then go back and tap <span class="ui">Install</span>.</li>
           <li>The launcher asks the same once for itself, so it can install the apps you choose.</li>
         </ol>
-        <p class="req">Needs Android 10 or later on an Arm phone or tablet (almost all of them). There's no iPhone or iPad version, but you can try the browser apps on one.</p>
+        <p class="req">Needs Android 10 or later on an Arm phone or tablet (almost all of them). There's no iPhone or iPad version, but you can try the apps in your browser on one.</p>
       </div>
     </section>
+    </div>
 
-    <section id="apps" aria-labelledby="apps-title">
+    <div class="page" id="apps">
+    <section aria-labelledby="apps-title">
       <div class="head">
         <h2 id="apps-title">The apps</h2>
-        <p>Install only the ones you need, through the launcher. Every download is checked against a signed list before it's allowed to run. Some also open in your browser, with nothing to install.</p>
-      </div>
-      <div class="tabs" id="webFilter" role="group" aria-label="Which apps to show">
-        <button type="button" id="showAll" aria-pressed="true">All apps <span id="allCount"></span></button>
-        <button type="button" id="showWeb" aria-pressed="false">In your browser <span id="webCount"></span></button>
+        <p>Press one to see what it does and try it. 25 of them open in your browser.</p>
       </div>
       <div class="cats" id="cats"></div>
     </section>
+    </div>
 
-    <section id="questions" aria-labelledby="q-title">
+    <div class="page" id="questions">
+    <section aria-labelledby="q-title">
       <div class="head">
         <h2 id="q-title">Questions</h2>
       </div>
       <div class="faq">
-        <div>
-          <h3>What are the browser versions?</h3>
-          <p>The same apps, running inside a web page on your own device. Files you open in one aren't uploaded. The first one takes a few seconds to load, longer on a slow connection.</p>
-        </div>
-        <div>
-          <h3>Why are some only a demo?</h3>
-          <p>A web page can't reach projectors, switches, lighting networks or MIDI. Those apps run on made-up data so you can look around. To use them for real, install them with the launcher.</p>
-        </div>
-        <div>
-          <h3>Do I need a passphrase?</h3>
-          <p>Not for full releases: they download for anyone. Development builds, for trying new features early, need the suite passphrase. Ask James Breedon for it. Capitals, spaces and punctuation don't matter.</p>
-        </div>
-        <div>
-          <h3>Do the apps need the internet?</h3>
-          <p>Only to download and update. Once an app is installed it works offline, which matters in a venue with no internet.</p>
-        </div>
-        <div>
-          <h3>Will an update ever interrupt a show?</h3>
-          <p>Not if you turn on <span class="ui">Show lock</span> in the launcher. It pauses every install, update and removal until you turn it off, and you can still open apps as normal.</p>
-        </div>
-        <div>
-          <h3>Can I set up a second computer the same way?</h3>
-          <p>Yes. In the launcher, export your setup to a small file and import it on the other computer. It shows what will be installed before anything happens.</p>
-        </div>
-        <div>
-          <h3>What are Light and Full?</h3>
-          <p>A few apps come in two editions. Light is smaller and covers most jobs. Full adds heavier extras, such as offline text recognition in PDF Tools. You can install both side by side.</p>
-        </div>
-        <div>
-          <h3>Something isn't working</h3>
-          <p>Every app keeps a troubleshooting log. Use <span class="ui">Open Log</span> in the app's settings and send the file to James.</p>
-        </div>
+        <details open><summary>What are the browser versions?</summary><p>The same apps, running inside a web page on your own device. Files you open in one aren't uploaded. The first one takes a few seconds to load, longer on a slow connection.</p></details>
+        <details><summary>Why are some only a demo?</summary><p>A web page can't reach projectors, switches, lighting networks or MIDI. Those apps run on made-up data so you can look around. To use them for real, install them with the launcher.</p></details>
+        <details><summary>Do I need a passphrase?</summary><p>Not for full releases: they download for anyone. Development builds, for trying new features early, need the suite passphrase. Ask James Breedon for it. Capitals, spaces and punctuation don't matter.</p></details>
+        <details><summary>Are the downloads checked?</summary><p>Yes. The launcher checks every download against a signed list before it's allowed to run.</p></details>
+        <details><summary>Do the apps need the internet?</summary><p>Only to download and update. Once an app is installed it works offline, which matters in a venue with no internet.</p></details>
+        <details><summary>Will an update ever interrupt a show?</summary><p>Not if you turn on <span class="ui">Show lock</span> in the launcher. It pauses every install, update and removal until you turn it off, and you can still open apps as normal.</p></details>
+        <details><summary>Can I set up a second computer the same way?</summary><p>Yes. In the launcher, export your setup to a small file and import it on the other computer. It shows what will be installed before anything happens.</p></details>
+        <details><summary>What are Light and Full?</summary><p>A few apps come in two editions. Light is smaller and covers most jobs. Full adds heavier extras, such as offline text recognition in PDF Tools. You can install both side by side.</p></details>
+        <details><summary>Something isn't working</summary><p>Every app keeps a troubleshooting log. Use <span class="ui">Open Log</span> in the app's settings and send the file to James.</p></details>
       </div>
     </section>
+    </div>
   </main>
 </div>
 
@@ -404,6 +425,7 @@ footer a { color: var(--text-2); }
     <span><a href="https://github.com/JAMEZJB/JBTheatreTools">Source and releases on GitHub</a> · <a href="https://github.com/JAMEZJB/JBTheatreTools/blob/main/LICENSE.md">Licence</a></span>
   </div>
 </footer>
+<div class="sr" role="status" id="say"></div>
 
 <script>
 (function () {
@@ -414,45 +436,42 @@ footer a { color: var(--text-2); }
   // The apps, in the launcher's own sections (from its catalog).
   var SECTIONS = [
     ["Show control", [
-      ["showdashboard", "Show Dashboard", "Generate a Node-RED show-control dashboard for a production."],
-      ["psntools", "PSN Tools", "Monitor, visualise, generate and record PosiStageNet (PSN) tracking data."],
-      ["dmxtools", "DMX Tools", "Monitor, generate and translate Art-Net and sACN lighting data."],
-      ["showcontroltools", "Show Control Tools", "Monitor and translate OSC, MIDI and MSC show-control messages."],
-      ["timecodetools", "Timecode Tools", "Monitor, generate, convert and compare LTC, MTC and Art-Net timecode."]
+      ["showdashboard", "Show Dashboard"],
+      ["psntools", "PSN Tools"],
+      ["dmxtools", "DMX Tools"],
+      ["showcontroltools", "Show Control Tools"],
+      ["timecodetools", "Timecode Tools"]
     ]],
     ["Audio & video", [
-      ["helocontrol", "HELO Control", "Control AJA HELO stream and record encoders."],
-      ["projectorcontrol", "Projector Control", "Control theatre projectors over PJLink (Panasonic and Epson)."],
-      ["deskconvert", "Desk Convert", "Convert mixing-console show files between manufacturers (DiGiCo and Yamaha)."],
-      ["nditools", "NDI Tools", "Discover NDI video sources on the network and check their health and bandwidth.", "Light and Full"]
+      ["helocontrol", "HELO Control"],
+      ["projectorcontrol", "Projector Control"],
+      ["deskconvert", "Desk Convert"],
+      ["nditools", "NDI Tools"]
     ]],
     ["Networking", [
-      ["ciscoswitchtools", "Cisco Switch Tools", "Back up and manage Cisco CBS350 and SG switches over SSH."],
-      ["netgearswitchtools", "NETGEAR Switch Tools", "Back up, save, command and reboot a fleet of NETGEAR managed switches."],
-      ["mikrotikroutertools", "MikroTik Router Tools", "Back up, snapshot, command and reboot a fleet of MikroTik devices."],
-      ["ciscobrotherlabels", "Cisco Brother Labels", "Print Brother P-touch port labels from Cisco switch configs."],
-      ["networkportmap", "Network Port Map", "Map switch ports to the devices plugged into them."],
-      ["shownetscanner", "ShowNet Scanner", "Discover every device on a show network in one live inventory."]
+      ["ciscoswitchtools", "Cisco Switch Tools"],
+      ["netgearswitchtools", "NETGEAR Switch Tools"],
+      ["mikrotikroutertools", "MikroTik Router Tools"],
+      ["ciscobrotherlabels", "Cisco Brother Labels"],
+      ["networkportmap", "Network Port Map"],
+      ["shownetscanner", "ShowNet Scanner"]
     ]],
     ["Documents & media", [
-      ["pdftools", "PDF Tools", "A private, offline PDF toolbox: merge, split, convert, redact and more.", "Light and Full"],
-      ["imagetools", "Image Tools", "A private, offline image toolbox: convert, resize, watermark and remove location data.", "Light and Full"],
-      ["surtitletools", "Surtitle Tools", "An offline subtitle and surtitle toolbox: convert, retime, clean and check caption files.", "Light and Full"],
-      ["convert", "Convert Tools", "Universal offline file converter. A repackage of the open-source p2r3/convert (GPL-2.0); all credit to its authors."],
-      ["renametools", "Rename Tools", "Bulk-rename lots of files and folders at once with reusable rules."]
+      ["pdftools", "PDF Tools"],
+      ["imagetools", "Image Tools"],
+      ["surtitletools", "Surtitle Tools"],
+      ["convert", "Convert Tools"],
+      ["renametools", "Rename Tools"]
     ]],
     ["Planning & admin", [
-      ["machineinventory", "Machine Inventory", "Collect hardware and software inventory from show machines."],
-      ["showhandbook", "Show Handbook", "Generate a video handbook document for each show."],
-      ["powercalc", "PowerCalc", "Plan power distribution, balance the phases and print a load sheet."],
-      ["reporadar", "Repo Radar", "Every GitHub Actions run across your account in one live window."],
-      ["stagehand", "Stagehand", "Choose what Claude may do in each app, with show lock for the whole suite, and look after your show PCs from one laptop.", "Mac and Windows"],
-      ["driveatlas", "Drive Atlas", "See what's filling your drives: a zoomable map of every folder, and safe clean-up to the Bin.", "Mac and Windows"]
+      ["machineinventory", "Machine Inventory"],
+      ["showhandbook", "Show Handbook"],
+      ["powercalc", "PowerCalc"],
+      ["reporadar", "Repo Radar"],
+      ["stagehand", "Stagehand"],
+      ["driveatlas", "Drive Atlas"]
     ]]
   ];
-
-  var WEB = {"powercalc": ["full", "Everything except the PDF. Word and spreadsheet files work."], "ciscobrotherlabels": ["full", "Open your switch configs and download the label files."], "surtitletools": ["full", "Every subtitle tool. Video and speech tools are in the installed app."], "imagetools": ["full", "The Light tools. Video, RAW and background removal are in the installed app."], "pdftools": ["part", "The everyday tools. Text recognition and some editing are in the installed app."], "deskconvert": ["part", "Bring a blank file from your target desk. Some scene conversions need the installed app."], "showdashboard": ["part", "Design, check and download the dashboard. Sending it to Node-RED needs the installed app."], "networkportmap": ["part", "Maps from your backup files. Reading live switches needs the installed app."], "showhandbook": ["part", "Fill in, check and make the Word handbook. PDF and Google Drive need the installed app."], "timecodetools": ["part", "Conversions, the calculator, LTC audio files, an on-screen clock and cue list. No live timecode in or out."], "psntools": ["part", "Play back recordings and move test trackers in 2D and 3D. No live tracking data."], "driveatlas": ["part", "Opens a saved list or a folder you pick. Scanning a whole drive needs the installed app."], "machineinventory": ["part", "Reads reports you already have. Collecting them needs the installed app."], "renametools": ["part", "Try rules on your file names and download the renamed copies."], "showcontroltools": ["part", "Build messages, pads and rules. Nothing is sent to a network or a MIDI port."], "helocontrol": ["demo", "A pretend HELO to press buttons on."], "projectorcontrol": ["demo", "Pretend projectors to press buttons on."], "dmxtools": ["part", "Open a capture file and see its universes, levels and events. Generate and Translate are an on-screen demo."], "nditools": ["demo", "Made-up video sources."], "shownetscanner": ["demo", "A made-up show network."], "ciscoswitchtools": ["demo", "Made-up switches."], "netgearswitchtools": ["demo", "Made-up switches."], "mikrotikroutertools": ["demo", "Made-up routers."], "reporadar": ["demo", "Made-up repositories."], "stagehand": ["demo", "Made-up apps, computers and activity."]};
-  var STATE = { full: "Works in your browser.", part: "Part of it works in your browser.", demo: "Demo in your browser." };
 
   function el(tag, cls, text) {
     var n = document.createElement(tag);
@@ -465,64 +484,20 @@ footer a { color: var(--text-2); }
   var total = 0;
   SECTIONS.forEach(function (s) {
     var box = el("div", "cat");
-    var h = el("h3", null, s[0] + " ");
-    h.appendChild(el("span", null, String(s[1].length)));
-    box.appendChild(h);
+    box.appendChild(el("h3", null, s[0]));
     var ul = el("ul", "apps");
     s[1].forEach(function (a) {
       total++;
-      var li = el("li", "app");
-      var img = el("img");
-      img.src = "icons/" + a[0] + ".png";
-      img.alt = "";
-      img.width = 44; img.height = 44;
-      img.loading = "lazy";
-      li.appendChild(img);
-      var d = el("div");
-      d.appendChild(el("b", null, a[1]));
-      d.appendChild(el("p", null, a[2]));
-      if (a[3]) d.appendChild(el("span", "tag", a[3]));
-      var w = WEB[a[0]];
-      if (w) {
-        var web = el("div", "web");
-        var say = el("p");
-        say.appendChild(el("span", "state", STATE[w[0]]));
-        say.appendChild(document.createTextNode(" " + w[1]));
-        var go = el("a", "go", w[0] === "demo" ? "Open the demo" : "Open in browser");
-        go.href = a[0] + "/";
-        go.setAttribute("aria-label", go.textContent + ": " + a[1]);
-        web.appendChild(say); web.appendChild(go); d.appendChild(web);
-      } else li.setAttribute("data-noweb", "");
-      li.appendChild(d);
-      ul.appendChild(li);
+      var li = el("li"), x = el("a", "app"), img = el("img");
+      x.href = "launcher/#" + a[0]; x.target = "_blank"; x.rel = "noopener";
+      img.src = "icons/" + a[0] + ".png"; img.alt = ""; img.width = 34; img.height = 34;
+      x.appendChild(img); x.appendChild(el("span", null, a[1]));
+      li.appendChild(x); ul.appendChild(li);
     });
     box.appendChild(ul);
     cats.appendChild(box);
   });
   document.getElementById("appCount").textContent = String(total);
-
-  function showApps(webOnly) {
-    document.querySelectorAll("#cats .cat").forEach(function (box) {
-      var shown = 0;
-      box.querySelectorAll(".app").forEach(function (li) {
-        li.hidden = webOnly && li.hasAttribute("data-noweb");
-        if (!li.hidden) shown++;
-      });
-      box.hidden = !shown;
-      box.querySelector("h3 span").textContent = String(shown);
-    });
-    document.getElementById("showAll").setAttribute("aria-pressed", String(!webOnly));
-    document.getElementById("showWeb").setAttribute("aria-pressed", String(webOnly));
-  }
-  document.getElementById("allCount").textContent = String(total);
-  document.getElementById("webCount").textContent = String(Object.keys(WEB).length);
-  document.getElementById("showAll").addEventListener("click", function () { showApps(false); });
-  document.getElementById("showWeb").addEventListener("click", function () { showApps(true); });
-  function toBrowserList() { showApps(true); document.getElementById("apps").scrollIntoView(); }
-  document.querySelectorAll('a[href="#browser"]').forEach(function (x) {
-    x.addEventListener("click", function (e) { e.preventDefault(); history.replaceState(null, "", "#browser"); toBrowserList(); });
-  });
-  if (location.hash === "#browser") toBrowserList();
 
   // Pick the right download for this device. The links work without this; it only reorders.
   var PLAT = {
@@ -546,11 +521,11 @@ footer a { color: var(--text-2); }
   }
 
   if (os === "ios") {
+    // Nothing to install on an iPhone or iPad, so the big button is the one thing that works there.
     var a = document.getElementById("primary");
-    a.removeAttribute("href");
-    a.setAttribute("aria-disabled", "true");
-    a.style.opacity = "0.55";
-    document.getElementById("primaryLabel").textContent = "No iPhone or iPad version";
+    a.href = "launcher/"; a.target = "_blank"; a.rel = "noopener";
+    document.getElementById("primaryIcon").setAttribute("hidden", "");
+    document.getElementById("primaryLabel").textContent = "Try the apps in your browser";
     document.getElementById("primarySub").textContent = "";
   } else {
     showPrimary(os);
@@ -598,6 +573,23 @@ footer a { color: var(--text-2); }
   });
   var start = { mac: "tab-mac", win: "tab-win", winarm: "tab-win", android: "tab-android" }[os];
   if (start) select(document.getElementById(start));
+
+  // The pages. Each has its own address, so Back works and old links still land: #download and #first-open are parts of a
+  // page, and #browser was the list of browser apps.
+  var pages = Array.prototype.slice.call(document.querySelectorAll(".page"));
+  function turn(first) {
+    var id = location.hash.slice(1), at = id === "browser" ? document.getElementById("apps") : id && document.getElementById(id);
+    var page = (at && at.closest(".page")) || pages[0], name = "";
+    pages.forEach(function (p) { p.classList.toggle("on", p === page); });
+    document.querySelectorAll(".bar nav a").forEach(function (x) {
+      if (x.getAttribute("href") === "#" + page.id) { x.setAttribute("aria-current", "page"); name = x.textContent; } else x.removeAttribute("aria-current");
+    });
+    document.title = page === pages[0] ? "JB Theatre Tools" : name + " · JB Theatre Tools";
+    if (at && at !== page && at.closest(".page")) at.scrollIntoView({ block: "nearest" }); else window.scrollTo(0, 0);
+    if (!first) document.getElementById("say").textContent = name;
+  }
+  window.addEventListener("hashchange", function () { turn(false); });
+  turn(true);
 })();
 </script>
 </body>
