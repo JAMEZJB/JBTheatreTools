@@ -1,4 +1,4 @@
-HELO Control 2.6.4, browser version
+HELO Control 2.7.0, browser version
 Created by James Breedon & Claude Code. Third-party software in this page:
 
 Python 3.14 (python.org), Python Software Foundation License: https://docs.python.org/3.14/license.html

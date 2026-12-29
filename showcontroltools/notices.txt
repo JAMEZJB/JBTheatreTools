@@ -1,4 +1,4 @@
-Show Control Tools 0.10.1, browser version
+Show Control Tools 0.11.0, browser version
 Created by James Breedon & Claude Code. Third-party software in this page:
 
 Python 3.14 (python.org), Python Software Foundation License: https://docs.python.org/3.14/license.html
